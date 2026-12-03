@@ -1,9 +1,11 @@
 # Inference Console
 
 One web app for running local models. It manages four inference engines,
-**llama.cpp**, **Strata**, **Avalon**, and **Project Maya**, plus your GGUF
+**llama.cpp**, **Strata**, **Avalon**, and **Project Maya**, plus a GGUF
 library, a config-optimization agent, live telemetry, downloads, and chat, all
 from a single FastAPI app at `http://127.0.0.1:8817`.
+
+Requires Python 3.10+ (the code uses PEP 604 union types at runtime).
 
 ## Quick start
 
@@ -13,12 +15,11 @@ venv/bin/pip install -r requirements.txt
 ./venv/bin/python panel.py            # then open http://127.0.0.1:8817
 ```
 
-Login is your system (sudo) password. When a session expires, the page sends
-you back to the sign-in screen instead of quietly freezing on stale data. For
-always-on operation, install the
-systemd user unit in `deploy/` and `systemctl --user enable --now inference-console.service`
-(manages the panel at `:8817`, one llama.cpp child on ports 8830-8839, and the
-`avalon-flashnext.service` eGPU server).
+Login uses the host account's sudo password. When a session expires, the page
+returns to the sign-in screen instead of quietly freezing on stale data. For
+always-on operation, install the systemd user unit in `deploy/` and run
+`systemctl --user enable --now inference-console.service` (manages the panel at
+`:8817` and one llama.cpp child on ports 8830-8839).
 
 > Formerly `lfm-panel`. Config and data migrate automatically from the old
 > paths on first run; `LFM_PANEL_PORT` still works as a fallback for
@@ -55,14 +56,14 @@ so there is never a silent OOM.
   (selectable from a dropdown, pinnable via `avalon_model`), one-click saved
   launch snapshots, LAN/API-key access, GPU-conflict guard against the other
   engines.
-- **Project Maya** (`~/project-maya`): serves GLM and HY4 models from your own
-  Maya checkout with its HIP/ROCm build (`maya-rocm`). JSON model configs are
-  discovered automatically (port, quant, context, MTP, dir size, key state
-  shown per config), started through the bundled `maya.py` launcher in its
-  venv, one config at a time, with fast Switch between configs, log-parsed
-  telemetry (prefill/generation tok/s, VRAM, routed experts), masked API key
-  forwarding, and register-in-coding-agents support. Paths are configurable
-  via `maya_dir` / `maya_rocm_path`.
+- **Project Maya**: serves GLM and HY4 models from a local Maya checkout
+  (default `~/project-maya`) using its HIP/ROCm build (`maya-rocm`). JSON
+  model configs are discovered automatically (port, quant, context, MTP, dir
+  size, key state shown per config), started through the bundled `maya.py`
+  launcher in its venv, one config at a time, with fast Switch between
+  configs, log-parsed telemetry (prefill/generation tok/s, VRAM, routed
+  experts), masked API key forwarding, and register-in-coding-agents support.
+  Paths are configurable via `maya_dir` / `maya_rocm_path`.
 
 ## Optimization agent
 
@@ -71,8 +72,8 @@ A hybrid agent (`optimizer_agent.py`) that tunes any of the four engines:
 - **Dry-run advisor**: instant config recommendations from baked-in MoE
   mechanics (attention/router/KV on GPU vs routed experts in RAM, never
   dismisses a model just because its file size exceeds VRAM), documentation
-  grounding (`--help`, `strata doctor`, bundled guides), and your hardware.
-  Zero restarts.
+  grounding (`--help`, `strata doctor`, bundled guides), and detected
+  hardware. Zero restarts.
 - **Active auto-tune**: bounded launch, benchmark, iterate loop that searches
   for the best config per goal: `fastest`, `low_latency`, `max_context`,
   `balanced`, `low_vram`, `multi_user`.
@@ -110,7 +111,7 @@ CLI preview:
 - One-click optimizer with `balanced` / `speed` / `max_ctx` / `low_vram` targets
   (`speed` enables speculation when a draft file exists)
 
-Every flag is gated on what your binary advertises in `--help`, so older
+Every flag is gated on what the binary advertises in `--help`, so older
 builds never receive flags they'd reject.
 
 ## Model library
@@ -137,9 +138,9 @@ builds never receive flags they'd reject.
 - **Coding-agent registry**: writes the running model into omp, pi, opencode,
   codex, aider, zed, continue, claude-code, hermes, and kimi configs, with
   API-key forwarding for engines that use one
-- **Setup**: Settings installs the latest official llama.cpp release for your
-  platform (Metal / Vulkan / cpu / cuda), the Strata CLI, or builds Avalon
-  from source, each behind an explicit confirm, with a streamed log
+- **Setup**: Settings installs the latest official llama.cpp release for the
+  current platform (Metal / Vulkan / cpu / cuda), the Strata CLI, or builds
+  Avalon from source, each behind an explicit confirm, with a streamed log
 - **Panel restart**: Settings > Panel process, or the command palette, re-execs
   the panel in place. Same PID, engines keep serving, and the tab reconnects
   itself
