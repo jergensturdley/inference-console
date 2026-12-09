@@ -18,6 +18,8 @@ from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Red
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+import launch_knobs
+
 HOME = Path.home()
 APP_DIR = HOME / ".local/share/inference-console"
 CONFIG_PATH = HOME / ".config/inference-console/config.json"
@@ -1304,7 +1306,7 @@ class ServerManager:
                    draft: str = "", draft_max: int = 16, draft_min: int = 0,
                    ot: str = "", tensor_split: str = "", tbatch: int | None = None,
                    keep: int | None = None, jinja: str = "on",
-                   port: int | None = None, host: str | None = None):
+                   port: int | None = None, host: str | None = None, knobs: dict | None = None):
         mp = Path(model)
         meta = next((m for m in scan_models()["models"] if m["path"] == model), None)
         igpu = preset.startswith("igpu")
@@ -1408,6 +1410,8 @@ class ServerManager:
             raise HTTPException(400, "vision preset needs an mmproj file next to the model")
         if mm:
             args += ["--mmproj", mm]
+        args += launch_knobs.extra_args({"draft": draft, "knobs": knobs or {}},
+                                        launch_knobs.knob_caps(binary, caps))
         if extra_args:
             args += extra_args.split()
         if port is not None:
@@ -1418,7 +1422,8 @@ class ServerManager:
     def start(self, model, preset="auto", extra_args="", ctx=None, ngl=None, threads=None,
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
-              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True):
+              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True,
+              knobs=None):
         if preset not in ("cpu-only",) and not str(preset).startswith("igpu"):
             busy = _gpu_busy("llama")
             if busy:
@@ -1443,7 +1448,7 @@ class ServerManager:
             fa=fa, ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch,
             ncmoe=ncmoe, mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
             draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
-            jinja=jinja, port=port,
+            jinja=jinja, port=port, knobs=knobs,
         )
         if save_profile:
             profs = _read_json(LAUNCH_PROFILES_PATH, {})
@@ -1454,7 +1459,7 @@ class ServerManager:
                 "mlock": mlock, "no_mmap": no_mmap, "extra_args": extra_args,
                 "draft": draft, "draft_max": draft_max, "draft_min": draft_min,
                 "ot": ot, "tensor_split": tensor_split, "tbatch": tbatch, "keep": keep,
-                "jinja": jinja,
+                "jinja": jinja, "knobs": knobs or {},
                 "updated_at": time.time(),
             }
             _write_json(LAUNCH_PROFILES_PATH, profs)
@@ -1486,7 +1491,7 @@ class ServerManager:
             "batch": batch, "ubatch": ubatch, "ncmoe": ncmoe, "mlock": mlock,
             "no_mmap": no_mmap, "draft": draft, "draft_max": draft_max,
             "draft_min": draft_min, "ot": ot, "tensor_split": tensor_split,
-            "tbatch": tbatch, "keep": keep, "jinja": jinja,
+            "tbatch": tbatch, "keep": keep, "jinja": jinja, "knobs": knobs or {},
         }
         self.info = {"pid": self.proc.pid, "port": port, "alias": mp.stem, "model": model,
                      "preset": resolved_preset, "ctx": eff_ctx, "host": eff_host,
@@ -1511,7 +1516,7 @@ class ServerManager:
             opts = {k: saved[k] for k in (
                 "preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv",
                 "parallel", "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft",
-                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja",
+                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs",
             ) if k in saved}
             if "preset" not in opts and st.get("preset") and st["preset"] != "external":
                 opts["preset"] = st["preset"]
@@ -3809,6 +3814,7 @@ class FitQueryBody(BaseModel):
     keep: int | None = None
     jinja: str = "on"
     extra_args: str = ""
+    knobs: dict = {}
 
 @app.post("/api/models/fit")
 def api_model_fit(b: FitQueryBody):
@@ -3827,7 +3833,7 @@ def api_model_fit(b: FitQueryBody):
             ncmoe=b.ncmoe, mlock=b.mlock, no_mmap=b.no_mmap,
             draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
             ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
-            jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830),
+            jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830), knobs=b.knobs,
         )
         cmd = _redact_cmd(shlex.join(args))
     except HTTPException as e:
@@ -5650,6 +5656,7 @@ class StartBody(BaseModel):
     keep: int | None = None
     jinja: str = "on"
     save_profile: bool = True
+    knobs: dict = {}
 
 @app.post("/api/server/start")
 def api_start(b: StartBody):
@@ -5660,7 +5667,7 @@ def api_start(b: StartBody):
         ncmoe=b.ncmoe, mlock=b.mlock, no_mmap=b.no_mmap,
         draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
         ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
-        jinja=b.jinja, save_profile=b.save_profile,
+        jinja=b.jinja, save_profile=b.save_profile, knobs=b.knobs,
     )
 
 @app.post("/api/server/stop")
@@ -6615,6 +6622,20 @@ async def api_chat(req: Request):
         finally:
             await client.aclose()
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+# ---------------------------------------------------------------- launch knobs (F1)
+def _lk_build_args(model: str, opts: dict, port):
+    allowed = set(StartBody.model_fields) - {"model", "save_profile"}
+    args, _, _ = MGR.build_args(model, port=port, **{k: v for k, v in opts.items() if k in allowed})
+    return args
+
+launch_knobs.init(
+    app_dir=APP_DIR, status=lambda: _cached_mgr_status(), atomic_write=_atomic_write,
+    launch_opts=lambda: (MGR.info or {}).get("launch_opts") or {}, build_args=_lk_build_args,
+    default_port=lambda: int(CFG.get("port_base", 8830) or 8830),
+    server_binary=lambda: CFG.get("server_binary", BIN),
+)
+app.include_router(launch_knobs.router)
 
 # ---------------------------------------------------------------- UI
 @app.get("/", response_class=HTMLResponse)
