@@ -10367,7 +10367,7 @@ async function loadBenchmarks(){
   try{
     const list=await api('/api/benchmarks');
     if(!list.length){
-      $('#benchtable').innerHTML='<div class="empty"><b>No benchmark runs recorded yet</b>Start any model (or Avalon) and click <b>Run benchmark</b> above to measure prompt eval tok/s, generation tok/s, TTFT, and VRAM usage.</div>';
+      $('#benchtable').innerHTML='<div class="empty"><b>No benchmark runs recorded yet</b>Start any model (or Avalon) and click <strong>Run benchmark</strong> above to measure prompt eval tok/s, generation tok/s, time to first token, and VRAM usage.</div>';
       return;
     }
     const maxTps=Math.max(1,...list.map(b=>b.gen_tps||0));
@@ -10511,7 +10511,7 @@ function nearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<48}
 let LOGTEXT='';
 function paintLog(){
   const f=$('#logfilter').value.trim().toLowerCase();
-  const lines=LOGTEXT.split('\n');
+  const lines=LOGTEXT?LOGTEXT.split('\n'):[];
   const shown=lines.filter(l=>!f||l.toLowerCase().includes(f));
   const html=shown.map(l=>{
     const e=esc(l);
@@ -10522,7 +10522,7 @@ function paintLog(){
   }).join('\n');
   const p=$('#log');
   if(p.innerHTML!==html){const nb=nearBottom(p);p.innerHTML=html;if($('#logauto').checked&&nb)p.scrollTop=1e9}
-  $('#logn').textContent=shown.length+' / '+lines.length+' lines';
+  $('#logn').textContent=lines.length?shown.length+' / '+lines.length+' lines':'';
 }
 async function refreshLog(){
   try{const d=await api('/api/server/log');
@@ -11223,7 +11223,7 @@ async function loadStrataKey(){
 }
 function paintFilteredLog(el,text,filterId,autoId,countId){
   const f=($(filterId)&&$(filterId).value||'').trim().toLowerCase();
-  const lines=(text||'').split('\n');
+  const lines=text?text.split('\n'):[];
   const shown=lines.filter(l=>!f||l.toLowerCase().includes(f));
   const html=shown.map(l=>{
     const e=esc(l);
@@ -11232,7 +11232,7 @@ function paintFilteredLog(el,text,filterId,autoId,countId){
     return e;
   }).join('\n');
   if(el.innerHTML!==html){const nb=nearBottom(el);el.innerHTML=html;if((!autoId||$(autoId).checked)&&nb)el.scrollTop=1e9;}
-  if(countId&&$(countId))$(countId).textContent=shown.length+' / '+lines.length+' lines';
+  if(countId&&$(countId))$(countId).textContent=lines.length?shown.length+' / '+lines.length+' lines':'';
 }
 async function refreshStrataLog(){
   try{const d=await api('/api/strata/log');STLOGTEXT=d.log||'';paintFilteredLog($('#stratalog'),STLOGTEXT,'#stlogfilter','#stlogauto','#stlogn')}catch(e){}
@@ -13616,10 +13616,10 @@ function rmCard(h){
     +'<div class="stat"><span>'+(live!=null?esc(live):'—')+'</span> <small>tok/s live</small>'
     +(s.avg_tok_s!=null?' <small class="hint">· avg '+esc(s.avg_tok_s)+'</small>':'')+'</div>'
     +(s.metrics_enabled===false?'<p class="hint" style="margin:2px 0">/metrics is off on this server (start it with --metrics for tok/s).</p>':'')
-    +'<div style="color:var(--primary)">'+spark(hist)+'</div>'
-    +'<div class="kvs" style="margin:8px 0">'+kv.filter(x=>x[1]!=null&&x[1]!=='').map(x=>'<span class="tag">'+esc(x[0])+' <b>'+rmV(x[1])+'</b></span>').join('')+'</div>'
+    +(hist.length?'<div style="color:var(--primary)">'+spark(hist)+'</div>':'')
+    +(kv.some(x=>x[1]!=null&&x[1]!=='')?'<div class="kvs" style="margin:8px 0">'+kv.filter(x=>x[1]!=null&&x[1]!=='').map(x=>'<span class="tag">'+esc(x[0])+' <b>'+rmV(x[1])+'</b></span>').join('')+'</div>':'')
     +(s.auth_error?'<p class="hint" style="color:var(--err)">The server refused the API key (401).</p>':'')
-    +(s.error&&st!=='up'?'<p class="hint" style="color:var(--err);word-break:break-word">'+esc(s.error)+'</p>':'')
+    +(s.error&&st!=='up'?'<p class="hint" style="color:var(--err);word-break:break-word">Last check failed: '+esc(s.error)+'</p>':'')
     +(s.is_sleeping?'<p class="hint">Model is sleeping (unloads on idle; the next request reloads it).</p>':'')
     +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'
     +'<button type="button" class="btn xs primary" data-rm-act="bench"'+(st==='up'?'':' disabled')+'>Bench</button>'
