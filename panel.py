@@ -6587,6 +6587,21 @@ kbd {
   .thread { max-height: none; }
 }
 
+/* ---------- Phones (<= 600px) & touch targets ---------- */
+#hdrtext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 600px) {
+  .view-title, .cmdbtn kbd, #agentdrawerbtn .lbl { display: none; }
+  header.topbar { gap: 0.375rem; }
+  .tele-strip { flex: 1 1 auto; min-width: 0; }
+  .tele-strip .pill { max-width: 100%; min-width: 0; }
+  .hgap { flex: 0 0 0; min-width: 0; }
+  .toasts { top: 0.75rem; bottom: auto; left: 0.75rem; right: 0.75rem; max-width: none; }
+}
+@media (pointer: coarse) {
+  .btn.xs, .btn.sm { min-block-size: 2.125rem; }
+  .btn:not(.danger) + .btn.danger { margin-inline-start: 0.625rem; }
+}
+
 /* ---------- Agent Chat Sidebar & Action Menu Templates ---------- */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .agent-drawer {
@@ -6713,9 +6728,9 @@ kbd {
     <input type="checkbox" switch id="hdrhost">
     <span id="hdrhostlbl">0.0.0.0</span>
   </label>
-  <button class="cmdbtn" id="agentdrawerbtn" title="Toggle Optimization Agent Chat Sidebar" aria-label="Toggle Agent Chat Sidebar">
+  <button class="cmdbtn" id="agentdrawerbtn" title="Toggle Optimization Agent Chat Sidebar (Esc closes)" aria-label="Toggle Agent Chat Sidebar" aria-controls="agentdrawer" aria-expanded="false">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 014 4v1h2a2 2 0 012 2v6a5 5 0 01-5 5H9a5 5 0 01-5-5V9a2 2 0 012-2h2V6a4 4 0 014-4z"/></svg>
-    <span>Agent</span>
+    <span class="lbl">Agent</span>
   </button>
   <button class="cmdbtn" id="cmdbtn" title="Command palette (Ctrl+K or Cmd+K)" aria-label="Open command palette">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -7123,6 +7138,13 @@ kbd {
         <span class="hint mono" id="mayalogpath"></span>
         <button class="btn sm" id="mayalogref">Refresh</button>
       </div>
+    </div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="mayalogfilter" type="search" placeholder="Filter Maya log…" aria-label="Filter Maya log"></div>
+      <label class="switch"><input type="checkbox" id="mayalogauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <button class="btn sm" id="mayalogcopy">Copy</button>
+      <span class="tag mut" id="mayalogn"></span>
     </div>
     <pre class="log" id="mayalog" style="max-height:300px"></pre>
   </div>
@@ -7649,7 +7671,7 @@ kbd {
 </aside>
 
 <!-- ==================== MODALS (<dialog>) ==================== -->
-<dialog id="launchdlg" closedby="any">
+<dialog id="launchdlg" closedby="closerequest">
   <div class="dlg-hd">
     <div>
       <div class="dlg-eyebrow">Tune &amp; Launch</div>
@@ -7874,7 +7896,7 @@ kbd {
 <footer>
   <div class="ft-group">
     <span><kbd>⌘K</kbd> command palette</span>
-    <span><kbd>1</kbd>–<kbd>9</kbd> switch tabs</span>
+    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Vitals · 9 Downloads · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (rail order)</span>
     <span><kbd>/</kbd> filter</span>
     <span><kbd>Esc</kbd> close</span>
   </div>
@@ -8017,7 +8039,7 @@ function playReadyChime(){
 /* ============================== native dialogs & light-dismiss ============================== */
 $$('dialog').forEach(dlg=>{
   dlg.addEventListener('close',()=>{dlg.returnValue='';});
-  if(!('closedBy' in HTMLDialogElement.prototype)){
+  if(!('closedBy' in HTMLDialogElement.prototype)&&dlg.getAttribute('closedby')==='any'){
     dlg.addEventListener('click',e=>{
       if(e.target!==dlg)return;
       const r=dlg.getBoundingClientRect();
@@ -8025,6 +8047,14 @@ $$('dialog').forEach(dlg=>{
       if(!inside)dlg.close();
     });
   }
+});
+// Tie each form label to its control (for=) so tapping the label focuses it and screen
+// readers announce it; labels that wrap their own control (switches) are left alone.
+$$('.field').forEach(f=>{
+  const l=f.querySelector(':scope > label');
+  if(!l||l.htmlFor||l.querySelector('input,select,textarea'))return;
+  const c=f.querySelector('input[id],select[id],textarea[id]');
+  if(c)l.htmlFor=c.id;
 });
 document.addEventListener('click',e=>{
   const c=e.target.closest('[data-close]');
@@ -8082,7 +8112,9 @@ $('#logout').addEventListener('click',async()=>{
 });
 
 /* ============================== tabs & workbench rail ============================== */
-const TABS=['models','server','strata','avalon','maya','agent','vitals','chat','hf','settings'];
+// Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
+const TABS=['models','agent','chat','server','strata','avalon','maya','vitals','hf','settings'];
+const tabKey=i=>i===9?'0':String(i+1);
 const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
   avalon:'Avalon 125B MoE',maya:'Project Maya',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Pull',settings:'Settings & Setup'};
 let tab='models';
@@ -8095,7 +8127,8 @@ function setTab(t){
   tab=t;localStorage.setItem('ic.tab',t);
   closeNav();
   $('#viewtitle').textContent=TAB_TITLES[t]||t;
-  $$('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
+  $$('.nav button').forEach(b=>{const on=b.dataset.t===t;b.classList.toggle('on',on);
+    if(on)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
   $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
   if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
   if(t==='strata'){loadStrata();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
@@ -8105,7 +8138,12 @@ function setTab(t){
   if(t==='settings'){loadSettings();loadSetup();}
   if(t==='vitals')refreshVitals();
 }
-$$('.nav button').forEach(b=>b.addEventListener('click',()=>setTab(b.dataset.t)));
+$$('.nav button').forEach(b=>{
+  b.addEventListener('click',()=>setTab(b.dataset.t));
+  const i=TABS.indexOf(b.dataset.t);
+  if(i>=0){const k=tabKey(i),nl=b.querySelector('.nl');
+    b.title=(nl?nl.textContent:b.dataset.t)+' (press '+k+')';b.setAttribute('aria-keyshortcuts',k);}
+});
 $('#hdrstatus').addEventListener('click',()=>{
   const ct=chatTarget();
   if(ct)setTab(ct.src==='avalon'?'avalon':ct.src==='strata'?'strata':ct.src==='maya'?'maya':'server');
@@ -8258,9 +8296,9 @@ $('#modellist').addEventListener('click',async e=>{
   const saved=(m&&m.saved_profile)||{};
   const body=Object.assign({},saved,{model:path,preset:sel?sel.value:(saved.preset||'auto')});
   b.disabled=true;const old=b.textContent;b.textContent='Starting…';
-  try{await post('/api/server/start',body);
+  try{await launchWithConflictRetry(body,row.dataset.name);
     toast('Loading '+row.dataset.name+'…','ok');await pollStatus(true);await loadModels()}
-  catch(err){toast('Start failed: '+err.message,'err',12000)}
+  catch(err){if(!err.cancelled)toast('Start failed: '+err.message,'err',12000)}
   b.disabled=false;b.textContent=old;
 });
 
@@ -8325,13 +8363,16 @@ function applyLaunchForm(p){
   $('#ld-draft-wrap').classList.toggle('hide',!CAPS.draft);
   $('#ld-draftmax-wrap').classList.toggle('hide',!CAPS.draft);
 }
+let LD_SEQ=0;
 async function updateLaunchPreview(){
   if(!LD_MODEL)return;
   const f=getLaunchForm();
   $('#ld-ctx-val').textContent=n0(f.ctx);
   $('#ld-ngl-val').textContent=f.ngl>=99?'99 (all)':String(f.ngl);
+  const seq=++LD_SEQ;  // slider drags fire many requests; only the newest may paint
   try{
     const r=await post('/api/models/fit',f);
+    if(seq!==LD_SEQ)return;
     const fit=r.fit||{};
     const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
     const b=$('#ld-fit-badge');
@@ -8351,9 +8392,25 @@ async function updateLaunchPreview(){
       fit.ram_offload_mb>0?'<span class="tag mut">CPU/RAM offload: <b>'+n0(fit.ram_offload_mb)+' MB</b></span>':''
     ].filter(Boolean).join('');
     $('#ld-cmd').textContent=r.cmd||'';
-  }catch(e){}
+  }catch(e){
+    if(seq!==LD_SEQ)return;
+    const b=$('#ld-fit-badge');
+    b.className='tag err';b.textContent='estimate failed: '+e.message;
+  }
 }
+// Per-model draft of the launch form, so closing the dialog (Esc, Cancel, a stray tap)
+// does not throw away edits; cleared once the launch is accepted.
+const ldDraftKey=p=>'ic.ld.'+p;
+function saveLaunchDraft(){
+  if(!LD_MODEL)return;
+  try{sessionStorage.setItem(ldDraftKey(LD_MODEL.path),JSON.stringify(getLaunchForm()))}catch(_){}
+}
+function loadLaunchDraft(p){
+  try{const v=sessionStorage.getItem(ldDraftKey(p));return v?JSON.parse(v):null}catch(_){return null}
+}
+function clearLaunchDraft(p){try{sessionStorage.removeItem(ldDraftKey(p))}catch(_){}}
 function schedLaunchPreview(){
+  saveLaunchDraft();
   if(LD_TIMER)clearTimeout(LD_TIMER);
   LD_TIMER=setTimeout(updateLaunchPreview,90);
 }
@@ -8362,8 +8419,10 @@ function openLaunchModal(m){
   $('#ld-title').textContent='Tune & Launch — '+m.name;
   $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+esc(m.arch)+' ('+esc(m.size_h)+') model.</span>';
   $$('#ld-opt-btns button').forEach(b=>b.classList.remove('on'));
-  const base=m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
+  const draft=loadLaunchDraft(m.path);
+  const base=draft||m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
   applyLaunchForm(base);
+  if(draft)$('#ld-opt-notes').innerHTML='<span class="tag acc">Restored your unsaved edits</span> <button type="button" class="btn xs" id="ld-discard">Discard edits</button>';
   const dir=m.path.replace(/\/[^/]+$/,'/');
   const cands=MODELS.filter(x=>x.path.startsWith(dir)&&x.path!==m.path
               &&/mtp|draft/i.test(x.name)&&!/mmproj/i.test(x.name));
@@ -8376,27 +8435,60 @@ $$('#launchdlg input, #launchdlg select').forEach(el=>el.addEventListener('input
 $$('#launchdlg [data-ctx]').forEach(b=>b.addEventListener('click',()=>{
   $('#ld-ctx').value=b.dataset.ctx;schedLaunchPreview();
 }));
+/* ---------- load guards: confirm replacing a running model, stop-and-retry on VRAM conflicts ---------- */
+const CONFLICT_STOPS=[
+  [/stop maya first/i,'Maya','/api/maya/stop'],
+  [/stop avalon( first)?/i,'Avalon','/api/avalon/stop'],
+  [/stop strata first/i,'Strata','/api/strata/stop'],
+  [/stop the llama\.cpp server first/i,'the llama.cpp server','/api/server/stop'],
+];
+function cancelled(){const e=new Error('cancelled');e.cancelled=true;return e}
+async function withConflictRetry(run){
+  try{return await run()}
+  catch(e){
+    const c=CONFLICT_STOPS.find(x=>x[0].test(e.message||''));
+    if(!c)throw e;
+    if(!await confirmDlg('GPU in use',esc(e.message)+'<br><br>Stop '+esc(c[1])+' and retry?','Stop '+c[1]+' & retry',true))throw cancelled();
+    USER_STOP_AT=Date.now();
+    try{await post(c[2],{})}catch(e2){throw new Error('could not stop '+c[1]+': '+e2.message)}
+    await new Promise(r=>setTimeout(r,1500));  // let the engine release VRAM before retrying
+    return await run();
+  }
+}
+async function launchWithConflictRetry(body,name){
+  if(ACTIVE&&ACTIVE.model&&ACTIVE.model!==body.model){
+    const up=ACTIVE.uptime?' (up '+fmtUp(ACTIVE.uptime)+')':'';
+    if(!await confirmDlg('Replace running model','Unload <b>'+esc(ACTIVE.alias||ACTIVE.model)+'</b>'+esc(up)
+      +' and load <b>'+esc(name||String(body.model).split('/').pop())+'</b>?<br><br>Requests in flight on the current model are interrupted.','Unload & load',true))throw cancelled();
+  }
+  return withConflictRetry(()=>post('/api/server/start',body));
+}
 $$('#ld-opt-btns button').forEach(b=>b.addEventListener('click',async()=>{
   if(!LD_MODEL)return;
   $$('#ld-opt-btns button').forEach(x=>x.classList.toggle('on',x===b));
   try{
     const r=await post('/api/models/optimize',{path:LD_MODEL.path,target:b.dataset.opt});
-    applyLaunchForm(r.recommended||{});
+    applyLaunchForm(r.recommended||{});saveLaunchDraft();
     $('#ld-opt-notes').innerHTML=(r.notes||[]).map(n=>'<span class="tag acc">'+esc(n)+'</span>').join('');
     $('#ld-cmd').textContent=r.cmd||'';
     updateLaunchPreview();
   }catch(e){toast('Optimize failed: '+e.message,'err')}
 }));
 $('#ld-copycmd').addEventListener('click',()=>copy($('#ld-cmd').textContent,'CLI command'));
+$('#ld-opt-notes').addEventListener('click',e=>{
+  if(!e.target.closest('#ld-discard')||!LD_MODEL)return;
+  const m=LD_MODEL;clearLaunchDraft(m.path);openLaunchModal(m);
+});
 $('#ld-launch').addEventListener('click',async()=>{
   if(!LD_MODEL)return;
   const btn=$('#ld-launch');btn.disabled=true;btn.textContent='Launching…';
   try{
-    await post('/api/server/start',getLaunchForm());
+    await launchWithConflictRetry(getLaunchForm(),LD_MODEL.name);
+    clearLaunchDraft(LD_MODEL.path);
     $('#launchdlg').close();
     toast('Launching '+LD_MODEL.name+'…','ok');
     await pollStatus(true);await loadModels();
-  }catch(e){toast('Launch failed: '+e.message,'err',10000)}
+  }catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',10000)}
   btn.disabled=false;btn.textContent='Save & Launch';
 });
 $('#srvtune').addEventListener('click',()=>{
@@ -8815,6 +8907,8 @@ $('#evalclear').addEventListener('click',async()=>{
 });
 
 /* ============================== log viewer ============================== */
+// Follow only while the reader is already at the bottom; scrolling up to read pauses it.
+function nearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<48}
 let LOGTEXT='';
 function paintLog(){
   const f=$('#logfilter').value.trim().toLowerCase();
@@ -8828,7 +8922,7 @@ function paintLog(){
     return e;
   }).join('\n');
   const p=$('#log');
-  if(p.innerHTML!==html){p.innerHTML=html;if($('#logauto').checked)p.scrollTop=1e9}
+  if(p.innerHTML!==html){const nb=nearBottom(p);p.innerHTML=html;if($('#logauto').checked&&nb)p.scrollTop=1e9}
   $('#logn').textContent=shown.length+' / '+lines.length+' lines';
 }
 async function refreshLog(){
@@ -9507,7 +9601,7 @@ function paintFilteredLog(el,text,filterId,autoId,countId){
     if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
     return e;
   }).join('\n');
-  if(el.innerHTML!==html){el.innerHTML=html;if(!autoId||$(autoId).checked)el.scrollTop=1e9;}
+  if(el.innerHTML!==html){const nb=nearBottom(el);el.innerHTML=html;if((!autoId||$(autoId).checked)&&nb)el.scrollTop=1e9;}
   if(countId&&$(countId))$(countId).textContent=shown.length+' / '+lines.length+' lines';
 }
 async function refreshStrataLog(){
@@ -9691,12 +9785,13 @@ $('#avsnapsave').addEventListener('click',async()=>{
 });
 function paintInto(el,text){
   if(el.dataset.raw===text)return;el.dataset.raw=text;
+  const nb=nearBottom(el);
   el.innerHTML=text.split('\n').map(l=>{
     const e=esc(l);
     if(/error|failed|exception|abort/i.test(l))return '<span class="e">'+e+'</span>';
     if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
     return e}).join('\n');
-  el.scrollTop=1e9;
+  if(nb)el.scrollTop=1e9;
 }
 $('#avlogfilter').addEventListener('input',()=>paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn'));
 $('#avlogauto').addEventListener('change',()=>{if($('#avlogauto').checked)$('#avalonlog').scrollTop=1e9});
@@ -9850,11 +9945,16 @@ async function refreshMayaLog(){
   try{
     const d=await api('/api/maya/log');
     if(d.path)$('#mayalogpath').textContent=d.path;
-    paintInto($('#mayalog'),d.log||'');
+    MAYALOGTEXT=d.log||'';
+    paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn');
   }catch(e){}
 }
 $('#mayadetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)copy(b.dataset.copy,'Base URL')});
 $('#mayalogref').addEventListener('click',refreshMayaLog);
+let MAYALOGTEXT='';
+$('#mayalogfilter').addEventListener('input',()=>paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn'));
+$('#mayalogauto').addEventListener('change',()=>{if($('#mayalogauto').checked)$('#mayalog').scrollTop=1e9});
+$('#mayalogcopy').addEventListener('click',()=>copy(MAYALOGTEXT,'Maya log'));
 $('#mayastart').addEventListener('click',async()=>{
   if(!MSEL)return;
   $('#mayastart').disabled=true;
@@ -9949,7 +10049,7 @@ async function pollDownloads(){
   let ds;try{ds=await api('/api/downloads')}catch(e){return}
   if(!DL_SEEDED){DL_SEEDED=true;ds.forEach(d=>{if(d.status==='done')DL_DONE_IDS.add(d.id)});}  // finished before this page load
   const activeCount=ds.filter(d=>d.status==='downloading'||d.status==='queued').length;
-  DL_ACTIVE=activeCount;drawJobs();
+  DL_ACTIVE=activeCount;DL_LAST=ds;drawJobs();
   const nb=$('#nb-dl');
   if(nb){nb.textContent=String(activeCount);nb.classList.toggle('hide',activeCount===0);}
   let newlyDone=false;
@@ -9966,27 +10066,43 @@ async function pollDownloads(){
     const eta=(spd>0&&d.total&&d.done<d.total)?fmtUp((d.total-d.done)/spd):null;
     const kind=d.status==='done'?'ok':d.status==='error'?'err':(d.status==='paused'||d.status==='cancelled')?'warn':'acc';
     const canResume=d.status==='paused'||d.status==='error'||d.status==='cancelled';
+    const dis=DL_BUSY.has(d.id)?' disabled':'';
     return '<div class="dl"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
       +'<span style="flex:1;min-width:0;font-family:var(--mono);font-size:12px" title="'+esc(d.dest)+'">'+esc(d.file)+'</span>'
       +'<span class="tag '+kind+'">'+esc(d.status)+'</span>'
       +(d.total?'<span class="tag mut">'+pct+'% · '+gib(d.done)+' / '+gib(d.total)+'</span>':'')
       +(d.status==='downloading'&&spd!=null?'<span class="tag mut">'+(spd/1048576).toFixed(1)+' MB/s</span>':'')
       +(d.status==='downloading'&&eta?'<span class="tag mut">ETA '+eta+'</span>':'')
-      +(d.status==='downloading'?'<button class="btn xs" data-pause="'+esc(d.id)+'">Pause</button>':'')
-      +(canResume?'<button class="btn xs primary" data-resume="'+esc(d.id)+'">Resume</button>':'')
-      +(d.status!=='done'?'<button class="btn xs danger" data-cancel="'+esc(d.id)+'">Cancel</button>':'')
+      +(d.status==='downloading'?'<button class="btn xs" data-pause="'+esc(d.id)+'"'+dis+'>Pause</button>':'')
+      +(canResume?'<button class="btn xs primary" data-resume="'+esc(d.id)+'"'+dis+'>Resume</button>':'')
+      +(d.status!=='done'?'<button class="btn xs danger" data-cancel="'+esc(d.id)+'"'+dis+'>Cancel</button>':'')
       +'</div>'+(d.total?'<div class="meter"><i style="width:'+pct+'%"></i></div>':'')
       +(d.error?'<p class="hint" style="color:var(--err);margin:5px 0 0">'+esc(d.error)+'</p>':'')+'</div>';
   }).join('');
   ensureDl(live);
 }
-$('#downloads').addEventListener('click',e=>{
+let DL_LAST=[];
+const DL_BUSY=new Set();  // ids with a pause/resume/cancel in flight (survives the 1.2 s re-render)
+async function dlAction(btn,verb,url,body,after){
+  if(DL_BUSY.has(body.id))return;
+  DL_BUSY.add(body.id);btn.disabled=true;
+  try{await post(url,body);if(after)after();}
+  catch(err){toast(verb+' failed: '+err.message,'err');}
+  finally{DL_BUSY.delete(body.id);btn.disabled=false;pollDownloads();}
+}
+$('#downloads').addEventListener('click',async e=>{
   const p=e.target.closest('[data-pause]');
-  if(p){post('/api/downloads/cancel',{id:p.dataset.pause,delete_part:false}).then(pollDownloads);return;}
+  if(p)return dlAction(p,'Pause','/api/downloads/cancel',{id:p.dataset.pause,delete_part:false});
   const r=e.target.closest('[data-resume]');
-  if(r){post('/api/downloads/resume',{id:r.dataset.resume}).then(()=>{ensureDl(true);pollDownloads()});return;}
+  if(r)return dlAction(r,'Resume','/api/downloads/resume',{id:r.dataset.resume},()=>ensureDl(true));
   const c=e.target.closest('[data-cancel]');
-  if(c){post('/api/downloads/cancel',{id:c.dataset.cancel,delete_part:true}).then(pollDownloads);}
+  if(c){
+    const d=DL_LAST.find(x=>x.id===c.dataset.cancel)||{};
+    const part=d.done?gib(d.done):'the';
+    if(!await confirmDlg('Cancel download','Cancel <b>'+esc(d.file||'this download')+'</b> and delete '+esc(part)
+      +' partial <code>.part</code> file? It cannot be resumed afterwards.<br><br>Use <b>Pause</b> to keep it.','Delete partial',true))return;
+    return dlAction(c,'Cancel','/api/downloads/cancel',{id:c.dataset.cancel,delete_part:true});
+  }
 });
 
 /* ============================== settings ============================== */
@@ -10160,7 +10276,7 @@ $('#panelrestart').addEventListener('click',async()=>{
 let PAL_ITEMS=[],PAL_IDX=0;
 function buildPaletteItems(){
   const items=[];
-  TABS.forEach((t,i)=>items.push({label:'Go to '+t.toUpperCase()+' tab',sub:'Shortcut '+(i+1),run:()=>setTab(t)}));
+  TABS.forEach((t,i)=>items.push({label:'Go to '+(TAB_TITLES[t]||t),sub:'Shortcut '+tabKey(i),run:()=>setTab(t)}));
   items.push({label:'Run one-click benchmark on active server',sub:'llama.cpp',run:()=>{setTab('server');$('#benchrun').click()}});
   if(ACTIVE&&ACTIVE.running){
     items.push({label:'Stop active llama-server ('+ACTIVE.alias+')',sub:':'+ACTIVE.port,run:()=>$('#srvstop').click()});
@@ -10197,9 +10313,9 @@ function buildPaletteItems(){
       label:'Load model: '+m.name,
       sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+m.fit.label:''),
       run:async()=>{
-        toast('Loading '+m.name+'…','ok');
-        try{await post('/api/server/start',Object.assign({},m.saved_profile||{},{model:m.path}));pollStatus(true)}
-        catch(e){toast('Start failed: '+e.message,'err')}
+        try{await launchWithConflictRetry(Object.assign({},m.saved_profile||{},{model:m.path}),m.name);
+          toast('Loading '+m.name+'…','ok');pollStatus(true)}
+        catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err')}
       }
     });
     items.push({
@@ -10848,8 +10964,12 @@ async function runAgentActionTemplate(tpl,params){
 
 function toggleAgentDrawer(force){
   const dr=$('#agentdrawer');if(!dr)return;
+  const wasFocusedInside=dr.contains(document.activeElement);
   dr.classList.toggle('open',typeof force==='boolean'?force:!dr.classList.contains('open'));
-  if(dr.classList.contains('open')){$('#ag-sb-in')?.focus();loadAgentStatus();loadAgentActions();}
+  const open=dr.classList.contains('open');
+  $('#agentdrawerbtn')?.setAttribute('aria-expanded',String(open));
+  if(open){$('#ag-sb-in')?.focus();loadAgentStatus();loadAgentActions();}
+  else if(wasFocusedInside)$('#agentdrawerbtn')?.focus();
 }
 $('#agentdrawerbtn')?.addEventListener('click',()=>toggleAgentDrawer());
 $('#ag-open-sidebar')?.addEventListener('click',()=>toggleAgentDrawer(true));
@@ -11047,14 +11167,19 @@ document.addEventListener('keydown',e=>{
   }
   if(e.metaKey||e.ctrlKey||e.altKey)return;
   if($$('dialog[open]').length)return;
+  if(e.key==='Escape'&&$('#agentdrawer')?.classList.contains('open')){
+    const menu=$('#ag-menu-panel');
+    if(menu&&!menu.hidden&&$('#agentdrawer').contains(document.activeElement)){toggleAgentMenu(false);$('#ag-menu-toggle')?.focus();return;}
+    toggleAgentDrawer(false);$('#agentdrawerbtn')?.focus();return;
+  }
   const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
   if(e.key==='Escape'&&document.body.classList.contains('nav-open')){closeNav();return;}
   if(e.key==='/'&&!typing){
     e.preventDefault();
-    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
+    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
     return;
   }
-  if(!typing&&TABS[Number(e.key)-1])setTab(TABS[Number(e.key)-1]);
+  if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?9:Number(e.key)-1;if(TABS[i])setTab(TABS[i]);}
 });
 
 /* ============================== boot ============================== */

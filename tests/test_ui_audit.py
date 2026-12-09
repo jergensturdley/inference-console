@@ -45,6 +45,8 @@ def login_script() -> str:
 def js_func(src: str, name: str) -> str:
     """Extract `function name(...){...}` by brace matching (helpers avoid braces in strings)."""
     i = src.index("function " + name + "(")
+    if src[max(0, i - 6):i] == "async ":
+        i -= 6
     j = src.index("{", i)
     depth = 0
     for k in range(j, len(src)):
@@ -365,3 +367,122 @@ def test_error_toasts_alert_copy_sticky_on_mobile():
     assert "setAttribute('role','alert')" in fn
     assert "label:'Copy'" in fn
     assert "kind==='err'&&MOBILE_MQ.matches" in fn
+
+
+# ----------------------------------------------------------------- item 7: download cancel
+def test_download_cancel_confirms_and_reports_errors():
+    js = main_script()
+    i = js.index("$('#downloads').addEventListener('click'")
+    handler = js[i:js.index("\n});", i)]
+    assert "confirmDlg('Cancel download'" in handler and "delete_part:true" in handler
+    da = js_func(js, "dlAction")
+    assert "toast(verb+' failed: '+err.message,'err')" in da
+    assert "DL_BUSY.add(" in da and "btn.disabled=true" in da
+    assert "'+dis+'>Cancel</button>" in js_func(js, "pollDownloads")
+
+
+# ----------------------------------------------------------------- item 9: VRAM estimate
+def test_launch_estimate_drops_stale_and_shows_error():
+    fn = js_func(main_script(), "updateLaunchPreview")
+    assert "const seq=++LD_SEQ" in fn
+    assert fn.count("if(seq!==LD_SEQ)return;") == 2
+    assert "'estimate failed: '+e.message" in fn
+
+
+# ----------------------------------------------------------------- item 11: digit shortcuts
+def test_tabs_follow_rail_order_and_zero_is_settings():
+    rail = re.findall(r'<button data-t="(\w+)"', panel.HTML)
+    m = re.search(r"const TABS=\[(.*?)\];", main_script())
+    tabs = re.findall(r"'(\w+)'", m.group(1))
+    assert tabs == rail and len(tabs) == 10 and tabs[9] == "settings"
+    js = main_script()
+    assert "e.key==='0'?9:Number(e.key)-1" in js
+    assert "<kbd>0</kbd> switch tabs" in panel.HTML
+    assert "aria-keyshortcuts" in js and "aria-current','page'" in js
+
+
+# ----------------------------------------------------------------- item 12: mobile CSS
+def test_mobile_and_touch_css():
+    h = panel.HTML
+    i = h.index("@media (max-width: 600px) {\n  .view-title")
+    block = h[i:h.index("}\n@media (pointer: coarse)", i)]
+    for bit in (".view-title", ".cmdbtn kbd", "#agentdrawerbtn .lbl", ".tele-strip { flex: 1 1 auto; min-width: 0; }",
+                ".toasts { top: 0.75rem; bottom: auto;"):
+        assert bit in block
+    assert "#hdrtext { min-width: 0; overflow: hidden; text-overflow: ellipsis;" in h
+    j = h.index("@media (pointer: coarse) {")
+    coarse = h[j:h.index("}\n}", j)]
+    assert ".btn.xs, .btn.sm { min-block-size: 2.125rem; }" in coarse and ".btn.danger" in coarse
+
+
+# ----------------------------------------------------------------- item 13: launch dialog
+def test_launch_dialog_keeps_edits():
+    h = panel.HTML
+    assert '<dialog id="launchdlg" closedby="closerequest">' in h
+    js = main_script()
+    assert "dlg.getAttribute('closedby')==='any'" in js      # polyfill must not light-dismiss it
+    assert "saveLaunchDraft();" in js_func(js, "schedLaunchPreview")
+    assert "loadLaunchDraft(m.path)" in js_func(js, "openLaunchModal")
+    assert "clearLaunchDraft(LD_MODEL.path)" in js
+    assert "l.htmlFor=c.id" in js
+
+
+# ----------------------------------------------------------------- item 14: logs
+def test_logs_follow_only_near_bottom_and_maya_has_controls():
+    js = main_script()
+    assert "nearBottom(el)" in js_func(js, "paintFilteredLog")
+    assert "nearBottom(p)" in js_func(js, "paintLog")
+    assert "if(nb)el.scrollTop=1e9" in js_func(js, "paintInto")
+    for i in ('id="mayalogfilter"', 'id="mayalogauto"', 'id="mayalogcopy"'):
+        assert i in panel.HTML
+    assert "paintFilteredLog($('#mayalog')" in js_func(js, "refreshMayaLog")
+    assert "tab==='maya')$('#mayalogfilter').focus()" in js
+
+
+@needs_node
+def test_near_bottom_js():
+    fn = js_func(main_script(), "nearBottom")
+    res = run_node(fn + ";console.log(JSON.stringify([nearBottom({scrollHeight:1000,scrollTop:600,clientHeight:380}),"
+                   "nearBottom({scrollHeight:1000,scrollTop:100,clientHeight:380})]))")
+    assert res == [True, False]
+
+
+# ----------------------------------------------------------------- item 15: Esc closes drawer
+def test_escape_closes_agent_drawer():
+    js = main_script()
+    i = js.index("document.addEventListener('keydown'")
+    kd = js[i:i + 2500]
+    assert "e.key==='Escape'&&$('#agentdrawer')?.classList.contains('open')" in kd
+    assert "toggleAgentDrawer(false);$('#agentdrawerbtn')?.focus()" in kd
+    assert "setAttribute('aria-expanded'" in js_func(js, "toggleAgentDrawer")
+
+
+# ----------------------------------------------------------------- item 16: load guards
+def test_load_confirms_replacement_and_offers_stop_and_retry():
+    js = main_script()
+    lw = js_func(js, "launchWithConflictRetry")
+    assert "ACTIVE.model!==body.model" in lw and "'Unload & load'" in lw
+    wr = js_func(js, "withConflictRetry")
+    assert "CONFLICT_STOPS.find(" in wr and "return await run()" in wr
+    assert js.count("launchWithConflictRetry(") >= 4    # def + row Load + dialog + palette
+    assert "post('/api/server/start'" not in js.replace(
+        "withConflictRetry(()=>post('/api/server/start',body))", "")
+
+
+@needs_node
+def test_conflict_retry_js():
+    js = main_script()
+    i = js.index("const CONFLICT_STOPS=[")
+    table = js[i:js.index("];", i) + 2]
+    code = (
+        "let USER_STOP_AT=0;const esc=s=>s;const posts=[];let tries=0;"
+        "async function post(u){posts.push(u)}"
+        "async function confirmDlg(){return true}"
+        "globalThis.setTimeout=(f)=>f();"
+        + table + js_func(js, "cancelled") + js_func(js, "withConflictRetry") +
+        ";(async()=>{const r=await withConflictRetry(async()=>{if(tries++===0)"
+        "throw new Error('Stop Maya first — this model needs its GPU VRAM.');return 'ok'});"
+        "let other='';try{await withConflictRetry(async()=>{throw new Error('model not found')})}catch(e){other=e.message}"
+        "console.log(JSON.stringify([r,posts,other]))})()"
+    )
+    assert run_node(code) == ["ok", ["/api/maya/stop"], "model not found"]
