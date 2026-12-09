@@ -2954,7 +2954,7 @@ _sess_lock = threading.Lock()
 _login_lock = threading.Lock()
 _sudo_sem = threading.BoundedSemaphore(1)
 _global_fails: deque = deque()
-LOGIN_WINDOW = 300
+LOGIN_WINDOW = 900   # matches pam_faillock's default fail_interval
 LOGIN_MAX_PER_IP = 5
 LOGIN_MAX_GLOBAL = 8
 
