@@ -483,3 +483,151 @@ def test_csrf_login_post_from_login_page_works(monkeypatch, login_env):
     assert r.status_code == 200
     r = c.post("/api/login", json={"password": "good"}, headers={"Origin": "http://evil.example"})
     assert r.status_code == 403
+
+
+# ------------------------------------------------------------------ 8. download resume
+class _Resp:
+    def __init__(self, status, headers, body=b""):
+        self.status_code, self.headers, self.body = status, headers, body
+        self.history = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError("bad", request=None, response=None)
+
+    def iter_bytes(self, n):
+        for i in range(0, len(self.body), 7):
+            yield self.body[i:i + 7]
+
+
+class _Server:
+    """Plays an HF-like file server: honours Range and If-Range against its ETag."""
+
+    def __init__(self, data, etag='"v1"', start_override=None, ignore_range=False):
+        self.data, self.etag, self.start_override, self.ignore_range = data, etag, start_override, ignore_range
+        self.requests = []
+
+    def __call__(self, method, url, headers=None, **kw):
+        h = dict(headers or {})
+        self.requests.append(h)
+        rng = h.get("Range")
+        if rng and not self.ignore_range and (h.get("If-Range") in (None, self.etag)):
+            start = int(rng.split("=")[1].rstrip("-"))
+            if start >= len(self.data):
+                return _Resp(416, {"content-range": f"bytes */{len(self.data)}"})
+            s = self.start_override if self.start_override is not None else start
+            body = self.data[s:]
+            return _Resp(206, {"etag": self.etag, "content-length": str(len(body)),
+                               "content-range": f"bytes {s}-{len(self.data) - 1}/{len(self.data)}"}, body)
+        return _Resp(200, {"etag": self.etag, "content-length": str(len(self.data))}, self.data)
+
+
+@pytest.fixture
+def dl(monkeypatch, tmp_path):
+    monkeypatch.setattr(panel, "_avalon_target_invalidate", lambda: None)
+    monkeypatch.setattr(panel.MGR, "log", lambda *a, **k: None)
+
+    def make(server, total=0, part=None, meta=None):
+        dest = tmp_path / "m.gguf"
+        tmp = tmp_path / "m.gguf.part"
+        if part is not None:
+            tmp.write_bytes(part)
+        if meta is not None:
+            (tmp_path / "m.gguf.part.meta").write_text(json.dumps(meta))
+        monkeypatch.setattr(httpx, "stream", server)
+        did = f"r:{tmp_path.name}"
+        job = {"id": did, "url": "https://hf/x", "dest": str(dest), "done": 0, "total": total,
+               "status": "queued", "cancel": False, "delete_part": False, "error": ""}
+        panel.DOWNLOADS[did] = job
+        panel._download_worker(did)
+        panel.DOWNLOADS.pop(did, None)
+        return job, dest, tmp
+    return make
+
+
+DATA = bytes(range(256)) * 40
+
+
+def test_fresh_download_writes_meta_then_cleans_up(dl):
+    srv = _Server(DATA)
+    job, dest, tmp = dl(srv)
+    assert job["status"] == "done", job
+    assert dest.read_bytes() == DATA
+    assert not tmp.exists() and not Path(str(tmp) + ".meta").exists()
+
+
+def test_resume_sends_if_range_and_appends(dl):
+    srv = _Server(DATA)
+    job, dest, _ = dl(srv, total=len(DATA), part=DATA[:1000], meta={"etag": '"v1"', "total": len(DATA)})
+    assert job["status"] == "done", job
+    assert srv.requests[0]["Range"] == "bytes=1000-"
+    assert srv.requests[0]["If-Range"] == '"v1"'
+    assert dest.read_bytes() == DATA
+
+
+def test_resume_after_upstream_change_restarts_from_zero(dl):
+    new = b"N" * len(DATA)
+    srv = _Server(new, etag='"v2"')     # If-Range mismatch -> server sends 200 full body
+    job, dest, _ = dl(srv, part=DATA[:1000], meta={"etag": '"v1"', "total": len(DATA)})
+    assert job["status"] == "done", job
+    assert dest.read_bytes() == new, "old bytes must not be stitched to the new file"
+
+
+def test_wrong_content_range_start_restarts(dl):
+    srv = _Server(DATA, start_override=0)   # server ignores our offset but says 206
+    job, dest, _ = dl(srv, part=DATA[:1000], meta={"etag": '"v1"', "total": len(DATA)})
+    assert job["status"] == "done", job
+    assert dest.read_bytes() == DATA
+    assert "Range" not in srv.requests[-1], "second pass must start from byte 0"
+
+
+def test_416_with_complete_part_publishes(dl):
+    srv = _Server(DATA)
+    job, dest, _ = dl(srv, part=DATA, meta={"etag": '"v1"', "total": len(DATA)})
+    assert job["status"] == "done"
+    assert dest.read_bytes() == DATA
+
+
+def test_416_with_oversized_part_does_not_blindly_rename(dl):
+    srv = _Server(DATA)
+    job, dest, _ = dl(srv, part=DATA + b"junk", meta={"etag": '"v1"', "total": len(DATA) + 4})
+    # 416 says the object is len(DATA) bytes: part is wrong, so it is refetched from 0
+    assert job["status"] == "done", job
+    assert dest.read_bytes() == DATA
+
+
+def test_final_size_mismatch_is_not_published(dl):
+    class Short(_Server):
+        def __call__(self, method, url, headers=None, **kw):
+            r = super().__call__(method, url, headers=headers, **kw)
+            r.body = r.body[:-10]          # connection closed early without an error
+            return r
+    job, dest, tmp = dl(Short(DATA))
+    assert job["status"] == "error" and "size mismatch" in job["error"]
+    assert not dest.exists()
+    assert tmp.exists(), "a short .part is kept so it can resume"
+
+
+def test_cancel_delete_part_also_drops_meta(tmp_path):
+    dest = tmp_path / "c.gguf"
+    part = tmp_path / "c.gguf.part"
+    meta = tmp_path / "c.gguf.part.meta"
+    part.write_bytes(b"x")
+    meta.write_text("{}")
+    did = "r:cancel-meta"
+    panel.DOWNLOADS[did] = {"id": did, "dest": str(dest), "cancel": False, "delete_part": False}
+    panel.api_cancel(panel.CancelBody(id=did, delete_part=True))
+    assert not part.exists() and not meta.exists()
+
+
+def test_content_range_parser():
+    assert panel._content_range("bytes 5-9/10") == (5, 10)
+    assert panel._content_range("bytes */10") == (None, 10)
+    assert panel._content_range("bytes 0-9/*") == (0, None)
+    assert panel._content_range("") == (None, None)

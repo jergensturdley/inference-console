@@ -2987,6 +2987,98 @@ def _dl_live(d: dict) -> bool:
     return bool(t and t.is_alive())
 
 
+def _content_range(h):
+    """(start, total) from a Content-Range header; either may be None."""
+    m = re.match(r"\s*bytes\s+(?:(\d+)-\d+|\*)/(\d+|\*)", h or "")
+    if not m:
+        return None, None
+    start = int(m.group(1)) if m.group(1) is not None else None
+    total = int(m.group(2)) if m.group(2) != "*" else None
+    return start, total
+
+
+def _dl_meta_path(tmp: Path) -> Path:
+    return tmp.with_name(tmp.name + ".meta")
+
+
+def _dl_discard(tmp: Path):
+    for p in (tmp, _dl_meta_path(tmp)):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _download_once(d: dict, tmp: Path) -> str:
+    """One HTTP pass. Returns "complete" when tmp holds the whole file as far as the
+    server is concerned, or "restart" when the partial file cannot be trusted and must be
+    fetched again from byte 0. A resume is only appended to when the server confirms the
+    same object (If-Range on the stored ETag) and the range starts exactly where the
+    partial file ends; otherwise a changed upstream file would be stitched into it."""
+    meta_path = _dl_meta_path(tmp)
+    resume_from = tmp.stat().st_size if tmp.exists() else 0
+    meta = _read_json(meta_path, {}) if resume_from > 0 else {}
+    if not isinstance(meta, dict):
+        meta = {}
+    d["done"] = resume_from
+    headers = dict(_hf_headers())
+    if resume_from > 0:
+        headers["Range"] = f"bytes={resume_from}-"
+        validator = str(meta.get("etag") or "")
+        if validator and not validator.startswith("W/"):  # If-Range needs a strong validator
+            headers["If-Range"] = validator
+    with httpx.stream("GET", d["url"], headers=headers, follow_redirects=True,
+                      timeout=httpx.Timeout(30, read=120)) as r:
+        if r.status_code == 416:
+            if d["cancel"]:
+                raise RuntimeError("paused")
+            _, total = _content_range(r.headers.get("content-range"))
+            total = total or int(meta.get("total") or 0) or int(d.get("total") or 0)
+            if resume_from > 0 and total and resume_from == total:
+                d["total"] = total
+                return "complete"
+            return "restart"
+        r.raise_for_status()
+        etag = r.headers.get("etag") or ""
+        linked = r.headers.get("x-linked-etag") or next(
+            (h.headers.get("x-linked-etag") for h in (getattr(r, "history", None) or [])
+             if h.headers.get("x-linked-etag")), "")
+        cl = int(r.headers.get("content-length") or 0)
+        if r.status_code == 206 and resume_from > 0:
+            start, total = _content_range(r.headers.get("content-range"))
+            if start != resume_from:
+                return "restart"
+            if total is None and cl:
+                total = resume_from + cl
+            known = int(meta.get("total") or 0)
+            if known and total and known != total:
+                return "restart"
+            if meta.get("etag") and etag and etag != meta["etag"]:
+                return "restart"
+            if not meta and total and d.get("total") and int(d["total"]) != total:
+                return "restart"  # legacy .part with no sidecar: at least the size must agree
+            mode = "ab"
+        else:
+            if r.status_code == 206:
+                start, total = _content_range(r.headers.get("content-range"))
+                if start not in (None, 0):
+                    return "restart"
+            else:
+                total = cl or None
+            d["done"] = 0
+            mode = "wb"
+        d["total"] = total or d["total"]
+        _write_json(meta_path, {"etag": etag or meta.get("etag", ""), "x_linked_etag": linked,
+                                "total": int(d["total"] or 0), "url": d["url"]})
+        with open(tmp, mode) as fh:
+            for chunk in r.iter_bytes(1 << 20):
+                if d["cancel"]:
+                    raise RuntimeError("paused")
+                fh.write(chunk)
+                d["done"] = fh.tell()
+    return "complete"
+
+
 def _download_worker(did: str):
     with _dl_lock:
         d = DOWNLOADS.get(did)
@@ -2996,41 +3088,25 @@ def _download_worker(did: str):
     dest = Path(d["dest"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    resume_from = tmp.stat().st_size if tmp.exists() else 0
-    d["done"] = resume_from
-    headers = dict(_hf_headers())
-    if resume_from > 0:
-        headers["Range"] = f"bytes={resume_from}-"
     try:
-        with httpx.stream("GET", d["url"], headers=headers, follow_redirects=True,
-                          timeout=httpx.Timeout(30, read=120)) as r:
-            if r.status_code == 416:  # range already complete
-                if d["cancel"]:
-                    raise RuntimeError("paused")
-                tmp.rename(dest)
-                d["status"] = "done"
-                _avalon_target_invalidate()
-                return
-            r.raise_for_status()
-            cl = int(r.headers.get("content-length", 0))
-            if r.status_code == 206 and resume_from > 0:
-                d["total"] = resume_from + cl if cl else d["total"]
-                mode = "ab"
-            else:
-                d["total"] = cl or d["total"]
-                d["done"] = 0
-                mode = "wb"
-            with open(tmp, mode) as fh:
-                for chunk in r.iter_bytes(1 << 20):
-                    if d["cancel"]:
-                        raise RuntimeError("paused")
-                    fh.write(chunk)
-                    d["done"] = fh.tell()
+        for attempt in range(2):
+            if _download_once(d, tmp) == "complete":
+                break
+            _dl_discard(tmp)   # upstream changed or the range was off: start over from 0
+        else:
+            raise RuntimeError("server range responses do not match the partial file; retry later")
         if d["cancel"]:
             # All chunks arrived before the cancel landed; don't publish a file the
             # user just cancelled.
             raise RuntimeError("paused")
-        tmp.rename(dest)
+        size = tmp.stat().st_size
+        total = int(d.get("total") or 0)
+        if total and size != total:
+            if size > total:
+                _dl_discard(tmp)
+            raise RuntimeError(f"size mismatch: have {size} of {total} bytes; not publishing")
+        os.replace(tmp, dest)
+        _dl_discard(tmp)       # drops the .part.meta sidecar
         d["status"] = "done"
         _avalon_target_invalidate()
         _model_cache.clear()
@@ -3043,10 +3119,7 @@ def _download_worker(did: str):
             # to here: unlinking from the request thread would leave the worker writing
             # to an unlinked inode and then failing its rename.
             if d.get("delete_part"):
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                _dl_discard(tmp)
                 with _dl_lock:
                     DOWNLOADS.pop(did, None)
         else:
@@ -3125,10 +3198,7 @@ def api_cancel(b: CancelBody):
         if b.delete_part and not live:
             # No worker holds the file open, so unlink and forget it here. A live worker
             # does that itself once its handle closes.
-            try:
-                Path(d["dest"] + ".part").unlink(missing_ok=True)
-            except OSError:
-                pass
+            _dl_discard(Path(d["dest"] + ".part"))
             DOWNLOADS.pop(b.id, None)
     return {"ok": True, "deferred_to_worker": live}
 
