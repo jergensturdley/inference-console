@@ -13,6 +13,7 @@ import tempfile
 
 import httpx
 import yaml
+import remote_engines
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
@@ -457,6 +458,7 @@ def bin_caps(binary: str) -> dict:
         "tbatch": "--threads-batch" in help_txt,
         "keep": bool(re.search(r"--keep\s", help_txt)),
         "jinja": "--jinja" in help_txt,
+        "rpc": _flag_live("--rpc"),
     }
     if not help_txt:   # unknown build: assume a modern llama.cpp
         caps.update(fa_value=True, ncmoe=True, metrics=True, ctk=True, mlock=True, no_mmap=True,
@@ -1304,7 +1306,7 @@ class ServerManager:
                    draft: str = "", draft_max: int = 16, draft_min: int = 0,
                    ot: str = "", tensor_split: str = "", tbatch: int | None = None,
                    keep: int | None = None, jinja: str = "on",
-                   port: int | None = None, host: str | None = None):
+                   port: int | None = None, host: str | None = None, rpc: str = ""):
         mp = Path(model)
         meta = next((m for m in scan_models()["models"] if m["path"] == model), None)
         igpu = preset.startswith("igpu")
@@ -1410,6 +1412,7 @@ class ServerManager:
             args += ["--mmproj", mm]
         if extra_args:
             args += extra_args.split()
+        args += remote_engines.rpc_args(rpc, caps)   # EXPERIMENTAL ggml rpc offload (F4)
         if port is not None:
             args += ["--port", str(port)]
         return args, preset, eff_ctx
@@ -1418,7 +1421,7 @@ class ServerManager:
     def start(self, model, preset="auto", extra_args="", ctx=None, ngl=None, threads=None,
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
-              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True):
+              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True, rpc=""):
         if preset not in ("cpu-only",) and not str(preset).startswith("igpu"):
             busy = _gpu_busy("llama")
             if busy:
@@ -1443,7 +1446,7 @@ class ServerManager:
             fa=fa, ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch,
             ncmoe=ncmoe, mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
             draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
-            jinja=jinja, port=port,
+            jinja=jinja, port=port, rpc=rpc,
         )
         if save_profile:
             profs = _read_json(LAUNCH_PROFILES_PATH, {})
@@ -4010,7 +4013,7 @@ def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool) -> di
     usage = {}
     timings = {}
     with httpx.stream(
-        "POST", f"http://127.0.0.1:{port}/v1/chat/completions",
+        "POST", f"{remote_engines.target_base(port)}/v1/chat/completions",
         headers=headers, json=payload,
         timeout=httpx.Timeout(15.0, read=120.0),
     ) as r:
@@ -5074,8 +5077,11 @@ def _current_llm(prefer: str | None = None):
             int(my.get("ctx") or 131072), MAYA.active_api_key(), "maya"
     return None
 
-def _chat_target():
-    """(port, api_key) for whichever server can answer chat completions right now, else None."""
+def _chat_target(target: str = ""):
+    """(port, api_key) for whichever server can answer chat completions right now, else None.
+    An explicit remote target ('remote:<id>') returns (base_url, api_key) instead."""
+    if target:
+        return remote_engines.chat_target(target)
     m = MGR.status()
     if m.get("running") and m.get("ready") and m["port"] != AVALON_PORT:
         return m["port"], ""
@@ -5650,6 +5656,7 @@ class StartBody(BaseModel):
     keep: int | None = None
     jinja: str = "on"
     save_profile: bool = True
+    rpc: bool = False          # EXPERIMENTAL: add --rpc <remote rpc_endpoints> (F4)
 
 @app.post("/api/server/start")
 def api_start(b: StartBody):
@@ -5661,6 +5668,7 @@ def api_start(b: StartBody):
         draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
         ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
         jinja=b.jinja, save_profile=b.save_profile,
+        rpc=remote_engines.rpc_endpoints() if b.rpc else "",
     )
 
 @app.post("/api/server/stop")
@@ -6146,6 +6154,29 @@ if (CFG.get("thermal_guard") or {}).get("enabled"):
 # never leave the GPU capped / fan in manual mode when the panel exits
 app.router.on_shutdown.append(THERMAL_GUARD.shutdown)
 
+# ---------------------------------------------------------------- remote engines (F4)
+def _record_remote_bench(entry):
+    benches = _read_json(BENCHMARKS_PATH, [])
+    benches.insert(0, entry)
+    _write_json(BENCHMARKS_PATH, benches[:100])
+
+remote_engines.setup(
+    get_cfg=lambda: CFG, save_cfg=lambda: _save_config_secure(),
+    bench_request=lambda *a, **k: _bench_request(*a, **k),
+    bench_prompts=lambda: BENCH_PROMPTS,
+    bench_long_prompt=lambda n: _bench_long_prompt(n),
+    record_bench=_record_remote_bench,
+    bin_caps=lambda: bin_caps(CFG.get("server_binary", BIN)),
+)
+app.include_router(remote_engines.router)
+app.router.on_startup.append(remote_engines.start_poller)   # not at import: tests stay offline
+app.router.on_shutdown.append(remote_engines.stop_poller)
+try:   # F2 proxy (sibling branch): feed it healthy remote hosts once both are merged
+    import proxy
+    proxy.register_backend_provider(remote_engines.backend_provider)
+except (ImportError, AttributeError):
+    pass
+
 # ---------------------------------------------------------------- private coding eval
 from eval_bench import EvalBench, EvalError      # noqa: E402  (needs _chat_target defined)
 
@@ -6594,7 +6625,8 @@ def api_agent_provider_test():
 @app.post("/api/chat")
 async def api_chat(req: Request):
     # _chat_target() probes engines over HTTP and may fork the strata CLI: keep it off the loop.
-    tgt = await run_in_threadpool(_chat_target)
+    target = (req.query_params.get("target") or "") if req is not None else ""   # F4: remote:<id>
+    tgt = await run_in_threadpool(_chat_target, target) if target else await run_in_threadpool(_chat_target)
     if not tgt:
         raise HTTPException(409, "no model ready — load one in the Models, Strata, Avalon, or Maya tab")
     MGR.touch()
@@ -6603,7 +6635,7 @@ async def api_chat(req: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "expected a JSON object body")
     body.setdefault("stream", True)
-    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    url = f"{remote_engines.target_base(port)}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     client = httpx.AsyncClient(timeout=None)
     async def gen():
