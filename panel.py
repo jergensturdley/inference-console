@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Inference Console — local model library, llama-server control, system vitals, chat.
 
-Single-file FastAPI app. Dependencies: fastapi, uvicorn, httpx.
+Entry point and compatibility facade: the code lives in the inference_console package,
+loaded and wired up below. Dependencies: fastapi, uvicorn, httpx.
 Config: ~/.config/inference-console/config.json (created with defaults on first run).
 """
 import json, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, tarfile, threading, time, uuid, zipfile, platform
@@ -24,161 +25,77 @@ import launch_knobs
 import gguf_tensors
 import vram_budget
 
-HOME = Path.home()
-APP_DIR = HOME / ".local/share/inference-console"
-CONFIG_PATH = HOME / ".config/inference-console/config.json"
-STATE_PATH = APP_DIR / "state.json"
-BIN = str(APP_DIR / "bin/llama-server")
-PORT = int(os.environ.get("INFER_CONSOLE_PORT") or os.environ.get("LFM_PANEL_PORT") or "8817")
-CHILD_PORTS = list(range(8830, 8840))
 
-DEFAULT_CONFIG = {
-    "model_dirs": [str(HOME / "models/lfm3")],
-    "server_binary": BIN,
-    "ctx": 8192,
-    "port_base": 8830,
-    "bind_host": "0.0.0.0",      # the admin API can launch arbitrary binaries — use 127.0.0.1 for local-only
-    "model_server_host": "127.0.0.1",  # 127.0.0.1 (local) or 0.0.0.0 (LAN) for model servers
-    "avalon_lan": False,
-    "avalon_api_key": "",
-    "idle_unload_min": 0,        # 0 = never auto-unload the panel's llama-server
-    "hf_token": "",              # falls back to $HF_TOKEN
-    "vram_reserve_mb": 512,      # headroom kept free by the fit estimator / optimizer
-    "avalon_tune": {},           # overrides for the Avalon launch line (see AVALON_TUNE_DEFAULTS)
-    "avalon_snapshots": [],      # saved one-click launch profiles (exact tune per snapshot)
-    "avalon_model": "",          # pin the Avalon tab to one pack path (empty = auto: newest complete Flash-Next)
-    "avalon_draft": "",          # MTP draft override (empty = first mtp-*.gguf next to the detected pack)
-    # Strata (github.com/Niko1221/Strata). strata_bin empty means "find it on PATH".
-    # strata_api_key is only used if you set it deliberately; Strata owns its own key.
-    "strata_bin": "",
-    "strata_port": 0,            # 0 = take the address the launch reported
-    "strata_alias": "",          # model name to advertise to coding agents
-    "strata_ctx": 8192,
-    "strata_api_key": "",
-    "strata_last": {},           # address/model reported by the last successful launch
-    # Optional LLM provider for the Optimization Agent (empty = deterministic + local fallback)
-    "agent_llm_provider": "custom",
-    "agent_llm_url": "",
-    "agent_llm_key": "",
-    "agent_llm_model": "",
-    "agent_llm_headers": "",
-    "agent_llm_fallback_local": True,
-    # Fallback commentary from the served model is skipped below this size (params from the
-    # GGUF size label, else file size): small models hallucinate launch advice.
-    "agent_llm_local_min_params_b": 7,
-    "agent_llm_local_min_file_gb": 4,
-    "thermal_guard": {},         # graduated GPU thermal & VRAM pressure guard settings
-    # Private coding eval (eval_bench.py): real repo tasks graded by their own test command.
-    "eval_tasks": "",            # manifest path; empty = ~/.local/share/inference-console/evals/tasks.json
-    "eval_max_turns": 4,         # fix attempts per task before the run is scored a fail
-    "eval_verifier_timeout": 900,
-    # Project Maya (~/project-maya). Empty means use MAYA_DIR / MAYA_ROCM_PATH defaults.
-    "maya_dir": "",
-    "maya_rocm_path": "",
-}
+# ---------------------------------------------------------------- package + compatibility facade
+# The code lives in the inference_console package (see README, Layout). This file is the entry
+# point and a compatibility facade: every global of every package module is re-exported here,
+# so `panel.X` keeps working for tests, lastgood/hf_rank/proxy (which read panel at call time)
+# and anyone else. Setting `panel.X` (monkeypatch) also rebinds X in every package module that
+# holds the same object, which keeps the single-namespace semantics the code was written for.
+import importlib  # noqa: E402
+import types  # noqa: E402
 
-# ---------------------------------------------------------------- config
-LEGACY_APP_DIR = HOME / ".local/share/lfm-panel"
-LEGACY_CONFIG = HOME / ".config/lfm-panel/config.json"
+_PKG = "inference_console"
+# Importing panel again (tests do, under a fresh HOME) must re-run every module, as the single
+# file did, so drop cached package modules first.
+for _k in [k for k in sys.modules if k == _PKG or k.startswith(_PKG + ".")]:
+    del sys.modules[_k]
+_PKG_MODULES: list = []
+# Module globals rebound at runtime via `global`; panel reads and writes them on the owner.
+_LIVE = {}
+_MISSING = object()
 
-def _migrate_legacy_paths():
-    """One-time rename from the old lfm-panel install layout. Only moves when the new
-    location is absent, so it is a no-op after the first run and never clobbers."""
-    try:
-        if not CONFIG_PATH.exists() and LEGACY_CONFIG.exists():
-            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(LEGACY_CONFIG), str(CONFIG_PATH))
-        if not APP_DIR.exists() and LEGACY_APP_DIR.exists():
-            shutil.move(str(LEGACY_APP_DIR), str(APP_DIR))
-    except OSError:
-        pass  # a failed migration must not brick the panel; it just starts with defaults
 
-def _atomic_write(path, data, mode=None, backup=False):
-    """Crash-safe replace of `path` with `data` (str or bytes).
+def _late_bind():
+    """Fill each module's forward references (its _LATE names) once they exist here."""
+    g = globals()
+    for mod in _PKG_MODULES:
+        for k in getattr(mod, "_LATE", ()):
+            if getattr(mod, k) is None and g.get(k) is not None:
+                setattr(mod, k, g[k])
 
-    Writes the real target when `path` is a symlink (so dotfile managers keep their link),
-    optionally copies the original to `<name>.bak` first, creates the temp file with the
-    final permissions (`mode`, else the existing file's mode, else 0o644) so a secret file is
-    never briefly world-readable, fsyncs it, renames it over the target and fsyncs the
-    directory best-effort. Returns the path actually written."""
-    real = Path(os.path.realpath(Path(path).expanduser()))
-    real.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        cur_mode = os.stat(real).st_mode & 0o7777
-    except FileNotFoundError:
-        cur_mode = None
-    if backup and cur_mode is not None:
-        shutil.copy2(real, real.with_name(real.name + ".bak"))
-    perm = mode if mode is not None else (cur_mode if cur_mode is not None else 0o644)
-    buf = data.encode() if isinstance(data, str) else bytes(data)
-    tmp = real.with_name(f".{real.name}.{secrets.token_hex(6)}.tmp")
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_EXCL, perm)
-    try:
-        try:
-            os.fchmod(fd, perm)  # umask may have narrowed the create mode
-        except (AttributeError, OSError):
-            pass
-        view = memoryview(buf)
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    os.close(fd)
-    try:
-        os.replace(tmp, real)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    try:
-        dfd = os.open(real.parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
-    return real
 
-def load_config():
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if not CONFIG_PATH.exists():
-        _atomic_write(CONFIG_PATH, json.dumps(DEFAULT_CONFIG, indent=2), mode=0o600)
-    try:
-        cfg = json.loads(CONFIG_PATH.read_text())
-        if not isinstance(cfg, dict):
-            raise ValueError("config root is not a JSON object")
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
-        # A torn or hand-broken config must not crash-loop the unit under systemd: park it
-        # next to the original for inspection and start from defaults.
-        bad = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.corrupt-{int(time.time())}")
-        try:
-            os.replace(CONFIG_PATH, bad)
-        except OSError:
-            bad = None
-        print(f"config: {CONFIG_PATH} is unreadable ({e}); moved to {bad}, using defaults",
-              file=sys.stderr, flush=True)
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-        try:
-            _atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2), mode=0o600)
-        except OSError:
-            pass
-    for k, v in DEFAULT_CONFIG.items():
-        cfg.setdefault(k, v)
-    return cfg
+def _load(name: str):
+    """Import inference_console.<name>, re-export its globals here and bind forward refs."""
+    mod = importlib.import_module(f"{_PKG}.{name}")
+    _PKG_MODULES.append(mod)
+    skip = set(getattr(mod, "_LATE", ())) | {"_LATE"}
+    g = globals()
+    for k, v in vars(mod).items():
+        if k.startswith("__") or k in skip or k in _LIVE or k == "router" or k.endswith("_router"):
+            continue
+        g.setdefault(k, v)
+    _late_bind()
+    return mod
 
-_migrate_legacy_paths()
-CFG = load_config()
-APP_DIR.mkdir(parents=True, exist_ok=True)
+
+def _live_owner(name: str):
+    return sys.modules[f"{_PKG}.{_LIVE[name]}"]
+
+
+def __getattr__(name):
+    if name in _LIVE:
+        return getattr(_live_owner(name), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+class _Facade(types.ModuleType):
+    def __setattr__(self, name, value):
+        if name in _LIVE:
+            setattr(_live_owner(name), name, value)
+            return
+        old = self.__dict__.get(name, _MISSING)
+        super().__setattr__(name, value)
+        if old is _MISSING:
+            return
+        for mod in _PKG_MODULES:
+            if mod.__dict__.get(name, _MISSING) is old:
+                mod.__dict__[name] = value
+
+
+sys.modules[__name__].__class__ = _Facade
+
+_config = _load("config")
 
 def _normalize_model_host(val) -> str:
     if isinstance(val, bool):
@@ -413,15 +330,6 @@ def _exit_tail(lines: list, n: int = 8) -> list:
     lines = [ln for ln in lines if ln and ln.strip()]
     errs = [ln for ln in lines if _LOG_ERR_RE.search(ln)]
     return [_redact_cmd(ln) for ln in (errs or lines)[-n:]]
-
-def _read_json(path: Path, default):
-    try:
-        return json.loads(path.read_text())
-    except Exception:
-        return default
-
-def _write_json(path: Path, data):
-    _atomic_write(path, json.dumps(data, indent=1))
 
 # ---------------------------------------------------------------- llama-server capabilities
 _caps_cache: dict = {}
@@ -4490,24 +4398,6 @@ def api_avalon_snapshot_delete(sid: str):
     CFG["avalon_snapshots"] = kept
     _save_config_secure()
     return {"ok": True}
-
-# ---------------------------------------------------------------- avalon access
-_cfg_lock = threading.RLock()
-
-def _save_config_secure():
-    """CFG holds secrets and is mutated from several request threads: serialise a snapshot
-    under the lock and write it atomically at 0600 (the temp file is born 0600 too)."""
-    import copy
-    with _cfg_lock:
-        for attempt in range(3):
-            try:
-                text = json.dumps(copy.deepcopy(CFG), indent=2)
-                break
-            except RuntimeError:  # another thread resized a nested dict mid-copy
-                if attempt == 2:
-                    raise
-                time.sleep(0.01)
-        _atomic_write(CONFIG_PATH, text, mode=0o600)
 
 _lan_ip_cache = {"ts": 0.0, "ip": "127.0.0.1"}
 
