@@ -27,7 +27,9 @@ if "panel" not in sys.modules:
 sys.path.insert(0, str(REPO))
 
 import panel  # noqa: E402
+import image_a1111 as A1  # noqa: E402
 import image_gen as IG  # noqa: E402
+import image_progress as IP  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 GOLD = REPO / "tests" / "golden"
@@ -58,9 +60,13 @@ PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08
 
 
 class FakeComfy:
-    """A ComfyUI double for the endpoints image_gen uses."""
+    """A ComfyUI double for the endpoints image_gen uses (plus an A1111 double on host forge.test)."""
 
     def __init__(self):
+        self.a1_auth = None
+        self.a1_payloads = []
+        self.a1_block = None          # threading.Event: hold txt2img until set
+        self.a1_interrupts = 0
         self.down = False
         self.prompts = {}          # prompt_id -> submitted prompt
         self.history = {}          # prompt_id -> history entry
@@ -70,6 +76,45 @@ class FakeComfy:
         self.uploads = []
         self.reject = None         # dict body for a 400 on /prompt
         self.userdata = {"workflows/02_Fast_Draft_8step.json": UI_WF}
+
+    def a1111(self, req: httpx.Request):
+        import base64
+        if self.a1_auth and req.headers.get("authorization") != "Basic " + base64.b64encode(self.a1_auth.encode()).decode():
+            return httpx.Response(401, json={"detail": "Not authenticated"})
+        p, m = req.url.path, req.method
+        if p == "/sdapi/v1/options":
+            return httpx.Response(200, json={"sd_model_checkpoint": "sdxl_base.safetensors [31e35c80fc]"})
+        if p == "/sdapi/v1/memory":
+            return httpx.Response(200, json={"ram": {"total": 64 << 30, "free": 40 << 30},
+                                             "cuda": {"system": {"total": 20 << 30, "free": 15 << 30}}})
+        if p == "/sdapi/v1/progress":
+            running = self.a1_block is not None and not self.a1_block.is_set()
+            return httpx.Response(200, json={"progress": 0.5 if running else 0, "eta_relative": 3.2,
+                                             "state": {"job_count": 1 if running else 0, "sampling_step": 5, "sampling_steps": 10},
+                                             "current_image": base64.b64encode(PNG).decode() if running else None})
+        if p == "/sdapi/v1/sd-models":
+            return httpx.Response(200, json=[{"title": "sdxl_base.safetensors [31e35c80fc]"}, {"title": "juggernaut.safetensors [aa]"}])
+        if p == "/sdapi/v1/samplers":
+            return httpx.Response(200, json=[{"name": "Euler a"}, {"name": "DPM++ 2M"}])
+        if p == "/sdapi/v1/schedulers":
+            return httpx.Response(200, json=[{"name": "automatic", "label": "Automatic"}, {"name": "karras"}])
+        if p == "/sdapi/v1/upscalers":
+            return httpx.Response(200, json=[{"name": "Latent"}, {"name": "R-ESRGAN 4x+"}])
+        if p == "/sdapi/v1/txt2img" and m == "POST":
+            self.a1_payloads.append(json.loads(req.content))
+            if self.a1_block is not None:
+                self.a1_block.wait(10)
+            n = self.a1_payloads[-1].get("batch_size", 1)
+            return httpx.Response(200, json={"images": [base64.b64encode(PNG).decode()] * n,
+                                             "info": json.dumps({"seed": self.a1_payloads[-1]["seed"]})})
+        if p == "/sdapi/v1/interrupt":
+            self.a1_interrupts += 1
+            if self.a1_block is not None:
+                self.a1_block.set()
+            return httpx.Response(200, json={})
+        if p == "/sdapi/v1/unload-checkpoint":
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={"detail": "Not Found"})
 
     def finish(self, pid, ok=True, err=None):
         msgs = [["execution_start", {"prompt_id": pid, "timestamp": 1000}]]
@@ -89,6 +134,8 @@ class FakeComfy:
         self.calls.append((req.method, req.url.path))
         if self.down:
             raise httpx.ConnectError("connection refused", request=req)
+        if req.url.host == "forge.test":
+            return self.a1111(req)
         p, m = req.url.path, req.method
         if p == "/system_stats":
             return httpx.Response(200, json={
@@ -106,8 +153,10 @@ class FakeComfy:
         if p == "/models":
             return httpx.Response(200, json=["checkpoints", "loras", "vae", "text_encoders", "diffusion_models", "custom_nodes"])
         if p.startswith("/models/"):
-            return httpx.Response(200, json={"diffusion_models": ["demo-turbo.safetensors"], "loras": ["demo_lora.safetensors"]}
-                                  .get(p.split("/")[-1], []))
+            return httpx.Response(200, json={
+                "diffusion_models": ["demo-turbo.safetensors", "krea2_turbo_bf16.safetensors", "flux-2-klein-base-4b.safetensors"],
+                "loras": ["demo_lora.safetensors"], "text_encoders": ["qwen3vl_4b_fp8_scaled.safetensors", "qwen_3_4b.safetensors"],
+                "vae": ["flux2-vae.safetensors"]}.get(p.split("/")[-1], []))
         if p == "/api/userdata" and req.url.params.get("dir") == "workflows":
             return httpx.Response(200, json=[k.split("/", 1)[1] for k in self.userdata])
         if p.startswith("/api/userdata/"):
@@ -130,6 +179,12 @@ class FakeComfy:
             return httpx.Response(200, json={pid: self.history[pid]} if pid in self.history else {})
         if p == "/history":
             return httpx.Response(200, json=self.history)
+        if p == "/templates/index.json":
+            return httpx.Response(200, json=json.loads((GOLD / "comfy_templates_index.json").read_text()))
+        if p.startswith("/templates/") and p.endswith(".json"):
+            name = p[len("/templates/"):-5]
+            src = {"image_krea2_turbo_t2i": KREA, "image_flux2_klein_text_to_image": KLEIN}.get(name)
+            return httpx.Response(200, json=src) if src else httpx.Response(404)
         if p == "/view":
             if req.url.params.get("filename", "").endswith(".png"):
                 return httpx.Response(200, content=PNG, headers={"content-type": "image/png"})
@@ -148,6 +203,13 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(IG, "_transport", httpx.MockTransport(fake))
     monkeypatch.setattr(IG.DEPS, "data_dir", tmp_path)
     IG._info_cache.clear()
+    IG._tpl_cache.clear()
+    IG._models_cache.clear()
+    IG._watchers.clear()
+    monkeypatch.setattr(IP, "_ws_connect", None)          # no websocket unless a test supplies one
+    monkeypatch.setattr(A1, "_transport", httpx.MockTransport(fake))
+    monkeypatch.setattr(A1, "_data_dir", tmp_path)
+    A1._runners.clear()
     # Other test modules re-import panel (fresh HOME), which re-runs image_gen.setup(); pin the
     # config hooks here so this module's requests and assertions see one config dict.
     cfg = {IG.CFG_KEY: {"hosts": []}}
@@ -221,16 +283,88 @@ def test_muted_node_dropped_and_notes_reroutes_primitives_handled():
     assert api["8"]["inputs"]["seed"] == 777              # primitive value lives in the target widget
 
 
-def test_subgraphs_and_missing_nodes_are_refused_clearly():
-    wf = copy.deepcopy(UI_WF)
-    wf["definitions"] = {"subgraphs": [{"id": "uuid-1", "name": "Text to Image"}]}
-    wf["nodes"].append({"id": 40, "type": "uuid-1"})
-    with pytest.raises(IG.ConvertError, match="Export \\(API\\)"):
-        IG.ui_to_api(wf, INFO)
+def test_missing_nodes_are_refused_clearly():
     wf = copy.deepcopy(UI_WF)
     wf["nodes"].append({"id": 41, "type": "SomeCustomNode"})
     with pytest.raises(IG.ConvertError, match="not installed"):
         IG.ui_to_api(wf, INFO)
+
+
+# ----------------------------------------------------------------- subgraphs (official templates)
+KREA = json.loads((GOLD / "comfy_template_krea2.json").read_text())
+KLEIN = json.loads((GOLD / "comfy_template_klein.json").read_text())
+
+
+def test_flatten_krea2_template_instance_values_and_links():
+    api = IG.ui_to_api(KREA, INFO)
+    assert not any(k == "30" for k in api) and "30:3" in api and "49" in api and "29" in api
+    ks = api["30:3"]["inputs"]
+    assert ks["seed"] == 594361197674106                      # value set on the instance, not the inner default
+    assert ks["positive"] == ["30:6", 0] and ks["negative"] == ["30:13", 0]
+    assert api["30:5"]["inputs"]["width"] == ["49", 0] and api["30:5"]["inputs"]["height"] == ["49", 1]
+    assert api["29"]["inputs"]["images"] == ["30:8", 0]       # parent link rewired to the inner output node
+    assert api["30:24"]["inputs"]["value"] is True and api["30:23"]["inputs"]["value"] is False
+    assert api["30:16"]["inputs"]["thinking"] is False and api["30:16"]["inputs"]["max_length"] == 512
+    # V3 dynamic combo: children sent as 'parent.child', in option order
+    tg = api["30:16"]["inputs"]
+    assert tg["sampling_mode"] == "on" and tg["sampling_mode.temperature"] == 0.7 and tg["sampling_mode.top_k"] == 64
+    assert tg["sampling_mode.seed"] == 0 and tg["use_default_template"] is True
+    assert "system_prompt" not in tg                           # forceInput: socket only, no widget slot
+    assert all(v["class_type"] not in ("MarkdownNote",) for v in api.values())
+
+
+def test_flatten_klein_template_proxy_widgets_and_bypassed_instance():
+    api = IG.ui_to_api(KLEIN, INFO)
+    assert {k.split(":")[0] for k in api} == {"9", "75", "76"}          # bypassed instance 77 and its SaveImage dropped
+    assert api["75:74"]["inputs"]["text"] == ["76", 0]                  # instance input linked from the parent
+    assert api["75:66"]["inputs"]["width"] == ["75:68", 0]
+    assert api["75:68"]["inputs"]["value"] == 1024                     # unlinked subgraph input: inner widget value
+
+
+def test_subgraph_fields_expose_what_the_author_exposed():
+    api = IG.ui_to_api(KREA, INFO)
+    fs = {f["key"]: f for f in IG.fields(api, INFO)}
+    assert fs["30:19.value"]["group"] == "prompt" and fs["30:19.value"]["label"] == "Text String (User Prompt)"
+    assert fs["30:18.value"]["group"] == "internal"                     # system prompt stays tucked away
+    assert fs["30:3.seed"]["role"] == "seed" and fs["30:3.steps"]["group"] == "internal"
+    assert fs["30:24.value"]["group"] == "options" and fs["30:24.value"]["label"] == "Prompt enhance"
+    assert fs["49.aspect_ratio"]["group"] == "main"
+    assert "30:16.sampling_mode" not in fs and fs["30:16.sampling_mode.temperature"]["group"] == "internal"
+    kfs = {f["key"]: f for f in IG.fields(IG.ui_to_api(KLEIN, INFO), INFO)}
+    assert kfs["75:68.value"]["label"] == "Width" and kfs["75:69.value"]["label"] == "Height"   # primitives named by use
+    assert kfs["76.value"]["role"] == "positive" and kfs["75:73.noise_seed"]["role"] == "seed"
+
+
+def test_nested_and_muted_subgraphs():
+    inner = {"id": "inner-sg", "name": "Inner", "inputs": [], "outputs": [{"name": "IMAGE", "type": "IMAGE", "linkIds": [2]}],
+             "nodes": [{"id": 1, "type": "LoadImage", "inputs": [], "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [2]}],
+                        "widgets_values": ["example.png", "image"]}],
+             "links": [{"id": 2, "origin_id": 1, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "IMAGE"}]}
+    outer = {"id": "outer-sg", "name": "Outer", "inputs": [], "outputs": [{"name": "IMAGE", "type": "IMAGE", "linkIds": [5]}],
+             "nodes": [{"id": 3, "type": "inner-sg", "inputs": [], "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [5]}]}],
+             "links": [{"id": 5, "origin_id": 3, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "IMAGE"}]}
+    ui = {"nodes": [{"id": 7, "type": "outer-sg", "inputs": [], "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [9]}]},
+                    {"id": 8, "type": "SaveImage", "inputs": [{"name": "images", "type": "IMAGE", "link": 9}], "widgets_values": ["x"]},
+                    {"id": 10, "type": "outer-sg", "mode": 2, "inputs": [], "outputs": []}],
+          "links": [[9, 7, 0, 8, 0, "IMAGE"]], "definitions": {"subgraphs": [inner, outer]}}
+    api = IG.ui_to_api(ui, INFO)
+    assert set(api) == {"7:3:1", "8"} and api["8"]["inputs"]["images"] == ["7:3:1", 0]
+    loop = {"id": "loop", "name": "Loop", "inputs": [], "outputs": [],
+            "nodes": [{"id": 1, "type": "loop", "inputs": [], "outputs": []}], "links": []}
+    with pytest.raises(IG.ConvertError, match="nested too deeply"):
+        IG.ui_to_api({"nodes": [{"id": 1, "type": "loop"}], "links": [], "definitions": {"subgraphs": [loop]}}, INFO)
+
+
+def test_model_family_and_alternatives():
+    assert IG.model_family("krea2_turbo_fp8_scaled.safetensors") == ("krea2", "turbo")
+    assert IG.model_family("flux-2-klein-4b.safetensors") == ("flux", "2", "klein", "4b")
+    have = ["krea2_turbo_bf16.safetensors", "krea2_other.safetensors", "wan_2.1_vae.safetensors"]
+    assert IG.model_alternative("krea2_turbo_fp8_scaled.safetensors", have) == "krea2_turbo_bf16.safetensors"
+    assert IG.model_alternative("qwen_image_vae.safetensors", have) is None
+    assert IG.model_alternative("vae.safetensors", have) is None         # one-token families are too vague
+    req = IG.required_models(KREA)
+    assert {m["name"] for m in req} == {"krea2_turbo_fp8_scaled.safetensors", "qwen3vl_4b_fp8_scaled.safetensors",
+                                        "qwen_image_vae.safetensors", "krea2_darkbrush.safetensors"}
 
 
 # ----------------------------------------------------------------- form fields
@@ -270,7 +404,7 @@ def test_apply_values_validates():
 # ----------------------------------------------------------------- HTTP surface
 def test_host_crud_and_probe(env):
     c, fake = env
-    assert c.get("/api/images").json() == {"hosts": []}
+    assert c.get("/api/images").json()["hosts"] == []
     hid = _add(c)
     assert c.post("/api/images", json={"base_url": BASE + "/"}).status_code == 409
     assert c.post("/api/images", json={"base_url": "ftp://x"}).status_code == 400
@@ -397,7 +531,7 @@ def test_upload_interrupt_free_models(env):
     assert st["state"] == "cancelled" and "error" not in st
     assert c.post(f"/api/images/{hid}/free", json={}).json() == {"ok": True}
     m = c.get(f"/api/images/{hid}/models").json()
-    assert m["diffusion_models"] == ["demo-turbo.safetensors"] and "custom_nodes" not in m
+    assert m["diffusion_models"][0] == "demo-turbo.safetensors" and "custom_nodes" not in m
 
 
 def test_object_info_is_cached(env):
@@ -436,3 +570,215 @@ def test_ui_tab_wired():
         assert f'id="{el}"' in html, el
     for sel in re.findall(r"\$\('#(ig-[\w-]+)'\)", js):
         assert f'id="{sel}"' in html, sel
+
+
+# ----------------------------------------------------------------- templates
+def _wait(fn, timeout=10.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.05)
+    raise AssertionError("timed out")
+
+
+def test_templates_listed_with_readiness_and_substitutes(env):
+    c, fake = env
+    hid = _add(c)
+    first = c.get(f"/api/images/{hid}/workflows").json()
+    assert first["templates_state"] in ("scanning", "done")
+    wl = _wait(lambda: (lambda r: r if r["templates_state"] == "done" else None)(c.get(f"/api/images/{hid}/workflows").json()))
+    t = {x["id"]: x for x in wl["templates"]}
+    assert set(t) == {"template:image_krea2_turbo_t2i", "template:image_flux2_klein_text_to_image"}   # api_ and video skipped
+    krea = t["template:image_krea2_turbo_t2i"]
+    assert krea["status"] == "download" and "qwen_image_vae.safetensors" in krea["missing_models"]
+    assert krea["substitutes"] == {"krea2_turbo_fp8_scaled.safetensors": "krea2_turbo_bf16.safetensors"}
+    assert t["template:image_flux2_klein_text_to_image"]["status"] == "ready"
+    form = c.get(f"/api/images/{hid}/form", params={"workflow": "template:image_krea2_turbo_t2i"}).json()
+    unet = next(f for f in form["fields"] if f["key"] == "30:10.unet_name")
+    assert unet["suggested"] == "krea2_turbo_bf16.safetensors"
+    miss = {m["name"]: m for m in form["missing_models"]}
+    assert miss["qwen_image_vae.safetensors"]["alternative"] is None and miss["qwen_image_vae.safetensors"]["url"].startswith("https://")
+    assert c.get(f"/api/images/{hid}/form", params={"workflow": "template:../x"}).status_code == 400
+    r = c.post(f"/api/images/{hid}/generate", json={"workflow": "template:image_flux2_klein_text_to_image",
+                                                   "values": {"76.value": "a fox", "75:68.value": 768}})
+    sent = fake.prompts[r.json()["jobs"][0]["prompt_id"]]
+    assert sent["76"]["inputs"]["value"] == "a fox" and sent["75:68"]["inputs"]["value"] == 768
+    assert "_ic" not in sent["75:68"]
+
+
+# ----------------------------------------------------------------- websocket progress
+def _preview_frame(pid, img=b"\xff\xd8\xff\xe0jpeg"):
+    import struct
+    meta = json.dumps({"prompt_id": pid, "image_type": "image/jpeg", "node_id": "8"}).encode()
+    return struct.pack(">I", 4) + struct.pack(">I", len(meta)) + meta + img
+
+
+def test_watcher_messages():
+    import struct
+    w = IP.Watcher("http://comfy.test:8188", connect=lambda *a, **k: None)
+    w.track("p1", EXPECTED_API)
+    w.handle(json.dumps({"type": "execution_start", "data": {"prompt_id": "p1"}}))
+    w.handle(json.dumps({"type": "execution_cached", "data": {"prompt_id": "p1", "nodes": ["1", "3"]}}))
+    w.handle(json.dumps({"type": "executing", "data": {"prompt_id": "p1", "node": "8", "display_node": "8"}}))
+    w.handle(json.dumps({"type": "progress", "data": {"prompt_id": "p1", "value": 3, "max": 8, "node": "8"}}))
+    w.handle(_preview_frame("p1"))
+    w.handle(struct.pack(">I", 1) + struct.pack(">I", 2) + b"\x89PNGlegacy")      # legacy frame -> current prompt
+    w.handle(_preview_frame("someone-else"))
+    w.handle(b"\x00")
+    w.handle("not json")
+    snap = w.snapshot("p1")
+    assert snap["step"] == 3 and snap["steps"] == 8 and snap["node_class"] == "KSampler"
+    assert snap["nodes_done"] == 2 and snap["nodes_total"] == len(EXPECTED_API) and snap["preview_seq"] == 2
+    assert w.preview("p1") == (b"\x89PNGlegacy", "image/png")
+    w.handle(json.dumps({"type": "execution_success", "data": {"prompt_id": "p1"}}))
+    w.handle(_preview_frame("p1"))                                           # late frames are ignored
+    assert w.snapshot("p1")["preview_seq"] == 2 and w.snapshot("nope") is None
+    assert IP.ws_url("https://h:1/sub", "c1") == "wss://h:1/sub/ws?clientId=c1"
+
+
+class FakeWS:
+    """websockets.sync.client.connect double: replays frames queued by the test."""
+
+    def __init__(self, frames):
+        import queue
+        self.frames, self.sent, self.url = frames, [], None
+        self.q = queue.Queue()
+
+    def __call__(self, url, **kw):
+        self.url = url
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def send(self, m):
+        self.sent.append(m)
+
+    def recv(self, timeout=None):
+        import queue
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError from None
+
+
+def test_generate_streams_progress_and_preview(env, monkeypatch):
+    c, fake = env
+    hid = _add(c)
+    ws = FakeWS([])
+    monkeypatch.setattr(IP, "_ws_connect", ws)
+    r = c.post(f"/api/images/{hid}/generate", json={"api": EXPECTED_API}).json()
+    job = r["jobs"][0]
+    pid = job["prompt_id"]
+    assert job["live"] is True and "clientId=inference-console-" in ws.url
+    assert json.loads(ws.sent[0])["data"]["supports_preview_metadata"] is True
+    body_client = IG._watchers[next(iter(IG._watchers))].client_id
+    assert body_client in ws.url
+    ws.q.put(json.dumps({"type": "progress", "data": {"prompt_id": pid, "value": 4, "max": 8, "node": "8"}}))
+    ws.q.put(_preview_frame(pid))
+    st = _wait(lambda: (lambda s: s if (s.get("progress") or {}).get("preview_seq") else None)(
+        c.get(f"/api/images/{hid}/jobs/{pid}").json()))
+    assert st["state"] == "queued" and st["progress"]["step"] == 4 and st["progress"]["node_class"] == "KSampler"
+    pv = c.get(f"/api/images/{hid}/jobs/{pid}/preview")
+    assert pv.status_code == 200 and pv.content.startswith(b"\xff\xd8") and pv.headers["cache-control"] == "no-store"
+    assert c.get(f"/api/images/{hid}/jobs/other/preview").status_code == 404
+    ws.q.put(json.dumps({"type": "execution_start", "data": {"prompt_id": pid}}))
+    _wait(lambda: IG._watchers[next(iter(IG._watchers))].snapshot(pid)["started"])
+    fake.pending = []          # left the queue, history not written yet
+    assert c.get(f"/api/images/{hid}/jobs/{pid}").json()["state"] == "running"
+    c.put(f"/api/images/{hid}", json={"previews": False})
+    r2 = c.post(f"/api/images/{hid}/generate", json={"api": EXPECTED_API}).json()
+    assert r2["jobs"][0]["live"] is False
+    for w in IG._watchers.values():
+        w.stop()
+
+
+# ----------------------------------------------------------------- A1111 / Forge / SD.Next
+def _add_a1(c, auth=None):
+    body = {"name": "forge", "base_url": "http://forge.test:7860", "kind": "a1111"}
+    if auth:
+        body["auth"] = auth
+    r = c.post("/api/images", json=body)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a1111_host_probe_and_auth_masking(env):
+    c, fake = env
+    fake.a1_auth = "joe:secret"
+    h = _add_a1(c, auth="joe:secret")
+    assert h["kind"] == "a1111" and h["has_auth"] is True and "auth" not in h
+    listed = c.get("/api/images").json()["hosts"][0]
+    assert "auth" not in listed and listed["status"]["reachable"] and listed["status"]["checkpoint"].startswith("sdxl_base")
+    assert listed["status"]["devices"][0]["vram_free"] == 15 << 30
+    t = c.post("/api/images/test", json={"base_url": "http://forge.test:7860", "kind": "a1111", "id": h["id"]}).json()
+    assert t["reachable"]
+    t = c.post("/api/images/test", json={"base_url": "http://forge.test:7860", "kind": "a1111", "auth": "joe:wrong"}).json()
+    assert not t["reachable"] and "unauthorized" in t["error"]
+    assert c.post("/api/images", json={"base_url": "http://x:1", "kind": "nope"}).status_code == 400
+    assert c.put(f"/api/images/{h['id']}", json={"auth": "no-colon"}).status_code == 400
+    assert c.put(f"/api/images/{h['id']}", json={"auth": ""}).json()["has_auth"] is False
+
+
+def test_a1111_form_generate_poll_view_history(env):
+    c, fake = env
+    hid = _add_a1(c)["id"]
+    wl = c.get(f"/api/images/{hid}/workflows").json()
+    assert wl["builtin"] == [{"id": "builtin:txt2img", "name": "Text to image"}] and wl["templates"] == []
+    form = c.get(f"/api/images/{hid}/form", params={"workflow": "builtin:txt2img"}).json()
+    fs = {f["key"]: f for f in form["fields"]}
+    assert fs["p.checkpoint"]["value"].startswith("sdxl_base") and "juggernaut.safetensors [aa]" in fs["p.checkpoint"]["choices"]
+    assert fs["p.sampler_name"]["value"] == "Euler a" and fs["p.scheduler"]["value"] == "automatic"
+    assert fs["p.seed"]["role"] == "seed" and fs["p.prompt"]["role"] == "positive"
+    r = c.post(f"/api/images/{hid}/generate", json={"workflow": "builtin:txt2img", "runs": 2, "values": {
+        "p.prompt": "a lighthouse", "p.seed": 7, "p.batch_size": 2, "p.checkpoint": "juggernaut.safetensors [aa]"}})
+    assert r.status_code == 200, r.text
+    jobs = r.json()["jobs"]
+    assert [j["seeds"]["p.seed"] for j in jobs] == [7, 8]
+    st = _wait(lambda: (lambda s: s if s["state"] == "done" else None)(c.get(f"/api/images/{hid}/jobs/{jobs[1]['prompt_id']}").json()))
+    assert len(st["outputs"]) == 2 and st["outputs"][0]["type"] == "local"
+    sent = fake.a1_payloads[0]
+    assert sent["prompt"] == "a lighthouse" and sent["seed"] == 7 and sent["batch_size"] == 2
+    assert sent["override_settings"] == {"sd_model_checkpoint": "juggernaut.safetensors [aa]"}
+    assert "checkpoint" not in sent and "hr_scale" not in sent and sent["send_images"] is True
+    o = st["outputs"][0]
+    v = c.get(f"/api/images/{hid}/view", params={"filename": o["filename"], "type": "local"})
+    assert v.status_code == 200 and v.content == PNG
+    for bad in ({"filename": "../config.json", "type": "local"}, {"filename": o["filename"], "type": "output"}):
+        assert c.get(f"/api/images/{hid}/view", params=bad).status_code == 400
+    hist = c.get(f"/api/images/{hid}/history").json()["items"]
+    assert {i["prompt_id"] for i in hist} == {j["prompt_id"] for j in jobs}
+    assert c.post(f"/api/images/{hid}/generate", json={"workflow": "user:x.json"}).status_code == 400
+    assert c.post(f"/api/images/{hid}/import", json={"name": "x", "workflow": UI_WF}).status_code == 400
+    assert c.post(f"/api/images/{hid}/upload", params={"filename": "a.png"}, content=PNG).status_code == 400
+    assert c.post(f"/api/images/{hid}/free", json={}).json() == {"ok": True}
+    assert c.get(f"/api/images/{hid}/models").json()["checkpoints"][0].startswith("sdxl_base")
+
+
+def test_a1111_progress_preview_and_cancel(env, monkeypatch):
+    import threading
+    c, fake = env
+    monkeypatch.setattr(A1, "PROGRESS_EVERY", 0.05)
+    hid = _add_a1(c)["id"]
+    fake.a1_block = threading.Event()
+    jobs = c.post(f"/api/images/{hid}/generate", json={"workflow": "builtin:txt2img", "runs": 2,
+                                                      "values": {"p.prompt": "x"}}).json()["jobs"]
+    first, second = jobs[0]["prompt_id"], jobs[1]["prompt_id"]
+    assert jobs[0]["seeds"]["p.seed"] >= 0                    # -1 ("random") resolved panel-side
+    st = _wait(lambda: (lambda s: s if (s.get("progress") or {}).get("preview_seq") else None)(
+        c.get(f"/api/images/{hid}/jobs/{first}").json()))
+    assert st["state"] == "running" and st["progress"]["step"] == 5 and st["progress"]["steps"] == 10 and st["progress"]["eta"] == 3.2
+    assert c.get(f"/api/images/{hid}/jobs/{first}/preview").content == PNG
+    q = c.get(f"/api/images/{hid}/jobs/{second}").json()
+    assert q["state"] == "queued" and q["position"] == 2
+    assert c.post(f"/api/images/{hid}/interrupt", params={"prompt_id": second}).json() == {"ok": True}
+    assert c.get(f"/api/images/{hid}/jobs/{second}").json()["state"] == "cancelled"
+    c.post(f"/api/images/{hid}/interrupt", params={"prompt_id": first})
+    st = _wait(lambda: (lambda s: s if s["state"] in ("done", "cancelled", "error") else None)(
+        c.get(f"/api/images/{hid}/jobs/{first}").json()))
+    assert st["state"] == "cancelled" and fake.a1_interrupts == 1 and len(fake.a1_payloads) == 1

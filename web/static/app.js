@@ -4294,15 +4294,17 @@ setInterval(()=>{
 
 /* ==== feature:images ==== */
 TAB_TITLES.images='Image Generation';
-const IG={hosts:[],host:null,wfs:null,form:null,jobs:[],at:0,edit:null};
+const IG={hosts:[],host:null,wfs:null,form:null,jobs:[],at:0,edit:null,tplAll:false,tplTimer:null};
 const igU=p=>'/api/images/'+encodeURIComponent(IG.host)+p;
 const igHost=()=>(IG.hosts||[]).find(h=>h.id===IG.host)||null;
+const igIsA1=h=>!!h&&h.kind==='a1111';
 const igGiB=b=>b==null?'—':(b/1073741824).toFixed(1)+' GiB';
+const igDev=n=>String(n||'GPU').replace(/^cuda:\d+\s*/,'').replace(/\s*:\s*native$/,'');
 const igViewUrl=o=>igU('/view?filename='+encodeURIComponent(o.filename)+'&subfolder='+encodeURIComponent(o.subfolder||'')+'&type='+encodeURIComponent(o.type||'output'));
 const igValsKey=()=>'ic.img.vals.'+IG.host+'.'+($('#ig-wf').value||'');
 async function igLoadHosts(){
   IG.at=Date.now();
-  try{IG.hosts=(await api('/api/images')).hosts||[]}
+  try{const r=await api('/api/images');IG.hosts=r.hosts||[];IG.progress=!!r.progress_available}
   catch(e){$('#ig-state').textContent='error: '+e.message;$('#ig-state').className='tag err';return}
   const want=IG.host||localStorage.getItem('ic.img.host');
   IG.host=(IG.hosts.find(h=>h.id===want)||IG.hosts[0]||{}).id||null;
@@ -4316,7 +4318,11 @@ function igRenderHost(){
   $('#ig-empty').classList.toggle('hide',!!h);$('#ig-work').classList.toggle('hide',!h);$('#ig-info').classList.toggle('hide',!h);
   const d=$('#nd-images');
   if(!h){$('#ig-state').textContent='';if(d)d.className='ndot';return}
+  const a1=igIsA1(h);
   $('#ig-open').href=h.base_url+'/';
+  $('#ig-open').textContent=a1?'Open web UI ↗':'Open in ComfyUI ↗';
+  $('#ig-free').title=a1?'Unload the checkpoint (POST /sdapi/v1/unload-checkpoint)':"Unload ComfyUI's models and free its VRAM (POST /free)";
+  $('#ig-importlbl').classList.toggle('hide',a1);$('#ig-tplrow').classList.toggle('hide',a1);
   const s=h.status||{},up=!!s.reachable;
   $('#ig-state').className='tag '+(s.disabled?'mut':up?'ok':'err');
   $('#ig-state').textContent=s.disabled?'disabled':up?'up · '+(s.latency_ms!=null?s.latency_ms+' ms':''):'down';
@@ -4324,9 +4330,11 @@ function igRenderHost(){
   if(d)d.className='ndot'+(up?' ok':s.disabled?'':' warn');
   const kv=[];
   if(up){
-    kv.push(['ComfyUI',s.version]);
-    (s.devices||[]).forEach(x=>kv.push([String(x.name||'GPU').replace(/^cuda:\d+\s*/,'').replace(/\s*:\s*native$/,''),igGiB(x.vram_free)+' free of '+igGiB(x.vram_total)]));
+    if(a1){kv.push([h.kind_label,'API']);if(s.checkpoint)kv.push(['checkpoint',s.checkpoint])}
+    else kv.push(['ComfyUI',s.version]);
+    (s.devices||[]).forEach(x=>kv.push([igDev(x.name),igGiB(x.vram_free)+' free of '+igGiB(x.vram_total)]));
     kv.push(['queue',(s.queue_running||0)+' running · '+(s.queue_pending||0)+' pending']);
+    if(!a1&&h.previews&&!IG.progress)kv.push(['live progress','install the websockets package']);
   }else if(s.error)kv.push(['error',s.error]);
   $('#ig-info').innerHTML=kv.map(x=>'<span class="tag">'+esc(x[0])+' <b>'+esc(x[1]==null?'—':x[1])+'</b></span>').join('');
 }
@@ -4334,33 +4342,56 @@ async function igOnTab(){
   await poll('imghosts',igLoadHosts);
   if(IG.host&&!IG.wfs)igLoadWorkflows();
 }
-async function igLoadWorkflows(keep){
+function igWfOptions(){
+  const w=IG.wfs||{},g=(lbl,arr)=>arr.length?'<optgroup label="'+esc(lbl)+'">'+arr.map(x=>'<option value="'+esc(x.id)+'"'+(x.title?' title="'+esc(x.title)+'"':'')+'>'+esc(x.name)+'</option>').join('')+'</optgroup>':'';
+  const tpl=w.templates||[],ready=tpl.filter(t=>t.status==='ready'),subs=tpl.filter(t=>t.status==='subs'),need=tpl.filter(t=>t.status==='download');
+  const subsOpts=subs.map(t=>Object.assign({},t,{title:'Uses installed variants: '+Object.entries(t.substitutes||{}).map(x=>x[0]+' → '+x[1]).join(', ')}));
+  const needOpts=need.map(t=>Object.assign({},t,{name:t.name+' (needs '+(t.missing_models.length?t.missing_models.length+' model'+(t.missing_models.length>1?'s':''):'nodes')+')',
+    title:(t.missing_models.length?'Missing: '+t.missing_models.join(', '):'')+(t.missing_nodes.length?' Missing nodes: '+t.missing_nodes.join(', '):'')}));
+  return {html:g('Built in',w.builtin||[])+g('Saved in ComfyUI',w.user||[])+g('Imported into the panel',w.panel||[])
+    +g('ComfyUI templates (ready to run)',ready)+g('ComfyUI templates (with installed model variants)',subsOpts)+(IG.tplAll?g('ComfyUI templates (need downloads)',needOpts):''),
+    all:(w.builtin||[]).concat(w.user||[],w.panel||[],ready,subs,IG.tplAll?need:[]),ready:ready.length+subs.length,need:need.length};
+}
+async function igLoadWorkflows(keep,refresh){
   if(!IG.host)return;
   const sel=$('#ig-wf'),prev=keep||sel.value||localStorage.getItem('ic.img.wf.'+IG.host)||'';
-  sel.innerHTML='<option value="">Loading…</option>';
-  try{IG.wfs=await api(igU('/workflows'))}
+  if(!IG.wfs)sel.innerHTML='<option value="">Loading…</option>';
+  try{IG.wfs=await api(igU('/workflows'+(refresh?'?refresh=1':'')))}
   catch(e){sel.innerHTML='<option value="">(unavailable)</option>';$('#ig-form').innerHTML='<p class="hint" style="color:var(--err)">'+esc(e.message)+'</p>';return}
-  const g=(lbl,arr)=>arr.length?'<optgroup label="'+esc(lbl)+'">'+arr.map(w=>'<option value="'+esc(w.id)+'">'+esc(w.name)+'</option>').join('')+'</optgroup>':'';
-  const all=(IG.wfs.user||[]).concat(IG.wfs.panel||[]);
-  sel.innerHTML=all.length?'<option value="">Choose a workflow…</option>'+g('Saved in ComfyUI',IG.wfs.user||[])+g('Imported into the panel',IG.wfs.panel||[])
-    :'<option value="">No workflows yet</option>';
-  $('#ig-wfhint').innerHTML=IG.wfs.user_error?'<span style="color:var(--err)">Could not list ComfyUI workflows: '+esc(IG.wfs.user_error)+'</span>'
-    :all.length?'Workflows saved in ComfyUI appear automatically. Edit them there with <b>Open in ComfyUI</b>.'
+  const o=igWfOptions(),w=IG.wfs;
+  sel.innerHTML=o.all.length?'<option value="">Choose a workflow…</option>'+o.html:'<option value="">No workflows yet</option>';
+  const a1=igIsA1(igHost());
+  let hint=a1?'A1111-style servers have no workflows: the built-in text-to-image form maps to <code>/sdapi/v1/txt2img</code>.'
+    :o.all.length?'Workflows saved in ComfyUI appear automatically. Edit them there with <b>Open in ComfyUI</b>.'
     :'Save a workflow in ComfyUI (Workflow &gt; Save) or import one here.';
-  if(all.some(w=>w.id===prev))sel.value=prev;
-  igLoadForm();
+  if(w.user_error)hint='<span style="color:var(--err)">Could not list ComfyUI workflows: '+esc(w.user_error)+'</span>';
+  $('#ig-wfhint').innerHTML=hint;
+  const ts=$('#ig-tplstate');
+  ts.textContent=w.templates_state==='scanning'?'Checking official templates against installed models…'
+    :w.templates_state==='error'?'Templates unavailable: '+(w.templates_error||'error')
+    :w.templates_state==='done'?o.ready+' ready · '+o.need+' need downloads':'';
+  clearTimeout(IG.tplTimer);
+  if(w.templates_state==='scanning')IG.tplTimer=setTimeout(()=>{if(tab==='images')igLoadWorkflows()},2500);
+  if(o.all.some(x=>x.id===prev))sel.value=prev;
+  // re-polls while templates scan must not rebuild the form (it would drop unsaved edits)
+  if(!IG.form||IG.form.workflow!==sel.value)igLoadForm();
 }
 function igFieldHtml(f){
   const id='igf-'+f.key.replace(/[^A-Za-z0-9_-]/g,'_'),v=f.value;
-  const lab='<label for="'+id+'" title="'+esc(f.class_type+' #'+f.node+' · '+f.input)+'">'+esc(f.label)+'</label>';
+  const lab='<label for="'+id+'" title="'+esc(f.class_type+' #'+f.node+' · '+f.input+(f.subgraph?' · in '+f.subgraph:''))+'">'+esc(f.label)+'</label>';
   const attrs=' id="'+id+'" data-igkey="'+esc(f.key)+'" data-igtype="'+f.type+'"';
   let inp;
-  if(f.type==='text')inp='<textarea'+attrs+' rows="'+(f.role==='negative'?2:4)+'" style="resize:vertical">'+esc(v==null?'':v)+'</textarea>';
+  if(f.type==='text')inp='<textarea'+attrs+' rows="'+(f.role==='negative'?2:f.group==='prompt'?4:2)+'" style="resize:vertical">'+esc(v==null?'':v)+'</textarea>';
   else if(f.type==='combo'){
-    const ch=(f.choices||[]).map(String),cur=String(v);
+    const ch=(f.choices||[]).map(String);let cur=String(v);
+    let note='';
+    if(ch.length&&!ch.includes(cur)&&f.suggested&&ch.includes(String(f.suggested))){
+      note='<span class="hint">Workflow names '+esc(cur)+'; using the installed '+esc(f.suggested)+'</span>';cur=String(f.suggested);
+    }
+    const missing=ch.length&&!ch.includes(cur);
     if(!ch.includes(cur))ch.unshift(cur);
     inp='<select'+attrs+'>'+ch.map(c=>'<option'+(c===cur?' selected':'')+'>'+esc(c)+'</option>').join('')+'</select>'
-      +((f.choices||[]).length&&!(f.choices||[]).map(String).includes(cur)?'<span class="hint" style="color:var(--err)">Not installed on this server</span>':'');
+      +(missing?'<span class="hint" style="color:var(--err)">Not installed on this server: pick another</span>':note);
   }
   else if(f.type==='bool')return '<div class="field"><label class="switch"><input type="checkbox"'+attrs+(v?' checked':'')+'><span class="track"></span><span class="hint">'+esc(f.label)+'</span></label></div>';
   else if(f.type==='int'||f.type==='float'){
@@ -4387,9 +4418,15 @@ async function igLoadForm(refresh){
   const fs=IG.form.fields.map(f=>(f.key in saved&&f.type!=='image')?Object.assign({},f,{value:saved[f.key]}):f);
   const grp=g=>fs.filter(f=>f.group===g);
   const sect=(arr,cls)=>arr.length?'<div class="form-grid'+(cls||'')+'" style="margin-bottom:10px">'+arr.map(igFieldHtml).join('')+'</div>':'';
-  const det=(title,arr,open)=>arr.length?'<details'+(open?' open':'')+' style="margin-top:8px"><summary>'+esc(title)+' <span class="hint">('+arr.length+')</span></summary><div style="margin-top:8px">'+sect(arr)+'</div></details>':'';
-  box.innerHTML=sect(grp('prompt'))+sect(grp('image'))+sect(grp('main'),' ig-compact')
-    +det('Models',grp('model'))+det('Sampler',grp('advanced'))+det('All other inputs',grp('other'))
+  const det=(title,arr,open,hint)=>arr.length?'<details'+(open?' open':'')+' style="margin-top:8px"><summary>'+esc(title)+' <span class="hint">('+arr.length+')</span></summary><div style="margin-top:8px">'+(hint?'<p class="hint" style="margin:0 0 8px">'+hint+'</p>':'')+sect(arr)+'</div></details>':'';
+  const miss=IG.form.missing_models||[];
+  const hard=miss.filter(m=>!m.alternative);
+  box.innerHTML=(hard.length?'<div class="ig-warn"><b>Models this workflow expects are not installed:</b> '
+      +hard.map(m=>esc(m.name)+' <span class="hint">('+esc(m.directory)+')</span>'+(m.url&&/^https:\/\//.test(m.url)?' <a href="'+esc(m.url)+'" target="_blank" rel="noopener">download</a>':'')).join(', ')
+      +'<br><span class="hint">Pick installed models below, or download these into ComfyUI first.</span></div>':'')
+    +sect(grp('prompt'))+sect(grp('image'))+sect(grp('main'),' ig-compact')+sect(grp('options'),' ig-compact')
+    +det('Models',grp('model'),grp('model').some(f=>f.type==='combo'&&(f.choices||[]).length&&!f.choices.map(String).includes(String(f.value))))+det('Sampler',grp('advanced'))+det('All other inputs',grp('other'))
+    +det('Inside subgraphs',grp('internal'),false,'Settings the workflow author kept inside a subgraph. Change them only if you know the workflow.')
     +(IG.form.outputs&&IG.form.outputs.length?'':'<p class="hint" style="color:var(--err)">No output node: add a Save Image node in ComfyUI.</p>')
     +(fs.length?'':'<p class="hint">This workflow has no editable inputs; Generate runs it as saved.</p>');
   $('#ig-go').disabled=false;
@@ -4405,15 +4442,24 @@ function igValues(){
   try{localStorage.setItem(igValsKey(),JSON.stringify(save))}catch(_){}
   return vals;
 }
+function igProgressHtml(j){
+  const p=(j.st||{}).progress;if(!p)return '';
+  let pct=0,txt='';
+  if(p.steps>0){pct=Math.round(100*p.step/p.steps);txt=(p.node_class?p.node_class+' · ':'')+'step '+p.step+'/'+p.steps+(p.eta!=null?' · ~'+p.eta+' s left':'')}
+  else if(p.nodes_total){pct=Math.round(100*p.nodes_done/p.nodes_total);txt=(p.node_class?p.node_class+' · ':'')+p.nodes_done+'/'+p.nodes_total+' nodes'}
+  const pv=p.preview_seq?'<img class="ig-preview" alt="Live preview" src="'+esc('/api/images/'+encodeURIComponent(j.host)+'/jobs/'+encodeURIComponent(j.id)+'/preview?v='+p.preview_seq)+'">':'';
+  return '<div class="ig-prog"><div class="bar"><i style="width:'+pct+'%"></i></div><span class="hint">'+esc(txt)+'</span></div>'+pv;
+}
 function igJobCard(j){
   const st=j.st||{},state=st.state||'queued',el=((j.end||Date.now())-j.t0)/1000;
   const tone={done:'ok',error:'err',running:'acc',queued:'mut',unknown:'warn',cancelled:'mut'}[state]||'mut';
-  const imgs=(st.outputs||[]).filter(o=>o.kind==='images').map(o=>{const u=igViewUrl(o);
+  const imgs=(st.outputs||[]).filter(o=>o.kind==='images').map(o=>{const u='/api/images/'+encodeURIComponent(j.host)+'/view?filename='+encodeURIComponent(o.filename)+'&subfolder='+encodeURIComponent(o.subfolder||'')+'&type='+encodeURIComponent(o.type||'output');
     return '<a href="'+esc(u)+'" target="_blank" rel="noopener" class="ig-shot"><img src="'+esc(u)+'" alt="'+esc(o.filename)+'" loading="lazy" data-igcheck="1"></a>'}).join('');
   return '<div class="ig-job" data-igjob="'+esc(j.id)+'"><div class="kvs" style="margin-bottom:6px"><span class="tag '+tone+'">'+esc(state)+(st.position?' #'+st.position:'')+'</span>'
     +'<span class="tag mut">'+esc((st.secs!=null?st.secs:el.toFixed(0)))+' s</span>'
     +(j.seed!=null?'<span class="tag mut" title="Seed">seed '+esc(j.seed)+'</span>':'')
     +'<span class="hint" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(j.label)+'">'+esc(j.label)+'</span></div>'
+    +(state==='running'||state==='queued'?igProgressHtml(j):'')
     +(st.error?'<p class="hint" style="color:var(--err);word-break:break-word">'+esc(st.error)+'</p>':'')
     +(imgs?'<div class="ig-grid">'+imgs+'</div>':'')+'</div>';
 }
@@ -4456,9 +4502,10 @@ async function igPollJobs(){
 setInterval(()=>{if(!document.hidden&&IG.jobs.some(j=>!j.end))poll('imgjobs',igPollJobs)},1000);
 setInterval(()=>{if(document.hidden)return;const every=tab==='images'?5000:60000;
   if(Date.now()-IG.at>=every)poll('imghosts',igLoadHosts)},1000);
-$('#ig-host').addEventListener('change',e=>{IG.host=e.target.value;localStorage.setItem('ic.img.host',IG.host);IG.wfs=null;igRenderHost();igLoadWorkflows()});
+$('#ig-host').addEventListener('change',e=>{IG.host=e.target.value;localStorage.setItem('ic.img.host',IG.host);IG.wfs=null;IG.form=null;igRenderHost();igLoadWorkflows()});
 $('#ig-wf').addEventListener('change',()=>igLoadForm());
-$('#ig-wfref').addEventListener('click',async()=>{await igLoadWorkflows();if($('#ig-wf').value)igLoadForm(true)});
+$('#ig-wfref').addEventListener('click',async()=>{await igLoadWorkflows(null,true);if($('#ig-wf').value)igLoadForm(true)});
+$('#ig-tplall').addEventListener('change',e=>{IG.tplAll=e.target.checked;igLoadWorkflows()});
 $('#ig-form').addEventListener('click',e=>{
   const d=e.target.closest('[data-igdice]');if(!d)return;
   const el=$('#'+d.dataset.igdice);if(el)el.value=String(Math.floor(Math.random()*2**32));
@@ -4499,7 +4546,7 @@ $('#ig-cancel').addEventListener('click',async()=>{
 });
 $('#ig-free').addEventListener('click',async()=>{
   const b=$('#ig-free');b.disabled=true;
-  try{await post(igU('/free'),{unload_models:true,free_memory:true});toast('ComfyUI models unloaded','ok');setTimeout(igLoadHosts,1500)}
+  try{await post(igU('/free'),{unload_models:true,free_memory:true});toast('Models unloaded','ok');setTimeout(igLoadHosts,1500)}
   catch(e){toast('Free VRAM failed: '+e.message,'err')}
   b.disabled=false;
 });
@@ -4507,10 +4554,10 @@ $('#ig-histref').addEventListener('click',async()=>{
   const b=$('#ig-histref');b.disabled=true;
   try{
     const r=await api(igU('/history?limit=24'));
-    const box=$('#ig-results');
-    box.innerHTML=(r.items||[]).length?'<p class="hint" style="margin:0 0 8px">Recent on '+esc((igHost()||{}).name||'')+' (includes runs started in ComfyUI). <a href="#" id="ig-backjobs">Back to this session</a></p><div class="ig-grid">'
+    const box=$('#ig-results'),a1=igIsA1(igHost());
+    box.innerHTML=(r.items||[]).length?'<p class="hint" style="margin:0 0 8px">'+(a1?'Recent images the panel saved for ':'Recent on ')+esc((igHost()||{}).name||'')+(a1?'':' (includes runs started in ComfyUI)')+'. <a href="#" id="ig-backjobs">Back to this session</a></p><div class="ig-grid">'
       +r.items.flatMap(it=>it.outputs.map(o=>{const u=igViewUrl(o);return '<a href="'+esc(u)+'" target="_blank" rel="noopener" class="ig-shot" title="'+esc(o.filename)+'"><img src="'+esc(u)+'" alt="'+esc(o.filename)+'" loading="lazy" data-igcheck="1"></a>'})).join('')+'</div>'
-      :'<p class="hint">No image outputs in the server history.</p>';
+      :'<p class="hint">No image outputs yet.</p>';
     const back=$('#ig-backjobs');if(back)back.addEventListener('click',ev=>{ev.preventDefault();igRenderJobs()});
   }catch(e){toast('History failed: '+e.message,'err')}
   b.disabled=false;
@@ -4528,38 +4575,53 @@ $('#ig-wfdel').addEventListener('click',async()=>{
   try{await api(igU('/workflows/'+encodeURIComponent(name)),{method:'DELETE'});toast('Deleted '+name,'ok');igLoadWorkflows('')}
   catch(e){toast('Delete failed: '+e.message,'err')}
 });
+function igKindUi(){
+  const a1=$('#ig-kind').value==='a1111';
+  $('#ig-authf').classList.toggle('hide',!a1);$('#ig-prevf').classList.toggle('hide',a1);
+  $('#ig-url').placeholder=a1?'e.g. http://192.168.1.50:7860':'e.g. http://192.168.1.50:8188';
+  $('#ig-kindhint').innerHTML=a1?'Start the server with <code>--api</code> (and <code>--listen</code> for another machine). Works with AUTOMATIC1111, Forge and SD.Next.'
+    :'ComfyUI must listen on an address the panel can reach (<code>--listen 0.0.0.0</code> for another machine).';
+}
 function igOpenDlg(h){
   IG.edit=h||null;
-  $('#ig-dlgtitle').textContent=h?'Edit '+h.name:'Add ComfyUI server';
+  $('#ig-dlgtitle').textContent=h?'Edit '+h.name:'Add image server';
   $('#ig-name').value=h?h.name:'';$('#ig-url').value=h?h.base_url:'';$('#ig-enabled').checked=h?!!h.enabled:true;
-  $('#ig-hdel').classList.toggle('hide',!h);$('#ig-testres').textContent='';
+  $('#ig-kind').value=h?h.kind:'comfyui';$('#ig-auth').value='';
+  $('#ig-auth').placeholder=h&&h.has_auth?'(saved: leave blank to keep)':'user:password (optional)';
+  $('#ig-previews').checked=h?h.previews!==false:true;
+  $('#ig-hdel').classList.toggle('hide',!h);$('#ig-testres').textContent='';igKindUi();
   $('#igdlg').showModal();$('#ig-url').focus();
 }
+$('#ig-kind').addEventListener('change',igKindUi);
 $('#ig-add').addEventListener('click',()=>igOpenDlg(null));
 $('#ig-edit').addEventListener('click',()=>igOpenDlg(igHost()));
 $('#ig-test').addEventListener('click',async()=>{
   const box=$('#ig-testres'),url=$('#ig-url').value.trim();if(!url){box.textContent='Enter a base URL first.';return}
   box.textContent='Testing…';
-  try{const r=await post('/api/images/test',{base_url:url});
-    box.innerHTML=r.reachable?'<span style="color:var(--success)">Reachable</span> · ComfyUI '+esc(r.version||'?')+' · '+esc(r.latency_ms)+' ms'
-      +((r.devices||[]).length?' · '+esc(r.devices.map(d=>String(d.name||'').replace(/^cuda:\d+\s*/,'').replace(/\s*:\s*native$/,'')+' '+igGiB(d.vram_free)+' free').join(', ')):'')
+  const body={base_url:url,kind:$('#ig-kind').value};
+  if($('#ig-auth').value.trim())body.auth=$('#ig-auth').value.trim();else if(IG.edit)body.id=IG.edit.id;
+  try{const r=await post('/api/images/test',body);
+    box.innerHTML=r.reachable?'<span style="color:var(--success)">Reachable</span> · '+(r.checkpoint?'checkpoint '+esc(r.checkpoint):'ComfyUI '+esc(r.version||'?'))+' · '+esc(r.latency_ms)+' ms'
+      +((r.devices||[]).length?' · '+esc(r.devices.map(d=>igDev(d.name)+' '+igGiB(d.vram_free)+' free').join(', ')):'')
       :'<span style="color:var(--err)">Unreachable: '+esc(r.error||'no answer')+'</span>';
   }catch(e){box.innerHTML='<span style="color:var(--err)">'+esc(e.message)+'</span>'}
 });
 $('#ig-hform').addEventListener('submit',async e=>{
   e.preventDefault();
-  const b={name:$('#ig-name').value.trim(),base_url:$('#ig-url').value.trim(),enabled:$('#ig-enabled').checked};
+  const b={name:$('#ig-name').value.trim(),base_url:$('#ig-url').value.trim(),enabled:$('#ig-enabled').checked,
+    kind:$('#ig-kind').value,previews:$('#ig-previews').checked};
+  if($('#ig-auth').value.trim())b.auth=$('#ig-auth').value.trim();
   try{
     const r=IG.edit?await api('/api/images/'+encodeURIComponent(IG.edit.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
       :await post('/api/images',b);
     $('#igdlg').close();toast('Saved '+r.name,'ok');
-    IG.host=r.id;localStorage.setItem('ic.img.host',r.id);IG.wfs=null;await igLoadHosts();igLoadWorkflows();
+    IG.host=r.id;localStorage.setItem('ic.img.host',r.id);IG.wfs=null;IG.form=null;await igLoadHosts();igLoadWorkflows();
   }catch(err){toast('Save failed: '+err.message,'err')}
 });
 $('#ig-hdel').addEventListener('click',async()=>{
   const h=IG.edit;if(!h)return;
-  if(!await confirmDlg('Remove ComfyUI server','Remove <b>'+esc(h.name)+'</b> from the panel? The server itself is not touched.','Remove',true))return;
-  try{await api('/api/images/'+encodeURIComponent(h.id),{method:'DELETE'});$('#igdlg').close();IG.host=null;IG.wfs=null;toast('Removed '+h.name,'ok');igLoadHosts()}
+  if(!await confirmDlg('Remove image server','Remove <b>'+esc(h.name)+'</b> from the panel? The server itself is not touched.','Remove',true))return;
+  try{await api('/api/images/'+encodeURIComponent(h.id),{method:'DELETE'});$('#igdlg').close();IG.host=null;IG.wfs=null;IG.form=null;toast('Removed '+h.name,'ok');igLoadHosts()}
   catch(e){toast('Remove failed: '+e.message,'err')}
 });
 /* ==== end feature:images ==== */

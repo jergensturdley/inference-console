@@ -1,0 +1,57 @@
+[
+{
+"moduleName": "default",
+"category": "Foundation",
+"title": "Image",
+"icon": "icon-[lucide--image]",
+"type": "image",
+"templates": [
+{
+"name": "image_krea2_turbo_t2i",
+"title": "Krea-2: Text to Image",
+"description": "Generate images from text prompts using Krea 2, a foundation model built for aes",
+"mediaType": "image",
+"models": [
+"Krea 2"
+],
+"openSource": true
+},
+{
+"name": "image_flux2_klein_text_to_image",
+"title": "FLUX.2 [Klein] 4B: Text to Image",
+"mediaType": "image",
+"description": "BFL distilled model. Outstanding quality at sub-second speed. Great for real-tim",
+"models": [
+"FLUX",
+"FLUX.2 Klein"
+],
+"openSource": true
+},
+{
+"name": "api_krea2_t2i",
+"title": "Krea2: Text to Image",
+"description": "Input a text prompt describing your desired scene. Generate four aesthetic, high",
+"mediaType": "image",
+"models": [
+"Krea 2"
+],
+"openSource": false
+}
+]
+},
+{
+"moduleName": "default",
+"category": "Foundation",
+"title": "Video",
+"icon": "icon-[lucide--film]",
+"type": "video",
+"templates": [
+{
+"name": "video_demo",
+"title": "Video demo",
+"mediaType": "video",
+"openSource": true
+}
+]
+}
+]
