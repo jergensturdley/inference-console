@@ -8,6 +8,8 @@ and can always roll back to a pre-optimization checkpoint if a config is a dud.
 from __future__ import annotations
 
 import json
+import os
+import sys
 import threading
 import time
 import uuid
@@ -17,15 +19,30 @@ from typing import Any
 
 def _read_json(path: Path, default: Any) -> Any:
     try:
-        return json.loads(path.read_text())
-    except Exception:
+        text = path.read_text()
+    except Exception:  # missing or unreadable: nothing to preserve
+        return default
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        # Park the unreadable file before the caller's next write replaces it with a
+        # near-empty default: memory and calibration are worth recovering by hand.
+        bad = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(path, bad)
+        except OSError:
+            bad = None
+        print(f"agent_memory: {path} is not valid JSON ({e}); moved to {bad}", file=sys.stderr, flush=True)
         return default
 
 
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
+    with open(tmp, "w") as fh:
+        fh.write(json.dumps(data, indent=2))
+        fh.flush()
+        os.fsync(fh.fileno())
     tmp.replace(path)
 
 

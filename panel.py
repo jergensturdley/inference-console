@@ -79,11 +79,85 @@ def _migrate_legacy_paths():
     except OSError:
         pass  # a failed migration must not brick the panel; it just starts with defaults
 
+def _atomic_write(path, data, mode=None, backup=False):
+    """Crash-safe replace of `path` with `data` (str or bytes).
+
+    Writes the real target when `path` is a symlink (so dotfile managers keep their link),
+    optionally copies the original to `<name>.bak` first, creates the temp file with the
+    final permissions (`mode`, else the existing file's mode, else 0o644) so a secret file is
+    never briefly world-readable, fsyncs it, renames it over the target and fsyncs the
+    directory best-effort. Returns the path actually written."""
+    real = Path(os.path.realpath(Path(path).expanduser()))
+    real.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cur_mode = os.stat(real).st_mode & 0o7777
+    except FileNotFoundError:
+        cur_mode = None
+    if backup and cur_mode is not None:
+        shutil.copy2(real, real.with_name(real.name + ".bak"))
+    perm = mode if mode is not None else (cur_mode if cur_mode is not None else 0o644)
+    buf = data.encode() if isinstance(data, str) else bytes(data)
+    tmp = real.with_name(f".{real.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_EXCL, perm)
+    try:
+        try:
+            os.fchmod(fd, perm)  # umask may have narrowed the create mode
+        except (AttributeError, OSError):
+            pass
+        view = memoryview(buf)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(real.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+    return real
+
 def load_config():
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2))
-    cfg = json.loads(CONFIG_PATH.read_text())
+        _atomic_write(CONFIG_PATH, json.dumps(DEFAULT_CONFIG, indent=2), mode=0o600)
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+        if not isinstance(cfg, dict):
+            raise ValueError("config root is not a JSON object")
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+        # A torn or hand-broken config must not crash-loop the unit under systemd: park it
+        # next to the original for inspection and start from defaults.
+        bad = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(CONFIG_PATH, bad)
+        except OSError:
+            bad = None
+        print(f"config: {CONFIG_PATH} is unreadable ({e}); moved to {bad}, using defaults",
+              file=sys.stderr, flush=True)
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        try:
+            _atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2), mode=0o600)
+        except OSError:
+            pass
     for k, v in DEFAULT_CONFIG.items():
         cfg.setdefault(k, v)
     return cfg
@@ -130,9 +204,7 @@ def _read_json(path: Path, default):
         return default
 
 def _write_json(path: Path, data):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1))
-    tmp.replace(path)
+    _atomic_write(path, json.dumps(data, indent=1))
 
 # ---------------------------------------------------------------- llama-server capabilities
 _caps_cache: dict = {}
@@ -1217,7 +1289,7 @@ class ServerManager:
         return {"stopped": True}
 
     def _save_state(self):
-        STATE_PATH.write_text(json.dumps(self.info))
+        _atomic_write(STATE_PATH, json.dumps(self.info))
 
 MGR = ServerManager()
 
@@ -1588,7 +1660,7 @@ class AvalonManager:
             return s.connect_ex(("127.0.0.1", AVALON_PORT)) != 0
 
     def _save_state(self):
-        AVALON_STATE_PATH.write_text(json.dumps(self.info))
+        _atomic_write(AVALON_STATE_PATH, json.dumps(self.info))
 
 SMGR = AvalonManager()
 
@@ -2249,7 +2321,7 @@ class MayaMgr:
         return {"log": _redact_cmd(text), "path": source_path}
 
     def _save_state(self):
-        MAYA_STATE_PATH.write_text(json.dumps(self.info))
+        _atomic_write(MAYA_STATE_PATH, json.dumps(self.info))
 
 
 MAYA = MayaMgr()
@@ -2440,7 +2512,18 @@ app = FastAPI(title="Inference Console")
 SESSION_COOKIE = "ic_sid"
 SESSION_TTL = 7 * 24 * 3600
 _sessions: dict = {}   # token -> expiry (unix time)
-_fails: dict = {}      # ip -> deque(failure unix times)
+_fails: dict = {}      # ip -> deque(attempt unix times; reserved before sudo runs)
+_sess_lock = threading.Lock()
+# Login limiter. Attempts are reserved under _login_lock *before* sudo runs, so a burst of
+# concurrent requests cannot all pass the check. On top of the per-IP cap, a global cap
+# keeps every client together below PAM faillock's deny=10, and only one sudo check runs
+# at a time.
+_login_lock = threading.Lock()
+_sudo_sem = threading.BoundedSemaphore(1)
+_global_fails: deque = deque()
+LOGIN_WINDOW = 300
+LOGIN_MAX_PER_IP = 5
+LOGIN_MAX_GLOBAL = 8
 
 SESSIONS_PATH = APP_DIR / "sessions.json"
 
@@ -2462,12 +2545,15 @@ def _load_sessions():
 
 def _save_sessions():
     try:
-        tmp = SESSIONS_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({k: v for k, v in _sessions.items() if v > time.time()}))
-        os.chmod(tmp, 0o600)
-        tmp.replace(SESSIONS_PATH)
-    except OSError:
-        pass  # a session mirror that cannot be written must not break sign-in
+        with _sess_lock:
+            now = time.time()
+            for k in [k for k, v in _sessions.items() if v <= now]:
+                _sessions.pop(k, None)
+            snap = dict(_sessions)
+            _atomic_write(SESSIONS_PATH, json.dumps(snap), mode=0o600)
+    except Exception as e:
+        # a session mirror that cannot be written must not break sign-in
+        print(f"sessions: could not persist ({e!r})", flush=True)
 
 _sessions.update(_load_sessions())
 
@@ -2666,17 +2752,39 @@ def login_page(request: Request):
 def api_login(b: LoginBody, request: Request):
     ip = request.client.host if request.client else "?"
     now = time.time()
-    q = _fails.setdefault(ip, deque())
-    while q and now - q[0] > 300:
-        q.popleft()
-    if len(q) >= 5:
-        raise HTTPException(429, "too many attempts; wait 5 minutes")
-    if not _sudo_ok(b.password):
-        q.append(now)
-        raise HTTPException(401, "wrong password")
-    q.clear()
+    with _login_lock:
+        q = _fails.setdefault(ip, deque())
+        for dq in (q, _global_fails):
+            while dq and now - dq[0] > LOGIN_WINDOW:
+                dq.popleft()
+        if len(q) >= LOGIN_MAX_PER_IP or len(_global_fails) >= LOGIN_MAX_GLOBAL:
+            raise HTTPException(429, "too many attempts; wait 5 minutes")
+        q.append(now)              # reserve the slot before sudo can count a failure
+        _global_fails.append(now)
+
+    def release():
+        with _login_lock:
+            for dq in (q, _global_fails):
+                try:
+                    dq.remove(now)
+                except ValueError:
+                    pass
+
+    if not _sudo_sem.acquire(timeout=30):
+        release()
+        raise HTTPException(429, "another sign-in is being checked; try again")
+    try:
+        ok = _sudo_ok(b.password)
+    finally:
+        _sudo_sem.release()
+    if not ok:
+        raise HTTPException(401, "wrong password")  # reservation stays as the failure
+    release()
+    with _login_lock:
+        q.clear()
     tok = secrets.token_urlsafe(32)
-    _sessions[tok] = now + SESSION_TTL
+    with _sess_lock:
+        _sessions[tok] = now + SESSION_TTL
     _save_sessions()
     resp = JSONResponse({"ok": True})
     resp.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL, httponly=True,
@@ -2685,14 +2793,44 @@ def api_login(b: LoginBody, request: Request):
 
 @app.post("/api/logout")
 def api_logout(request: Request):
-    _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
+    with _sess_lock:
+        _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
     _save_sessions()
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(SESSION_COOKIE, path="/")
     return resp
 
+_CSRF_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+def _csrf_ok(request: Request) -> bool:
+    """State-changing /api/* calls must come from the console itself: either the UI's
+    `X-IC: 1` header (a cross-site form or no-cors fetch cannot set it) or an Origin equal
+    to the host the request was sent to. Host:port is compared rather than the scheme so a
+    TLS-terminating reverse proxy in front of the panel keeps working; a different port on
+    the same host (e.g. llama-server's web UI) is a different origin and is refused."""
+    if request.method in _CSRF_SAFE_METHODS or not request.url.path.startswith("/api/"):
+        return True
+    if request.headers.get("x-ic") == "1":
+        return True
+    origin = (request.headers.get("origin") or "").strip()
+    host = (request.headers.get("host") or "").strip().lower()
+    if not origin or origin == "null" or not host:
+        return False
+    from urllib.parse import urlsplit
+    try:
+        o = urlsplit(origin)
+    except ValueError:
+        return False
+    if o.scheme not in ("http", "https") or not o.netloc:
+        return False
+    netloc = o.netloc.lower()
+    default = {"http": ":80", "https": ":443"}[o.scheme]
+    return netloc == host or netloc + default == host or netloc == host + default
+
 @app.middleware("http")
 async def _auth_gate(request: Request, call_next):
+    if not _csrf_ok(request):
+        return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
     tok = request.cookies.get(SESSION_COOKIE)
     ok = tok is not None and _sessions.get(tok, 0) > time.time()
     if ok or request.url.path in ("/login", "/api/login"):
@@ -2757,7 +2895,7 @@ def api_chat_append(b: AppendBody):
     if not chat["title"]:
         first = next((m["content"] for m in chat["messages"] if m["role"] == "user"), "")
         chat["title"] = first[:70] or "(untitled)"
-    (CHATS_DIR / f"{cid}.json").write_text(json.dumps(chat))
+    _atomic_write(CHATS_DIR / f"{cid}.json", json.dumps(chat))
     return {"id": cid, "title": chat["title"], "msgs": len(chat["messages"])}
 
 @app.delete("/api/chats/{cid}")
@@ -2776,7 +2914,7 @@ def api_chat_rename(cid: str, b: RenameChatBody):
     c = json.loads(f.read_text())
     c["title"] = (b.title or "").strip()[:100] or "(untitled)"
     c["updated"] = time.time()
-    f.write_text(json.dumps(c))
+    _atomic_write(f, json.dumps(c))
     return {"id": cid, "title": c["title"]}
 
 class TruncateChatBody(BaseModel):
@@ -2798,7 +2936,7 @@ def api_chat_truncate(cid: str, b: TruncateChatBody):
         msgs[-1]["ts"] = time.time()
     c["messages"] = msgs
     c["updated"] = time.time()
-    f.write_text(json.dumps(c))
+    _atomic_write(f, json.dumps(c))
     return {"id": cid, "msgs": len(msgs)}
 
 def _hf_headers():
@@ -2849,6 +2987,98 @@ def _dl_live(d: dict) -> bool:
     return bool(t and t.is_alive())
 
 
+def _content_range(h):
+    """(start, total) from a Content-Range header; either may be None."""
+    m = re.match(r"\s*bytes\s+(?:(\d+)-\d+|\*)/(\d+|\*)", h or "")
+    if not m:
+        return None, None
+    start = int(m.group(1)) if m.group(1) is not None else None
+    total = int(m.group(2)) if m.group(2) != "*" else None
+    return start, total
+
+
+def _dl_meta_path(tmp: Path) -> Path:
+    return tmp.with_name(tmp.name + ".meta")
+
+
+def _dl_discard(tmp: Path):
+    for p in (tmp, _dl_meta_path(tmp)):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _download_once(d: dict, tmp: Path) -> str:
+    """One HTTP pass. Returns "complete" when tmp holds the whole file as far as the
+    server is concerned, or "restart" when the partial file cannot be trusted and must be
+    fetched again from byte 0. A resume is only appended to when the server confirms the
+    same object (If-Range on the stored ETag) and the range starts exactly where the
+    partial file ends; otherwise a changed upstream file would be stitched into it."""
+    meta_path = _dl_meta_path(tmp)
+    resume_from = tmp.stat().st_size if tmp.exists() else 0
+    meta = _read_json(meta_path, {}) if resume_from > 0 else {}
+    if not isinstance(meta, dict):
+        meta = {}
+    d["done"] = resume_from
+    headers = dict(_hf_headers())
+    if resume_from > 0:
+        headers["Range"] = f"bytes={resume_from}-"
+        validator = str(meta.get("etag") or "")
+        if validator and not validator.startswith("W/"):  # If-Range needs a strong validator
+            headers["If-Range"] = validator
+    with httpx.stream("GET", d["url"], headers=headers, follow_redirects=True,
+                      timeout=httpx.Timeout(30, read=120)) as r:
+        if r.status_code == 416:
+            if d["cancel"]:
+                raise RuntimeError("paused")
+            _, total = _content_range(r.headers.get("content-range"))
+            total = total or int(meta.get("total") or 0) or int(d.get("total") or 0)
+            if resume_from > 0 and total and resume_from == total:
+                d["total"] = total
+                return "complete"
+            return "restart"
+        r.raise_for_status()
+        etag = r.headers.get("etag") or ""
+        linked = r.headers.get("x-linked-etag") or next(
+            (h.headers.get("x-linked-etag") for h in (getattr(r, "history", None) or [])
+             if h.headers.get("x-linked-etag")), "")
+        cl = int(r.headers.get("content-length") or 0)
+        if r.status_code == 206 and resume_from > 0:
+            start, total = _content_range(r.headers.get("content-range"))
+            if start != resume_from:
+                return "restart"
+            if total is None and cl:
+                total = resume_from + cl
+            known = int(meta.get("total") or 0)
+            if known and total and known != total:
+                return "restart"
+            if meta.get("etag") and etag and etag != meta["etag"]:
+                return "restart"
+            if not meta and total and d.get("total") and int(d["total"]) != total:
+                return "restart"  # legacy .part with no sidecar: at least the size must agree
+            mode = "ab"
+        else:
+            if r.status_code == 206:
+                start, total = _content_range(r.headers.get("content-range"))
+                if start not in (None, 0):
+                    return "restart"
+            else:
+                total = cl or None
+            d["done"] = 0
+            mode = "wb"
+        d["total"] = total or d["total"]
+        _write_json(meta_path, {"etag": etag or meta.get("etag", ""), "x_linked_etag": linked,
+                                "total": int(d["total"] or 0), "url": d["url"]})
+        with open(tmp, mode) as fh:
+            for chunk in r.iter_bytes(1 << 20):
+                if d["cancel"]:
+                    raise RuntimeError("paused")
+                fh.write(chunk)
+                d["done"] = fh.tell()
+    return "complete"
+
+
 def _download_worker(did: str):
     with _dl_lock:
         d = DOWNLOADS.get(did)
@@ -2858,41 +3088,25 @@ def _download_worker(did: str):
     dest = Path(d["dest"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    resume_from = tmp.stat().st_size if tmp.exists() else 0
-    d["done"] = resume_from
-    headers = dict(_hf_headers())
-    if resume_from > 0:
-        headers["Range"] = f"bytes={resume_from}-"
     try:
-        with httpx.stream("GET", d["url"], headers=headers, follow_redirects=True,
-                          timeout=httpx.Timeout(30, read=120)) as r:
-            if r.status_code == 416:  # range already complete
-                if d["cancel"]:
-                    raise RuntimeError("paused")
-                tmp.rename(dest)
-                d["status"] = "done"
-                _avalon_target_invalidate()
-                return
-            r.raise_for_status()
-            cl = int(r.headers.get("content-length", 0))
-            if r.status_code == 206 and resume_from > 0:
-                d["total"] = resume_from + cl if cl else d["total"]
-                mode = "ab"
-            else:
-                d["total"] = cl or d["total"]
-                d["done"] = 0
-                mode = "wb"
-            with open(tmp, mode) as fh:
-                for chunk in r.iter_bytes(1 << 20):
-                    if d["cancel"]:
-                        raise RuntimeError("paused")
-                    fh.write(chunk)
-                    d["done"] = fh.tell()
+        for attempt in range(2):
+            if _download_once(d, tmp) == "complete":
+                break
+            _dl_discard(tmp)   # upstream changed or the range was off: start over from 0
+        else:
+            raise RuntimeError("server range responses do not match the partial file; retry later")
         if d["cancel"]:
             # All chunks arrived before the cancel landed; don't publish a file the
             # user just cancelled.
             raise RuntimeError("paused")
-        tmp.rename(dest)
+        size = tmp.stat().st_size
+        total = int(d.get("total") or 0)
+        if total and size != total:
+            if size > total:
+                _dl_discard(tmp)
+            raise RuntimeError(f"size mismatch: have {size} of {total} bytes; not publishing")
+        os.replace(tmp, dest)
+        _dl_discard(tmp)       # drops the .part.meta sidecar
         d["status"] = "done"
         _avalon_target_invalidate()
         _model_cache.clear()
@@ -2905,10 +3119,7 @@ def _download_worker(did: str):
             # to here: unlinking from the request thread would leave the worker writing
             # to an unlinked inode and then failing its rename.
             if d.get("delete_part"):
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                _dl_discard(tmp)
                 with _dl_lock:
                     DOWNLOADS.pop(did, None)
         else:
@@ -2987,10 +3198,7 @@ def api_cancel(b: CancelBody):
         if b.delete_part and not live:
             # No worker holds the file open, so unlink and forget it here. A live worker
             # does that itself once its handle closes.
-            try:
-                Path(d["dest"] + ".part").unlink(missing_ok=True)
-            except OSError:
-                pass
+            _dl_discard(Path(d["dest"] + ".part"))
             DOWNLOADS.pop(b.id, None)
     return {"ok": True, "deferred_to_worker": live}
 
@@ -3542,12 +3750,22 @@ def api_avalon_snapshot_delete(sid: str):
     return {"ok": True}
 
 # ---------------------------------------------------------------- avalon access
+_cfg_lock = threading.RLock()
+
 def _save_config_secure():
-    CONFIG_PATH.write_text(json.dumps(CFG, indent=2))
-    try:
-        os.chmod(CONFIG_PATH, 0o600)
-    except Exception:
-        pass
+    """CFG holds secrets and is mutated from several request threads: serialise a snapshot
+    under the lock and write it atomically at 0600 (the temp file is born 0600 too)."""
+    import copy
+    with _cfg_lock:
+        for attempt in range(3):
+            try:
+                text = json.dumps(copy.deepcopy(CFG), indent=2)
+                break
+            except RuntimeError:  # another thread resized a nested dict mid-copy
+                if attempt == 2:
+                    raise
+                time.sleep(0.01)
+        _atomic_write(CONFIG_PATH, text, mode=0o600)
 
 _lan_ip_cache = {"ts": 0.0, "ip": "127.0.0.1"}
 
@@ -4288,15 +4506,91 @@ def _chat_target():
         return my["port"], MAYA.active_api_key()
     return None
 
+def _yaml_dump_block(val, col):
+    s = yaml.safe_dump(val, sort_keys=False, default_flow_style=False).rstrip("\n")
+    if s.endswith("\n..."):
+        s = s[:-4].rstrip("\n")
+    pad = " " * col
+    return "\n".join(pad + ln if ln.strip() else ln for ln in s.splitlines())
+
+def _yaml_set_top(text, key, value):
+    """Replace (or append) one top-level key of a block-mapping YAML document, leaving
+    every other byte alone. Returns None when the document shape is not one we can edit
+    textually (flow mapping, non-mapping root, duplicate keys)."""
+    try:
+        root = yaml.compose(text) if text.strip() else None
+    except yaml.YAMLError:
+        return None
+    if root is None:
+        return _yaml_dump_block({key: value}, 0) + "\n"
+    if not isinstance(root, yaml.MappingNode) or root.flow_style:
+        return None
+    pairs = [(k, v) for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == key]
+    if len(pairs) > 1:
+        return None
+    if not pairs:
+        return (text.rstrip("\n") + "\n" if text.strip() else "") + _yaml_dump_block({key: value}, 0) + "\n"
+    knode, old = pairs[0]
+    start, end = old.start_mark.index, old.end_mark.index
+    scalar_new = not isinstance(value, (dict, list))
+    if isinstance(old, yaml.ScalarNode) or old.flow_style:
+        if scalar_new or (isinstance(value, (dict, list)) and not value):
+            inline = yaml.safe_dump([value], default_flow_style=True).strip()[1:-1].strip()
+            return text[:start] + inline + text[end:]
+        return text[:start].rstrip(" \t") + "\n" + _yaml_dump_block(value, 2) + text[end:]
+    # Block collection: PyYAML ends it at the next token, which swallows any blank or
+    # comment lines that precede the following key. Give those back to the text.
+    lines = text[start:end].splitlines(keepends=True)
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    end = start + sum(len(ln) for ln in lines)
+    line_start = text.rfind("\n", 0, start) + 1
+    if text[line_start:start].strip() == "":
+        new = _yaml_dump_block(value, start - line_start) if not scalar_new else None
+        if new is None:
+            inline = yaml.safe_dump([value], default_flow_style=True).strip()[1:-1].strip()
+            return text[:line_start].rstrip("\n").rstrip() + " " + inline + "\n" + text[end:]
+        return text[:line_start] + new + "\n" + text[end:]
+    return None
+
 def _yaml_merge(path, apply):
+    """Apply `apply(cfg)` to a YAML file. Changed top-level keys are rewritten textually so
+    the user's comments and layout survive; if that is impossible the file is re-dumped and
+    the result carries a warning naming the .bak copy. The original is always backed up."""
     path = Path(path)
-    cfg = {}
-    if path.exists():
-        cfg = yaml.safe_load(path.read_text()) or {}
-    apply(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(cfg, sort_keys=False))
-    return str(path)
+    text = path.read_text() if path.exists() else ""
+    try:
+        cfg = yaml.safe_load(text) if text.strip() else {}
+    except yaml.YAMLError:
+        raise HTTPException(400, f"{path} is not valid YAML — fix it first")
+    cfg = cfg or {}
+    if not isinstance(cfg, dict):
+        raise HTTPException(400, f"{path} is not a YAML mapping — fix it first")
+    import copy
+    new = copy.deepcopy(cfg)
+    apply(new)
+    out, warn = text, ""
+    if any(k not in new for k in cfg):
+        out = None
+    else:
+        for k, v in new.items():
+            if k in cfg and cfg[k] == v:
+                continue
+            out = _yaml_set_top(out, k, v)
+            if out is None:
+                break
+    if out is not None:
+        try:
+            if (yaml.safe_load(out) or {}) != new:
+                out = None
+        except yaml.YAMLError:
+            out = None
+    if out is None:
+        out = yaml.safe_dump(new, sort_keys=False)
+        if "#" in text:
+            warn = f" (warning: could not edit in place, comments were dropped; original saved as {path.name}.bak)"
+    _atomic_write(path, out if out.endswith("\n") else out + "\n", backup=True)
+    return str(path) + warn
 
 def _jsonc_load(text):
     """json.loads that survives JSONC (// and /* */ comments, trailing commas) — Zed and
@@ -4335,20 +4629,151 @@ def _jsonc_load(text):
         chars.append(ch)
     return json.loads("".join(chars))
 
-def _json_merge(path, apply):
+def _jsonc_skip(text, i):
+    """Index of the next significant char at/after i, skipping whitespace and comments.
+    Returns (index, saw_comment)."""
+    n, saw = len(text), False
+    while i < n:
+        if text[i] in " \t\r\n":
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i, saw = (n if j < 0 else j), True
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i, saw = (n if j < 0 else j + 2), True
+        else:
+            break
+    return i, saw
+
+def _jsonc_string_end(text, i):
+    j = i + 1
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            return j + 1
+        j += 1
+    raise ValueError("unterminated string")
+
+def _jsonc_members(text):
+    """Top-level members of a JSONC object: ({key: (val_start, val_end, has_comment)},
+    open_brace, end_of_last_member_or_its_comma). None if the root is not an object."""
+    i, _ = _jsonc_skip(text, 0)
+    if i >= len(text) or text[i] != "{":
+        return None
+    brace = i
+    i += 1
+    members, after_last = {}, i
+    while True:
+        i, _ = _jsonc_skip(text, i)
+        if i >= len(text):
+            return None
+        if text[i] == "}":
+            return members, brace, after_last
+        if text[i] != '"':
+            return None
+        kend = _jsonc_string_end(text, i)
+        key = json.loads(text[i:kend])
+        i, _ = _jsonc_skip(text, kend)
+        if i >= len(text) or text[i] != ":":
+            return None
+        i, _ = _jsonc_skip(text, i + 1)
+        vstart, depth, last, has_c = i, 0, i, False
+        while i < len(text):
+            c = text[i]
+            if c == '"':
+                i = _jsonc_string_end(text, i)
+                last = i
+                continue
+            if text.startswith("//", i) or text.startswith("/*", i):
+                i, _ = _jsonc_skip(text, i)
+                has_c = True
+                continue
+            if c in "{[":
+                depth += 1
+            elif c in "}]":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                break
+            if c not in " \t\r\n":
+                last = i + 1
+            i += 1
+        if key in members:
+            return None  # duplicate keys: too ambiguous to edit textually
+        members[key] = (vstart, last, has_c)
+        after_last = last
+        if i < len(text) and text[i] == ",":
+            after_last = i + 1
+            i += 1
+
+def _jsonc_edit(text, old, new, path):
+    """Rewrite only the changed top-level members of a JSONC document so comments elsewhere
+    survive. Refuses (HTTP 409) rather than silently dropping a comment."""
+    if any(k not in new for k in old):
+        raise HTTPException(409, f"{path} has comments; refusing to remove keys from it automatically")
+    for k, v in new.items():
+        if k in old and old[k] == v:
+            continue
+        found = _jsonc_members(text)
+        if found is None:
+            raise HTTPException(409, f"{path} has comments and an unusual layout; not rewriting it "
+                                     f"(would drop comments). Add the '{k}' entry by hand.")
+        members, brace, after_last = found
+        if k in members:
+            vs, ve, has_c = members[k]
+            if has_c:
+                raise HTTPException(409, f"{path}: '{k}' contains comments; not rewriting it "
+                                         f"(would drop them). Update '{k}' by hand or remove its comments.")
+            ls = text.rfind("\n", 0, vs) + 1
+            indent = re.match(r"[ \t]*", text[ls:vs]).group(0)
+            val = json.dumps(v, indent=2).replace("\n", "\n" + indent)
+            text = text[:vs] + val + text[ve:]
+        else:
+            m = re.search(r"\n([ \t]+)\S", text[brace:])
+            indent = m.group(1) if m else "  "
+            entry = "\n" + indent + json.dumps(k) + ": " + json.dumps(v, indent=2).replace("\n", "\n" + indent)
+            if members and not text[:after_last].rstrip().endswith(","):
+                entry = "," + entry
+            text = text[:after_last] + entry + text[after_last:]
+            if not members:
+                close = _jsonc_skip(text, after_last + len(entry))[0]
+                if text[after_last + len(entry):close].find("\n") < 0:
+                    text = text[:after_last + len(entry)] + "\n" + text[after_last + len(entry):]
+    try:
+        ok = _jsonc_load(text) == new
+    except ValueError:
+        ok = False
+    if not ok:
+        raise HTTPException(409, f"{path} has comments and could not be edited safely; not rewriting it")
+    return text
+
+def _json_merge(path, apply, default=None):
+    """Apply `apply(cfg)` to a JSON settings file, atomically and with a .bak copy. Plain
+    JSON is re-dumped; JSONC (comments) gets a targeted textual edit so comments survive,
+    or a clear refusal when the change would land on top of a comment."""
+    import copy
     path = Path(path)
-    cfg = {}
+    cfg, text, strict = (copy.deepcopy(default) if default is not None else {}), None, True
     if path.exists():
         text = path.read_text()
         try:
             cfg = json.loads(text)
         except json.JSONDecodeError:
             cfg = _jsonc_load(text)  # raises with a usable message if it really is broken
+            strict = False
         if not isinstance(cfg, dict):
             raise HTTPException(400, f"{path} is not a JSON object")
-    apply(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2))
+    new = copy.deepcopy(cfg)
+    apply(new)
+    if text is None or strict:
+        out = json.dumps(new, indent=2)
+    else:
+        out = _jsonc_edit(text, cfg, new, path)
+    _atomic_write(path, out, backup=True)
     return str(path)
 
 def _yaml_upsert(path, parent, key, value):
@@ -4409,8 +4834,7 @@ def _yaml_upsert(path, parent, key, value):
             raise HTTPException(400, f"{path}: '{parent}' is not a mapping — fix it first")
         sub[key] = value
         text = yaml.safe_dump(cfg, sort_keys=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text if text.endswith("\n") else text + "\n")
+    _atomic_write(path, text if text.endswith("\n") else text + "\n", backup=True)
     return str(path)
 
 def _toml_strip_section(text, headers):
@@ -4457,8 +4881,7 @@ def _w_codex(alias, base, ctx, key=""):
     import tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(merged)
+    _atomic_write(path, merged, backup=True)
     return str(path) + " — codex: codex --profile inference-console"
 
 def _w_aider(alias, base, ctx, key=""):
@@ -4511,21 +4934,13 @@ def _w_claude(alias, base, ctx, key):
 
 def _w_pi(alias, base, ctx, key):
     path = HOME / ".pi/agent/models.json"
-    if path.exists():
-        text = path.read_text()
-        try:
-            cfg = json.loads(text)
-        except json.JSONDecodeError:
-            cfg = _jsonc_load(text)
-    else:
-        cfg = {"$schema": "https://pi.dev/schemas/models.schema.json", "providers": {}}
-    cfg.setdefault("providers", {})[PANEL_PROVIDER_ID] = {
-        "baseUrl": base + "/v1", "api": "openai-completions", "apiKey": key or "none",
-        "models": [{"id": alias, "name": alias, "api": "openai-completions",
-                    "provider": PANEL_PROVIDER_ID, "reasoning": False, "input": ["text"],
-                    "contextWindow": max(ctx, 8192), "maxTokens": min(8192, max(ctx, 8192))}]}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2))
+    def apply(cfg):
+        cfg.setdefault("providers", {})[PANEL_PROVIDER_ID] = {
+            "baseUrl": base + "/v1", "api": "openai-completions", "apiKey": key or "none",
+            "models": [{"id": alias, "name": alias, "api": "openai-completions",
+                        "provider": PANEL_PROVIDER_ID, "reasoning": False, "input": ["text"],
+                        "contextWindow": max(ctx, 8192), "maxTokens": min(8192, max(ctx, 8192))}]}
+    _json_merge(path, apply, default={"$schema": "https://pi.dev/schemas/models.schema.json", "providers": {}})
     return str(path) + " — pi: provider inference-console"
 
 def _w_hermes(alias, base, ctx, key):
@@ -4547,8 +4962,7 @@ def _w_kimi(alias, base, ctx, key):
     import tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(merged)
+    _atomic_write(path, merged, backup=True)
     return str(path) + " — kimi: model inference-console/" + alias
 
 AGENTS = {
