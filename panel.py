@@ -157,6 +157,20 @@ def bin_caps(binary: str) -> dict:
         ver = m.group(1).strip() if m else ""
     except Exception:
         pass
+
+    def _flag_live(flag: str) -> bool:
+        """Advertised in --help and not marked removed/deprecated on its help entry."""
+        lines = help_txt.splitlines()
+        for i, ln in enumerate(lines):
+            # only the flag-name column counts, not "use --x instead" in another entry's text
+            head = re.split(r"\s{2,}", ln.strip(), maxsplit=1)[0]
+            if re.search(r"(?:^|[\s,])" + re.escape(flag) + r"(?![\w-])", head):
+                entry = ln
+                if i + 1 < len(lines) and not lines[i + 1].lstrip().startswith("-"):
+                    entry += " " + lines[i + 1]   # wrapped description line
+                return not re.search(r"\b(removed|deprecated)\b", entry, re.I)
+        return False
+
     caps = {
         "exists": True, "version": ver,
         "fa_value": bool(re.search(r"--flash-attn \[on\|off", help_txt)),
@@ -168,7 +182,11 @@ def bin_caps(binary: str) -> dict:
         "no_mmap": "--no-mmap" in help_txt,
         "parallel": "--parallel" in help_txt,
         "draft": ("--model-draft" in help_txt) or ("--spec-type" in help_txt),
-        "draft_max": "--draft-max" in help_txt,
+        # llama.cpp removed --draft-max/--draft-min but still lists them (marked removed)
+        # in --help, so a plain substring check would pass and the launch would fail.
+        "draft_max": _flag_live("--draft-max"),
+        "spec_draft_n_max": _flag_live("--spec-draft-n-max"),
+        "spec_draft_n_min": _flag_live("--spec-draft-n-min"),
         "ot": "--override-tensor" in help_txt,
         "tensor_split": "--tensor-split" in help_txt,
         "tbatch": "--threads-batch" in help_txt,
@@ -177,7 +195,8 @@ def bin_caps(binary: str) -> dict:
     }
     if not help_txt:   # unknown build: assume a modern llama.cpp
         caps.update(fa_value=True, ncmoe=True, metrics=True, ctk=True, mlock=True, no_mmap=True,
-                    parallel=True, draft=True, draft_max=True, ot=True, tensor_split=True,
+                    parallel=True, draft=True, draft_max=False, spec_draft_n_max=True,
+                    spec_draft_n_min=True, ot=True, tensor_split=True,
                     tbatch=True, keep=True, jinja=True)
     _caps_cache.clear()
     _caps_cache[key] = caps
@@ -617,7 +636,7 @@ def recommend_model_config(model_meta: dict, target: str = "balanced") -> dict:
         if d:
             draft = d
             notes.append("Draft/MTP file found beside the weights — speculative decoding "
-                         "enabled (--model-draft --draft-max 16).")
+                         "enabled (--model-draft --spec-draft-n-max 16).")
     return {
         "preset": preset, "ctx": ctx, "ngl": ngl, "threads": phys_threads,
         "fa": "on", "ctk": ctk, "ctv": ctv, "parallel": parallel,
@@ -1059,7 +1078,11 @@ class ServerManager:
                 raise HTTPException(400, f"draft model not found: {dp}")
             if caps.get("draft"):
                 args += ["--model-draft", str(dp)]
-                if caps.get("draft_max"):
+                if caps.get("spec_draft_n_max"):
+                    args += ["--spec-draft-n-max", str(max(1, int(draft_max)))]
+                    if caps.get("spec_draft_n_min"):
+                        args += ["--spec-draft-n-min", str(max(0, int(draft_min)))]
+                elif caps.get("draft_max"):
                     args += ["--draft-max", str(max(1, int(draft_max))),
                              "--draft-min", str(max(0, int(draft_min)))]
         mm = find_mmproj(model)

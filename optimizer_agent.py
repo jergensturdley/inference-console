@@ -197,7 +197,8 @@ ENGINE_GUIDES: dict[str, dict[str, str]] = {
         "speed": (
             "Speed tuning: full GPU offload (`-ngl 99`), `-fa on`, tune `-b` (2048-4096) and `-ub` (512-1024) "
             "for prompt prefill throughput, keep `--parallel 1` for single-user max tok/s, and attach a matching "
-            "draft/MTP GGUF via `--model-draft` + `--draft-max 8..16` when available."
+            "draft/MTP GGUF via `--model-draft` + `--spec-draft-n-max 8..16` when available "
+            "(`--draft-max`/`--draft-min` were removed upstream; the panel only emits them on old builds)."
         ),
         "oom": (
             "OOM recovery order: (1) If MoE and full-GPU, switch to `moe-split` or increase `--n-cpu-moe`; "
@@ -218,7 +219,7 @@ ENGINE_GUIDES: dict[str, dict[str, str]] = {
             "`n_cmoe` overrides `--n-cpu-moe` explicitly."
         ),
         "draft": (
-            "Avalon speculative decoding uses `draft_n` (`--draft-max`) and `ubd` (`--ubatch-draft` / microbatch). "
+            "Avalon speculative decoding uses `draft_n` (`--spec-draft-n-max`) and `ubd` (`--ubatch-draft` / microbatch). "
             "Setting `draft_n=0` disables drafting if acceptance rate is low or VRAM is tight."
         ),
         "oom": (
@@ -3975,7 +3976,7 @@ class OptimizerAgent:
 
         speculation_enabled = bool(best.get("draft"))
         verdict = (
-            f"Enabled speculative decoding with {Path(best['draft']).name} (--draft-max {best['draft_max']}): "
+            f"Enabled speculative decoding with {Path(best['draft']).name} (--spec-draft-n-max {best['draft_max']}): "
             f"+{best['speedup_pct']}% net speedup ({base_tps} -> {best['tok_s']} tok/s)."
             if speculation_enabled
             else f"Kept speculative decoding OFF (baseline {base_tps} tok/s beat all draft candidates)."
