@@ -295,8 +295,15 @@ def test_chat_writes_are_atomic(monkeypatch, tmp_path):
     assert not list((tmp_path / "chats").glob("*.tmp"))
 
 
+def _server_sources() -> str:
+    """panel.py plus the inference_console package it loads: the whole server's source."""
+    root = Path(panel.__file__).resolve().parent
+    files = [root / "panel.py", *sorted((root / "inference_console").rglob("*.py"))]
+    return "\n".join(f.read_text() for f in files)
+
+
 def test_no_bare_write_text_left_for_state_or_chats():
-    src = Path(panel.__file__).read_text()
+    src = _server_sources()
     for needle in ("STATE_PATH.write_text(", "f.write_text(json.dumps(c))", ".json\").write_text("):
         assert needle not in src, needle
 

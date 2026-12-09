@@ -180,8 +180,15 @@ def test_llm_commentary_is_labelled_with_its_source(tmp_path):
     assert "Proposed launch: context" in r["reply"]
 
 
+def _server_sources() -> str:
+    """panel.py plus the inference_console package it loads: the whole server's source."""
+    root = Path(panel.__file__).resolve().parent
+    files = [root / "panel.py", *sorted((root / "inference_console").rglob("*.py"))]
+    return "\n".join(f.read_text() for f in files)
+
+
 def test_drawer_chat_sends_selection_and_tab():
-    src = Path(panel.__file__).read_text()
+    src = _server_sources()
     m = re.search(r"async function sendAgentChat\(text\)\{.*?\n\}", panel.HTML, re.S)
     assert m and "model:agentSelectedModel(eng),tab" in m.group(0)
     assert "tab: str = \"\"" in src

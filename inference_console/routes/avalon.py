@@ -1,0 +1,225 @@
+"""Avalon routes: targets, profiles, tune, snapshots and LAN access.
+
+Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
+import secrets, shlex, time, uuid
+from pathlib import Path
+
+from fastapi import HTTPException
+from pydantic import BaseModel
+
+from ..routing import RouteTable
+from ..config import _save_config_secure, CFG
+from ..procs import _engine_locked, _lan_ip, _redact_cmd
+from ..library import SPLIT_RE
+from ..engines.avalon import (_avalon_scan, _avalon_target, _avalon_target_invalidate, AVALON_BIN,
+                              AVALON_PORT, AVALON_PROFILES, SMGR)
+
+router = RouteTable()
+access_router = RouteTable()
+
+# ---------------------------------------------------------------- avalon api
+@router.get("/api/avalon/targets")
+def api_avalon_targets():
+    packs = _avalon_scan()
+    pinned = CFG.get("avalon_model") or ""
+    known = {p["path"] for p in packs}
+    out = [{"path": "", "base": "Auto · newest complete pack", "size_h": "", "shards": 0, "draft": None, "current": not pinned}]
+    for p in packs:
+        out.append({"path": p["path"], "base": p["base"], "size_h": p["size_h"], "shards": p["shards"],
+                    "draft": p["draft"], "current": pinned == p["path"]})
+    if pinned and pinned not in known:
+        bp = Path(pinned)
+        out.append({"path": pinned, "base": SPLIT_RE.sub("", bp.stem) + " (pinned)", "size_h": "", "shards": 0,
+                    "draft": None, "current": True})
+    return {"targets": out, "has_draft": bool(_avalon_target().get("draft"))}
+
+class AvalonTargetBody(BaseModel):
+    model: str  # "" = back to auto
+
+@router.post("/api/avalon/target")
+def api_avalon_target_set(b: AvalonTargetBody):
+    if b.model:
+        p = Path(b.model).expanduser()
+        if not p.is_file():
+            raise HTTPException(404, f"model not found: {b.model}")
+        CFG["avalon_model"] = str(p)
+    else:
+        CFG["avalon_model"] = ""
+    _save_config_secure()
+    _avalon_target_invalidate()
+    tgt = _avalon_target()
+    return {"ok": True, "model": CFG["avalon_model"], "base": tgt["base"],
+            "has_draft": bool(tgt.get("draft"))}
+
+@router.get("/api/avalon/profiles")
+def api_avalon_profiles():
+    out = []
+    saved_all = CFG.get("avalon_tune") or {}
+    tgt = _avalon_target()
+    tgt_label = tgt["base"] if tgt["model"] else "no Flash-Next pack detected"
+    for key, p in AVALON_PROFILES.items():
+        defs = dict(p.get("defaults", {}))
+        if key in saved_all and isinstance(saved_all[key], dict):
+            defs.update(saved_all[key])
+        cmd_str = shlex.join(SMGR.build_args(key))
+        out.append({
+            "key": key, "label": p["label"],
+            "desc": p["desc"].replace("125B MoE IQ3KS", tgt_label),
+            "speed": p["speed"], "exclusive": p["exclusive"],
+            "draft": p.get("draft", False) and bool(tgt.get("draft")),
+            "model": tgt_label, "has_draft": bool(tgt.get("draft")),
+            "defaults": defs,
+            # What the user explicitly saved (empty = inherit profile defaults) — the tune
+            # form restores this, not `defaults`, so unset fields stay unset.
+            "saved": saved_all.get(key) if isinstance(saved_all.get(key), dict) else {},
+            "cmd": _redact_cmd(cmd_str),
+            "cmd_preview": _redact_cmd(cmd_str),
+            "available": Path(AVALON_BIN).exists() and bool(tgt.get("model")) and tgt["model"].exists(),
+        })
+    return out
+
+@router.get("/api/avalon/status")
+def api_avalon_status():
+    return SMGR.status()
+
+@router.get("/api/avalon/log")
+def api_avalon_log():
+    return {"log": "\n".join(list(SMGR.logbuf)[-200:])}
+
+class AvalonStartBody(BaseModel):
+    profile: str
+    tune: dict | None = None
+
+@router.post("/api/avalon/start")
+def api_avalon_start(b: AvalonStartBody):
+    return SMGR.start(b.profile, b.tune)
+
+class AvalonTuneBody(BaseModel):
+    profile: str = "flagship"
+    tune: dict | None = None
+    ctx: int | None = None
+    batch: int | None = None
+    ubatch: int | None = None
+    ctk: str | None = None
+    ctv: str | None = None
+    draft_n: int | None = None
+    ubd: int | None = None
+    parallel: int | None = None
+    device: str | None = None
+    ngl: int | None = None       # unset (absent) = auto-fit (-fit on); set = -ngl N -fit off
+    n_cmoe: int | None = None
+    fa: str | None = None
+    threads: int | None = None
+    mlock: bool | None = None
+    preview: bool = False
+
+@router.post("/api/avalon/tune")
+def api_avalon_tune(b: AvalonTuneBody):
+    if b.profile not in AVALON_PROFILES:
+        raise HTTPException(400, "unknown profile")
+    tune_dict = dict(b.tune or {})
+    # The select-backed fields use 0 to mean "profile default"; draft_n/ubd are free number
+    # inputs where an empty box is unset and a typed 0 means "drafting off" — so 0 is a value.
+    for k in ("ctx", "batch", "ubatch", "ctk", "ctv", "draft_n", "ubd", "parallel",
+              "device", "ngl", "n_cmoe", "fa", "threads", "mlock"):
+        val = getattr(b, k, None)
+        if val is None or val == "":
+            continue
+        # 0 is "unset" for the count fields where 0 equals the default anyway.
+        if k in ("ctx", "parallel", "n_cmoe", "threads") and val == 0:
+            continue
+        tune_dict[k] = val
+    cmd_str = shlex.join(SMGR.build_args(b.profile, tune_dict))
+    if not b.preview:
+        CFG.setdefault("avalon_tune", {})[b.profile] = tune_dict
+        _save_config_secure()
+    return {"ok": True, "cmd": _redact_cmd(cmd_str), "cmd_preview": _redact_cmd(cmd_str),
+            "tune": tune_dict, "preview": b.preview}
+
+@router.post("/api/avalon/stop")
+def api_avalon_stop():
+    return SMGR.stop()
+
+# ---------------------------------------------------------------- avalon snapshots
+# A snapshot freezes one resolved launch (profile + exact tune) for one-click
+# restarts. Launch replays the stored tune through build_args, so the command is
+# byte-identical as long as the Avalon binary and model stay the same.
+
+class AvalonSnapBody(BaseModel):
+    name: str
+    profile: str | None = None
+    tune: dict | None = None
+
+class AvalonSnapLaunchBody(BaseModel):
+    id: str
+
+def _snap_list() -> list:
+    return CFG.setdefault("avalon_snapshots", [])
+
+@router.get("/api/avalon/snapshots")
+def api_avalon_snapshots():
+    return {"snapshots": _snap_list()}
+
+@router.post("/api/avalon/snapshots")
+def api_avalon_snapshot_save(b: AvalonSnapBody):
+    prof = b.profile or SMGR.status().get("profile") or "flagship"
+    if prof not in AVALON_PROFILES:
+        raise HTTPException(400, f"unknown avalon profile: {prof}")
+    tune = b.tune if b.tune is not None else (CFG.get("avalon_tune") or {}).get(prof)
+    cmd_str = shlex.join(SMGR.build_args(prof, tune))
+    snap = {"id": uuid.uuid4().hex[:8], "name": (b.name or "").strip()[:80] or f"{prof} snapshot",
+            "profile": prof, "tune": tune, "created": int(time.time()),
+            "cmd": _redact_cmd(cmd_str)}
+    snaps = _snap_list()
+    snaps.insert(0, snap)
+    CFG["avalon_snapshots"] = snaps[:20]
+    _save_config_secure()
+    return snap
+
+@router.post("/api/avalon/snapshots/launch")
+def api_avalon_snapshot_launch(b: AvalonSnapLaunchBody):
+    snap = next((s for s in _snap_list() if s.get("id") == b.id), None)
+    if not snap:
+        raise HTTPException(404, "snapshot not found")
+    return SMGR.start(snap["profile"], snap.get("tune"))
+
+@router.delete("/api/avalon/snapshots/{sid}")
+def api_avalon_snapshot_delete(sid: str):
+    snaps = _snap_list()
+    kept = [s for s in snaps if s.get("id") != sid]
+    if len(kept) == len(snaps):
+        raise HTTPException(404, "snapshot not found")
+    CFG["avalon_snapshots"] = kept
+    _save_config_secure()
+    return {"ok": True}
+
+@_engine_locked
+def _apply_avalon_access():
+    st = SMGR.status()
+    if st.get("running") and st.get("profile"):
+        SMGR.stop()
+        SMGR.start(st["profile"])
+    return {"lan": bool(CFG.get("avalon_lan")), "api_key": CFG.get("avalon_api_key", ""),
+            "ip": _lan_ip(), "port": AVALON_PORT, "status": SMGR.status()}
+
+class AvalonAccessBody(BaseModel):
+    lan: bool
+
+@access_router.get("/api/avalon/access")
+def api_avalon_access_get():
+    return {"lan": bool(CFG.get("avalon_lan")), "api_key": CFG.get("avalon_api_key", ""),
+            "ip": _lan_ip(), "port": AVALON_PORT}
+
+@access_router.post("/api/avalon/access")
+def api_avalon_access_set(b: AvalonAccessBody):
+    if b.lan and not CFG.get("avalon_api_key"):
+        CFG["avalon_api_key"] = secrets.token_urlsafe(24)
+    CFG["avalon_lan"] = bool(b.lan)
+    _save_config_secure()
+    return _apply_avalon_access()
+
+@access_router.post("/api/avalon/access/regenerate")
+def api_avalon_access_regen():
+    CFG["avalon_api_key"] = secrets.token_urlsafe(24)
+    _save_config_secure()
+    return _apply_avalon_access()

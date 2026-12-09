@@ -217,7 +217,7 @@ def test_avalon_cmd_uses_shlex(monkeypatch):
 
 
 def test_no_space_join_for_displayed_cmds():
-    src = (REPO / "panel.py").read_text()
+    src = "\n".join(f.read_text() for f in [REPO / "panel.py", *sorted((REPO / "inference_console").rglob("*.py"))])
     assert 'cmd_str = " ".join(' not in src
     assert 'rec["cmd"] = " ".join(' not in src
     assert '_redact_cmd(" ".join(' not in src
