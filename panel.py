@@ -5,6 +5,7 @@ Single-file FastAPI app. Dependencies: fastapi, uvicorn, httpx.
 Config: ~/.config/inference-console/config.json (created with defaults on first run).
 """
 import json, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, tarfile, threading, time, uuid, zipfile, platform
+import shlex
 from collections import deque
 from functools import wraps
 from pathlib import Path
@@ -1462,7 +1463,7 @@ class ServerManager:
         mmeta.setdefault("recents", {})[model] = time.time()
         _write_json(MODEL_META_PATH, mmeta)
 
-        cmd_str = " ".join(args)
+        cmd_str = shlex.join(args)
         self.log("starting: " + cmd_str)
         log_fh = _open_engine_log(LLAMA_LOG_PATH)
         try:
@@ -1962,7 +1963,7 @@ class AvalonManager:
             CFG.setdefault("avalon_tune", {})[profile] = tune
             _save_config_secure()
         args = self.build_args(profile, tune, target=tgt)
-        cmd_str = " ".join(args)
+        cmd_str = shlex.join(args)
         self.log(f"starting profile {profile}{' [lan]' if CFG.get('avalon_lan') else ''}: {cmd_str}")
         log_fh = _open_engine_log(AVALON_LOG_PATH)
         try:
@@ -2593,7 +2594,7 @@ class MayaMgr:
         if not Path(argv[1]).exists():
             raise HTTPException(503, f"Maya launcher not found: {argv[1]}")
 
-        cmd_str = _redact_cmd(" ".join(argv))
+        cmd_str = _redact_cmd(shlex.join(argv))
         self.log(f"starting maya {pub['model_name']} ({pub['id']}) on :{pub['port']}: {cmd_str}")
         MAYA_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         log_fh = open(MAYA_LOG_PATH, "a", encoding="utf-8", errors="replace")
@@ -3140,12 +3141,17 @@ $('#theme').onclick=()=>{
  }catch(_){}
  syncTheme();
 };
+function safeNext(n){
+ n=String(n||'');
+ if(n.charAt(0)!=='/'||n.charAt(1)==='/'||n.charAt(1)==='\\'||/[\u0000-\u001f]/.test(n)||n.indexOf('/login')===0)return '/';
+ return n;
+}
 async function go(ev){ev.preventDefault();
  const m=$('#msg'),b=$('#go'),pw=$('#pw');m.textContent='';
  b.disabled=true;b.textContent='Verifying…';
- try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+ try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},
   body:JSON.stringify({password:pw.value})});
-  if(r.ok){location.replace('/');return}
+  if(r.ok){location.replace(safeNext(new URLSearchParams(location.search).get('next')));return}
   m.textContent=(r.status===429)?'Too many attempts — wait 5 minutes.':'Incorrect password.';
   pw.select();
  }catch(e){m.textContent='Failed: '+e}
@@ -3173,11 +3179,20 @@ def _sudo_ok(pw: str) -> bool:
 class LoginBody(BaseModel):
     password: str
 
+def _safe_next(n) -> str:
+    """Only same-origin relative paths survive a ?next= round trip: no scheme, no host,
+    no protocol-relative `//` or `/\\` tricks, no control characters."""
+    n = str(n or "")
+    if (not n.startswith("/") or n.startswith("//") or n.startswith("/\\")
+            or any(ord(c) < 32 for c in n) or n.startswith("/login")):
+        return "/"
+    return n
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     tok = request.cookies.get(SESSION_COOKIE)
     if tok and _sessions.get(tok, 0) > time.time():
-        return RedirectResponse("/", status_code=302)
+        return RedirectResponse(_safe_next(request.query_params.get("next")), status_code=302)
     return HTMLResponse(content=LOGIN_HTML, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/login")
@@ -3269,7 +3284,11 @@ async def _auth_gate(request: Request, call_next):
         return await call_next(request)
     if request.url.path.startswith("/api/"):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
-    return RedirectResponse("/login", status_code=302)
+    nxt = _safe_next(request.url.path + (("?" + request.url.query) if request.url.query else ""))
+    if nxt == "/":
+        return RedirectResponse("/login", status_code=302)
+    from urllib.parse import quote
+    return RedirectResponse("/login?next=" + quote(nxt, safe=""), status_code=302)
 
 
 @app.get("/api/chats")
@@ -3810,7 +3829,7 @@ def api_model_fit(b: FitQueryBody):
             ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
             jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830),
         )
-        cmd = " ".join(args)
+        cmd = _redact_cmd(shlex.join(args))
     except HTTPException as e:
         cmd = f"# {e.detail}"
     return {"fit": fit, "cmd": cmd}
@@ -3836,7 +3855,7 @@ def api_model_optimize(b: OptimizeBody):
             ncmoe=rec["ncmoe"], draft=rec.get("draft", ""), draft_max=rec.get("draft_max", 16),
             jinja=rec.get("jinja", "on"), port=int(CFG.get("port_base", 8830) or 8830),
         )
-        rec["cmd"] = " ".join(args)
+        rec["cmd"] = _redact_cmd(shlex.join(args))
     except Exception:
         rec["cmd"] = ""
     rec["recommended"] = dict(rec)
@@ -3846,13 +3865,28 @@ def api_model_optimize(b: OptimizeBody):
 def api_vitals():
     return vitals()
 
+_STATUS_CACHE = {"ts": 0.0, "st": None}
+_STATUS_CACHE_LOCK = threading.Lock()
+
+def _cached_mgr_status(ttl: float = 1.0) -> dict:
+    """MGR.status() probes the child's /health; the UI polls status and telemetry in the
+    same tick, so telemetry reuses a result younger than `ttl` seconds. ttl=0 refreshes."""
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        if ttl > 0 and _STATUS_CACHE["st"] is not None and now - _STATUS_CACHE["ts"] < ttl:
+            return dict(_STATUS_CACHE["st"])
+    st = MGR.status()
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.update(ts=now, st=dict(st))
+    return st
+
 @app.get("/api/server/status")
 def api_status():
-    return MGR.status()
+    return _cached_mgr_status(ttl=0)
 
 @app.get("/api/server/telemetry")
 def api_telemetry():
-    st = MGR.status()
+    st = _cached_mgr_status()
     if st.get("running") and st.get("ready") and st.get("port") != AVALON_PORT:
         tel = MGR.telemetry(st["port"])
         tel["source"] = "panel"
@@ -4143,7 +4177,7 @@ def api_avalon_profiles():
         defs = dict(p.get("defaults", {}))
         if key in saved_all and isinstance(saved_all[key], dict):
             defs.update(saved_all[key])
-        cmd_str = " ".join(SMGR.build_args(key))
+        cmd_str = shlex.join(SMGR.build_args(key))
         out.append({
             "key": key, "label": p["label"],
             "desc": p["desc"].replace("125B MoE IQ3KS", tgt_label),
@@ -4211,7 +4245,7 @@ def api_avalon_tune(b: AvalonTuneBody):
         if k in ("ctx", "parallel", "n_cmoe", "threads") and val == 0:
             continue
         tune_dict[k] = val
-    cmd_str = " ".join(SMGR.build_args(b.profile, tune_dict))
+    cmd_str = shlex.join(SMGR.build_args(b.profile, tune_dict))
     if not b.preview:
         CFG.setdefault("avalon_tune", {})[b.profile] = tune_dict
         _save_config_secure()
@@ -4248,7 +4282,7 @@ def api_avalon_snapshot_save(b: AvalonSnapBody):
     if prof not in AVALON_PROFILES:
         raise HTTPException(400, f"unknown avalon profile: {prof}")
     tune = b.tune if b.tune is not None else (CFG.get("avalon_tune") or {}).get(prof)
-    cmd_str = " ".join(SMGR.build_args(prof, tune))
+    cmd_str = shlex.join(SMGR.build_args(prof, tune))
     snap = {"id": uuid.uuid4().hex[:8], "name": (b.name or "").strip()[:80] or f"{prof} snapshot",
             "profile": prof, "tune": tune, "created": int(time.time()),
             "cmd": _redact_cmd(cmd_str)}
@@ -4888,7 +4922,7 @@ def _strata_launch(b: StrataLaunchBody):
     # A plan is read-only, so it is worth the long timeout; a real launch downloads and
     # loads a model and must not be cut off mid-download by a short client-side wait.
     r = _strata_run(args, timeout=60 if b.plan else 900)
-    cmd = _redact_cmd(" ".join(["strata"] + args))
+    cmd = _redact_cmd(shlex.join(["strata"] + args))
     if b.plan:
         return {"plan": True, "cmd": cmd, "json": r["json"],
                 "raw": r["stdout"] or r["stderr"] or "", "ok": r["ok"], "error": r["error"]}
@@ -7091,6 +7125,12 @@ header.topbar {
   background: var(--warning-container);
 }
 .pill.warn .dot { background: var(--warning); }
+.pill.err { color: var(--error); border-color: color-mix(in oklab, var(--error) 45%, transparent); background: color-mix(in oklab, var(--error) 12%, var(--surface-low)); }
+.pill.err .dot { background: var(--error); }
+.jobs { display: inline-flex; gap: 0.375rem; min-width: 0; }
+.jobs .pill.job { max-width: 14rem; }
+body.stale .tele-strip .tag, body.stale .rail-vitals, body.stale #t-server .grid4, body.stale #vitals,
+body.stale #stratametricscard, body.stale #t-maya .grid { opacity: 0.45; filter: grayscale(0.6); }
 .pill .dot { width: 7px; height: 7px; border-radius: var(--r-full); background: var(--outline); flex-shrink: 0; }
 
 .icon {
@@ -7524,6 +7564,8 @@ dialog::backdrop { background: rgba(4, 5, 8, 0.78); overflow: hidden; overscroll
   .toast { animation: tin var(--dur-enter) var(--ease-enter); }
   .toast.out { animation: tout var(--dur-exit) var(--ease-exit) forwards; }
 }
+.toast .tm { min-width: 0; overflow-wrap: anywhere; }
+.toast .tacts { display: flex; gap: 0.375rem; flex-wrap: wrap; margin-top: 0.5rem; }
 .toast .ti { width: 8px; height: 8px; border-radius: var(--r-full); background: var(--primary); margin-top: 0.375rem; flex-shrink: 0; }
 .toast.ok { border-color: color-mix(in oklab, var(--success) 45%, var(--outline-variant)); }
 .toast.ok .ti { background: var(--success); }
@@ -7571,6 +7613,22 @@ kbd {
   .mrow .fitbox { grid-column: 1 / -1; }
   .mrow .acts { grid-column: 1 / -1; justify-content: flex-start; }
   .thread { max-height: none; }
+}
+
+/* ---------- Phones (<= 600px) & touch targets ---------- */
+#hdrtext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 600px) {
+  .view-title, .cmdbtn kbd, #agentdrawerbtn .lbl, #hdrhostlbl { display: none; }
+  #hdrhostwrap { padding-inline: 0.375rem; }
+  header.topbar { gap: 0.375rem; }
+  .tele-strip { flex: 1 1 auto; min-width: 0; }
+  .tele-strip .pill { max-width: 100%; min-width: 0; }
+  .hgap { flex: 0 0 0; min-width: 0; }
+  .toasts { top: 0.75rem; bottom: auto; left: 0.75rem; right: 0.75rem; max-width: none; }
+}
+@media (pointer: coarse) {
+  .btn.xs, .btn.sm { min-block-size: 2.125rem; }
+  .btn:not(.danger) + .btn.danger { margin-inline-start: 0.625rem; }
 }
 
 /* ---------- Agent Chat Sidebar & Action Menu Templates ---------- */
@@ -7693,14 +7751,15 @@ kbd {
     <span class="tag acc hide" id="hdrtps" title="Live generation throughput"></span>
     <span class="tag mut hide" id="hdrkv" title="KV cache fill"></span>
     <span class="tag mut hide" id="hdridle" title="Idle auto-unload timer"></span>
+    <span class="jobs hide" id="jobs" aria-label="Background jobs"></span>
   </div>
   <label class="host-toggle" id="hdrhostwrap" title="Bind model servers to 0.0.0.0 (LAN) instead of 127.0.0.1">
     <input type="checkbox" switch id="hdrhost">
     <span id="hdrhostlbl">0.0.0.0</span>
   </label>
-  <button class="cmdbtn" id="agentdrawerbtn" title="Toggle Optimization Agent Chat Sidebar" aria-label="Toggle Agent Chat Sidebar">
+  <button class="cmdbtn" id="agentdrawerbtn" title="Toggle Optimization Agent Chat Sidebar (Esc closes)" aria-label="Toggle Agent Chat Sidebar" aria-controls="agentdrawer" aria-expanded="false">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 014 4v1h2a2 2 0 012 2v6a5 5 0 01-5 5H9a5 5 0 01-5-5V9a2 2 0 012-2h2V6a4 4 0 014-4z"/></svg>
-    <span>Agent</span>
+    <span class="lbl">Agent</span>
   </button>
   <button class="cmdbtn" id="cmdbtn" title="Command palette (Ctrl+K or Cmd+K)" aria-label="Open command palette">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -7833,6 +7892,7 @@ kbd {
       <div class="meta">
         <select id="evaltask" aria-label="Eval task"></select>
         <button class="btn primary sm" id="evalrun">Run task</button>
+        <button class="btn sm danger hide" id="evalcancel" title="Stop the running eval">Cancel</button>
         <button class="btn xs danger" id="evalclear" title="Clear saved eval results">Clear</button>
       </div>
     </div>
@@ -8108,6 +8168,13 @@ kbd {
         <span class="hint mono" id="mayalogpath"></span>
         <button class="btn sm" id="mayalogref">Refresh</button>
       </div>
+    </div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="mayalogfilter" type="search" placeholder="Filter Maya log…" aria-label="Filter Maya log"></div>
+      <label class="switch"><input type="checkbox" id="mayalogauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <button class="btn sm" id="mayalogcopy">Copy</button>
+      <span class="tag mut" id="mayalogn"></span>
     </div>
     <pre class="log" id="mayalog" style="max-height:300px"></pre>
   </div>
@@ -8634,7 +8701,7 @@ kbd {
 </aside>
 
 <!-- ==================== MODALS (<dialog>) ==================== -->
-<dialog id="launchdlg" closedby="any">
+<dialog id="launchdlg" closedby="closerequest">
   <div class="dlg-hd">
     <div>
       <div class="dlg-eyebrow">Tune &amp; Launch</div>
@@ -8859,7 +8926,7 @@ kbd {
 <footer>
   <div class="ft-group">
     <span><kbd>⌘K</kbd> command palette</span>
-    <span><kbd>1</kbd>–<kbd>9</kbd> switch tabs</span>
+    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Vitals · 9 Downloads · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (rail order)</span>
     <span><kbd>/</kbd> filter</span>
     <span><kbd>Esc</kbd> close</span>
   </div>
@@ -8886,14 +8953,61 @@ const ago=t=>{const s=Date.now()/1000-(t||0);if(s<60)return'just now';if(s<3600)
   if(s<86400)return((s/3600)|0)+'h ago';return((s/86400)|0)+'d ago'};
 const fmtUp=s=>{s=s|0;const h=(s/3600)|0,m=((s%3600)/60)|0;return h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s'};
 
+/* X-IC fetch wrapper */
+// Every same-origin request carries X-IC: the server rejects state-changing /api calls
+// without it (CSRF guard), so no call site can forget it.
+(()=>{
+  const _fetch=window.fetch.bind(window);
+  window.fetch=function(u,o){
+    const url=typeof u==='string'?u:(u&&u.url)||'';
+    const same=url.charAt(0)==='/'&&url.charAt(1)!=='/'||url.indexOf(location.origin+'/')===0;
+    if(!same)return _fetch(u,o);
+    o=Object.assign({},o||{});
+    const h=new Headers(o.headers||{});h.set('X-IC','1');o.headers=h;
+    return _fetch(u,o);
+  };
+})();
+/* end X-IC */
+function authRedirect(){
+  if(location.pathname==='/login')return;
+  location.href='/login?next='+encodeURIComponent(location.pathname+location.search+location.hash);
+}
+// FastAPI error bodies: 422 gives a list of {loc,msg}; some handlers return objects.
+function fmtDetail(j){
+  if(j==null)return '';
+  if(typeof j==='string')return j;
+  const d=(typeof j==='object'&&'detail' in j)?j.detail:j;
+  if(d==null)return '';
+  if(typeof d==='string')return d;
+  if(Array.isArray(d))return d.map(e=>{
+    if(e&&typeof e==='object'&&'msg' in e){
+      const loc=(Array.isArray(e.loc)?e.loc:[]).filter(x=>x!=='body'&&x!=='query'&&x!=='path');
+      return (loc.length?loc.join('.')+': ':'')+e.msg;
+    }
+    return typeof e==='string'?e:JSON.stringify(e);
+  }).join('; ');
+  return JSON.stringify(d);
+}
+async function errText(r){
+  let d=await r.text();
+  try{d=fmtDetail(JSON.parse(d))||d}catch(e){}
+  return String(d).slice(0,400);
+}
 async function api(url,opt){
   const r=await fetch(url,opt);
-  if(r.status===401&&location.pathname!=='/login')location.href='/login';
-  if(!r.ok){let d=await r.text();try{const j=JSON.parse(d);d=(j&&j.detail)||d}catch(e){}
-    throw new Error(String(d).slice(0,400))}
+  if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+  if(!r.ok)throw new Error(await errText(r));
   return r.json();
 }
 const post=(u,b)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
+// In-flight guard for interval pollers: a slow endpoint must not stack requests.
+const INFLIGHT={};
+function poll(name,fn){
+  if(INFLIGHT[name])return Promise.resolve();
+  INFLIGHT[name]=true;
+  let p;try{p=Promise.resolve(fn())}catch(e){p=Promise.resolve()}
+  return p.catch(()=>{}).finally(()=>{INFLIGHT[name]=false});
+}
 
 async function copy(text,label){
   try{await navigator.clipboard.writeText(text)}
@@ -8907,14 +9021,31 @@ async function copy(text,label){
 }
 
 /* ============================== toasts & sound ============================== */
-function toast(msg,kind,ms){
-  kind=kind||'info';
+const MOBILE_MQ=matchMedia('(max-width: 600px)');
+// opts: {sticky, actions:[{label,run}]}. Errors get role=alert and a Copy button, and on
+// phones they stay until tapped so a message that scrolled past can still be read.
+function toast(msg,kind,ms,opts){
+  kind=kind||'info';opts=opts||{};
   const t=document.createElement('div');t.className='toast '+kind;
-  t.innerHTML='<span class="ti"></span><div>'+esc(msg)+'</div>';
-  $('#toasts').appendChild(t);
+  if(kind==='err')t.setAttribute('role','alert');
+  t.innerHTML='<span class="ti"></span><div class="tm"><div>'+esc(msg)+'</div></div>';
   const kill=()=>{t.classList.add('out');setTimeout(()=>t.remove(),180)};
+  const acts=(opts.actions||[]).slice();
+  if(kind==='err')acts.push({label:'Copy',keep:true,run:()=>copy(String(msg),'Error')});
+  if(acts.length){
+    const bar=document.createElement('div');bar.className='tacts';
+    acts.forEach(a=>{
+      const b=document.createElement('button');b.type='button';b.className='btn xs';b.textContent=a.label;
+      b.addEventListener('click',ev=>{ev.stopPropagation();try{a.run()}catch(_){}if(!a.keep)kill()});
+      bar.appendChild(b);
+    });
+    t.querySelector('.tm').appendChild(bar);
+  }
+  $('#toasts').appendChild(t);
   t.addEventListener('click',kill);
-  setTimeout(kill,ms||(kind==='err'?9000:4000));
+  const sticky=opts.sticky||ms===0||(kind==='err'&&MOBILE_MQ.matches);
+  if(!sticky)setTimeout(kill,ms||(kind==='err'?9000:4000));
+  return t;
 }
 
 function playReadyChime(){
@@ -8938,7 +9069,7 @@ function playReadyChime(){
 /* ============================== native dialogs & light-dismiss ============================== */
 $$('dialog').forEach(dlg=>{
   dlg.addEventListener('close',()=>{dlg.returnValue='';});
-  if(!('closedBy' in HTMLDialogElement.prototype)){
+  if(!('closedBy' in HTMLDialogElement.prototype)&&dlg.getAttribute('closedby')==='any'){
     dlg.addEventListener('click',e=>{
       if(e.target!==dlg)return;
       const r=dlg.getBoundingClientRect();
@@ -8946,6 +9077,14 @@ $$('dialog').forEach(dlg=>{
       if(!inside)dlg.close();
     });
   }
+});
+// Tie each form label to its control (for=) so tapping the label focuses it and screen
+// readers announce it; labels that wrap their own control (switches) are left alone.
+$$('.field').forEach(f=>{
+  const l=f.querySelector(':scope > label');
+  if(!l||l.htmlFor||l.querySelector('input,select,textarea'))return;
+  const c=f.querySelector('input[id],select[id],textarea[id]');
+  if(c)l.htmlFor=c.id;
 });
 document.addEventListener('click',e=>{
   const c=e.target.closest('[data-close]');
@@ -9003,7 +9142,9 @@ $('#logout').addEventListener('click',async()=>{
 });
 
 /* ============================== tabs & workbench rail ============================== */
-const TABS=['models','server','strata','avalon','maya','agent','vitals','chat','hf','settings'];
+// Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
+const TABS=['models','agent','chat','server','strata','avalon','maya','vitals','hf','settings'];
+const tabKey=i=>i===9?'0':String(i+1);
 const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
   avalon:'Avalon 125B MoE',maya:'Project Maya',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Pull',settings:'Settings & Setup'};
 let tab='models';
@@ -9016,7 +9157,8 @@ function setTab(t){
   tab=t;localStorage.setItem('ic.tab',t);
   closeNav();
   $('#viewtitle').textContent=TAB_TITLES[t]||t;
-  $$('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
+  $$('.nav button').forEach(b=>{const on=b.dataset.t===t;b.classList.toggle('on',on);
+    if(on)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
   $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
   if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
   if(t==='strata'){loadStrata();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
@@ -9026,7 +9168,12 @@ function setTab(t){
   if(t==='settings'){loadSettings();loadSetup();}
   if(t==='vitals')refreshVitals();
 }
-$$('.nav button').forEach(b=>b.addEventListener('click',()=>setTab(b.dataset.t)));
+$$('.nav button').forEach(b=>{
+  b.addEventListener('click',()=>setTab(b.dataset.t));
+  const i=TABS.indexOf(b.dataset.t);
+  if(i>=0){const k=tabKey(i),nl=b.querySelector('.nl');
+    b.title=(nl?nl.textContent:b.dataset.t)+' (press '+k+')';b.setAttribute('aria-keyshortcuts',k);}
+});
 $('#hdrstatus').addEventListener('click',()=>{
   const ct=chatTarget();
   if(ct)setTab(ct.src==='avalon'?'avalon':ct.src==='strata'?'strata':ct.src==='maya'?'maya':'server');
@@ -9179,9 +9326,9 @@ $('#modellist').addEventListener('click',async e=>{
   const saved=(m&&m.saved_profile)||{};
   const body=Object.assign({},saved,{model:path,preset:sel?sel.value:(saved.preset||'auto')});
   b.disabled=true;const old=b.textContent;b.textContent='Starting…';
-  try{await post('/api/server/start',body);
+  try{await launchWithConflictRetry(body,row.dataset.name);
     toast('Loading '+row.dataset.name+'…','ok');await pollStatus(true);await loadModels()}
-  catch(err){toast('Start failed: '+err.message,'err',12000)}
+  catch(err){if(!err.cancelled)toast('Start failed: '+err.message,'err',12000)}
   b.disabled=false;b.textContent=old;
 });
 
@@ -9246,13 +9393,16 @@ function applyLaunchForm(p){
   $('#ld-draft-wrap').classList.toggle('hide',!CAPS.draft);
   $('#ld-draftmax-wrap').classList.toggle('hide',!CAPS.draft);
 }
+let LD_SEQ=0;
 async function updateLaunchPreview(){
   if(!LD_MODEL)return;
   const f=getLaunchForm();
   $('#ld-ctx-val').textContent=n0(f.ctx);
   $('#ld-ngl-val').textContent=f.ngl>=99?'99 (all)':String(f.ngl);
+  const seq=++LD_SEQ;  // slider drags fire many requests; only the newest may paint
   try{
     const r=await post('/api/models/fit',f);
+    if(seq!==LD_SEQ)return;
     const fit=r.fit||{};
     const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
     const b=$('#ld-fit-badge');
@@ -9272,9 +9422,25 @@ async function updateLaunchPreview(){
       fit.ram_offload_mb>0?'<span class="tag mut">CPU/RAM offload: <b>'+n0(fit.ram_offload_mb)+' MB</b></span>':''
     ].filter(Boolean).join('');
     $('#ld-cmd').textContent=r.cmd||'';
-  }catch(e){}
+  }catch(e){
+    if(seq!==LD_SEQ)return;
+    const b=$('#ld-fit-badge');
+    b.className='tag err';b.textContent='estimate failed: '+e.message;
+  }
 }
+// Per-model draft of the launch form, so closing the dialog (Esc, Cancel, a stray tap)
+// does not throw away edits; cleared once the launch is accepted.
+const ldDraftKey=p=>'ic.ld.'+p;
+function saveLaunchDraft(){
+  if(!LD_MODEL)return;
+  try{sessionStorage.setItem(ldDraftKey(LD_MODEL.path),JSON.stringify(getLaunchForm()))}catch(_){}
+}
+function loadLaunchDraft(p){
+  try{const v=sessionStorage.getItem(ldDraftKey(p));return v?JSON.parse(v):null}catch(_){return null}
+}
+function clearLaunchDraft(p){try{sessionStorage.removeItem(ldDraftKey(p))}catch(_){}}
 function schedLaunchPreview(){
+  saveLaunchDraft();
   if(LD_TIMER)clearTimeout(LD_TIMER);
   LD_TIMER=setTimeout(updateLaunchPreview,90);
 }
@@ -9283,8 +9449,10 @@ function openLaunchModal(m){
   $('#ld-title').textContent='Tune & Launch — '+m.name;
   $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+esc(m.arch)+' ('+esc(m.size_h)+') model.</span>';
   $$('#ld-opt-btns button').forEach(b=>b.classList.remove('on'));
-  const base=m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
+  const draft=loadLaunchDraft(m.path);
+  const base=draft||m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
   applyLaunchForm(base);
+  if(draft)$('#ld-opt-notes').innerHTML='<span class="tag acc">Restored your unsaved edits</span> <button type="button" class="btn xs" id="ld-discard">Discard edits</button>';
   const dir=m.path.replace(/\/[^/]+$/,'/');
   const cands=MODELS.filter(x=>x.path.startsWith(dir)&&x.path!==m.path
               &&/mtp|draft/i.test(x.name)&&!/mmproj/i.test(x.name));
@@ -9297,27 +9465,60 @@ $$('#launchdlg input, #launchdlg select').forEach(el=>el.addEventListener('input
 $$('#launchdlg [data-ctx]').forEach(b=>b.addEventListener('click',()=>{
   $('#ld-ctx').value=b.dataset.ctx;schedLaunchPreview();
 }));
+/* ---------- load guards: confirm replacing a running model, stop-and-retry on VRAM conflicts ---------- */
+const CONFLICT_STOPS=[
+  [/stop maya first/i,'Maya','/api/maya/stop'],
+  [/stop avalon( first)?/i,'Avalon','/api/avalon/stop'],
+  [/stop strata first/i,'Strata','/api/strata/stop'],
+  [/stop the llama\.cpp server first/i,'the llama.cpp server','/api/server/stop'],
+];
+function cancelled(){const e=new Error('cancelled');e.cancelled=true;return e}
+async function withConflictRetry(run){
+  try{return await run()}
+  catch(e){
+    const c=CONFLICT_STOPS.find(x=>x[0].test(e.message||''));
+    if(!c)throw e;
+    if(!await confirmDlg('GPU in use',esc(e.message)+'<br><br>Stop '+esc(c[1])+' and retry?','Stop '+c[1]+' & retry',true))throw cancelled();
+    USER_STOP_AT=Date.now();
+    try{await post(c[2],{})}catch(e2){throw new Error('could not stop '+c[1]+': '+e2.message)}
+    await new Promise(r=>setTimeout(r,1500));  // let the engine release VRAM before retrying
+    return await run();
+  }
+}
+async function launchWithConflictRetry(body,name){
+  if(ACTIVE&&ACTIVE.model&&ACTIVE.model!==body.model){
+    const up=ACTIVE.uptime?' (up '+fmtUp(ACTIVE.uptime)+')':'';
+    if(!await confirmDlg('Replace running model','Unload <b>'+esc(ACTIVE.alias||ACTIVE.model)+'</b>'+esc(up)
+      +' and load <b>'+esc(name||String(body.model).split('/').pop())+'</b>?<br><br>Requests in flight on the current model are interrupted.','Unload & load',true))throw cancelled();
+  }
+  return withConflictRetry(()=>post('/api/server/start',body));
+}
 $$('#ld-opt-btns button').forEach(b=>b.addEventListener('click',async()=>{
   if(!LD_MODEL)return;
   $$('#ld-opt-btns button').forEach(x=>x.classList.toggle('on',x===b));
   try{
     const r=await post('/api/models/optimize',{path:LD_MODEL.path,target:b.dataset.opt});
-    applyLaunchForm(r.recommended||{});
+    applyLaunchForm(r.recommended||{});saveLaunchDraft();
     $('#ld-opt-notes').innerHTML=(r.notes||[]).map(n=>'<span class="tag acc">'+esc(n)+'</span>').join('');
     $('#ld-cmd').textContent=r.cmd||'';
     updateLaunchPreview();
   }catch(e){toast('Optimize failed: '+e.message,'err')}
 }));
 $('#ld-copycmd').addEventListener('click',()=>copy($('#ld-cmd').textContent,'CLI command'));
+$('#ld-opt-notes').addEventListener('click',e=>{
+  if(!e.target.closest('#ld-discard')||!LD_MODEL)return;
+  const m=LD_MODEL;clearLaunchDraft(m.path);openLaunchModal(m);
+});
 $('#ld-launch').addEventListener('click',async()=>{
   if(!LD_MODEL)return;
   const btn=$('#ld-launch');btn.disabled=true;btn.textContent='Launching…';
   try{
-    await post('/api/server/start',getLaunchForm());
+    await launchWithConflictRetry(getLaunchForm(),LD_MODEL.name);
+    clearLaunchDraft(LD_MODEL.path);
     $('#launchdlg').close();
     toast('Launching '+LD_MODEL.name+'…','ok');
     await pollStatus(true);await loadModels();
-  }catch(e){toast('Launch failed: '+e.message,'err',10000)}
+  }catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',10000)}
   btn.disabled=false;btn.textContent='Save & Launch';
 });
 $('#srvtune').addEventListener('click',()=>{
@@ -9447,7 +9648,22 @@ function chatTarget(){
   if(MAYA&&MAYA.running&&MAYA.state==='ready'&&MAYA.port)return{alias:MAYA.alias||MAYA.model_name||'maya',port:MAYA.port,src:'maya'};
   return null;
 }
+let PANEL_FAILS=0;
+function panelReachable(ok){
+  if(ok){
+    if(PANEL_FAILS>=2)document.body.classList.remove('stale');
+    PANEL_FAILS=0;return;
+  }
+  PANEL_FAILS++;
+  if(PANEL_FAILS>=2){
+    document.body.classList.add('stale');
+    $('#hdrstatus').className='pill err';
+    $('#hdrtext').textContent='panel unreachable · retrying';
+    document.title='⚠ Panel unreachable — Inference Console';
+  }
+}
 function drawHeader(){
+  if(PANEL_FAILS>=2)return;   // keep the unreachable state until a status poll succeeds
   const p=$('#hdrstatus'),t=$('#hdrtext');
   const ct=chatTarget();
   if(ct){
@@ -9490,8 +9706,39 @@ function drawHeader(){
     idleChip.classList.add('hide');srvIdle.classList.add('hide');
   }
 }
+let PREV_SRV=null,LAST_EXIT_TS=null,LAST_EXIT_SEEDED=false,USER_STOP_AT=0;
+function exitHeadline(le){
+  const tail=(le.tail||[]).map(String).filter(l=>l.trim());
+  return tail.find(l=>/error|fail|abort|out of memory|oom|invalid|cannot|unable/i.test(l))||tail[0]||'';
+}
+function noteLastExit(st,prevSrv){
+  const le=st.last_exit;
+  const ts=le&&typeof le==='object'?le.ts:null;
+  if(!LAST_EXIT_SEEDED){LAST_EXIT_SEEDED=true;LAST_EXIT_TS=ts;return;}  // old exits are not news
+  if(ts==null||ts===LAST_EXIT_TS)return;
+  LAST_EXIT_TS=ts;
+  if(st.running||!(prevSrv==='loading'||prevSrv==='ready'))return;
+  // A stop we asked for is not a crash: clean exit, SIGTERM from the panel, or a recent Stop click.
+  if(le.rc===0||le.rc===-15||le.rc===143||Date.now()-USER_STOP_AT<20000)return;
+  const name=String(le.model||'').split('/').pop();
+  const line=exitHeadline(le);
+  toast('llama-server '+(prevSrv==='loading'?'crashed while loading':'exited')+' (rc '+le.rc+')'
+    +(name?' · '+name:'')+(line?': '+line.slice(0,220):''),'err',0,
+    {sticky:true,actions:[{label:'Open log',run:()=>setTab('server')}]});
+}
+function lastExitHtml(le){
+  if(!le||typeof le!=='object'||le.ts==null)return '';
+  const tail=(le.tail||[]).map(String);
+  return '<details style="margin-top:8px;width:100%"><summary class="hint">Last exit · rc '+esc(le.rc)
+    +(le.model?' · '+esc(String(le.model).split('/').pop()):'')+' · '+esc(ago(le.ts))+'</summary>'
+    +(tail.length?'<pre class="log" style="max-height:200px">'+tail.map(esc).join('\n')+'</pre>':'')+'</details>';
+}
 function pollStatus(force){
   return api('/api/server/status').then(st=>{
+    panelReachable(true);
+    const prevSrv=PREV_SRV;
+    PREV_SRV=st.running?(st.ready?'ready':'loading'):'stopped';
+    noteLastExit(st,prevSrv);
     const nowLoading=!!(st.running&&!st.ready);
     if(wasLoading&&st.running&&st.ready){
       playReadyChime();
@@ -9520,7 +9767,8 @@ function pollStatus(force){
       else $('#srvcmdwrap').classList.add('hide');
       $('#srvstop').disabled=false;$('#agentsbtn').disabled=false;
     }else{
-      $('#srvdetail').innerHTML='<button class="btn primary" data-goto="models">Pick a model to launch…</button> <span class="hint">or press ⌘K anywhere</span>';
+      $('#srvdetail').innerHTML='<button class="btn primary" data-goto="models">Pick a model to launch…</button> <span class="hint">or press ⌘K anywhere</span>'
+        +lastExitHtml(st.last_exit);
       $('#srvcmdwrap').classList.add('hide');
       $('#srvstop').disabled=true;$('#agentsbtn').disabled=true;
     }
@@ -9528,14 +9776,14 @@ function pollStatus(force){
     const now=ACTIVE?ACTIVE.model:null;
     if(force||now!==lastRunModel){lastRunModel=now;renderModels()}
     drawHeader();drawChatTarget();
-  }).catch(()=>{});
+  },()=>panelReachable(false)).catch(()=>{});
 }
 $('#srvdetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)return copy(b.dataset.copy,'Base URL');
   const g=e.target.closest('[data-goto]');if(g)setTab(g.dataset.goto)});
 $('#srvcopycmd').addEventListener('click',()=>copy($('#srvcmd').textContent,'Launch command'));
 $('#srvstop').addEventListener('click',async()=>{
   if(!await confirmDlg('Stop server','Stop the loaded model? Running requests will be interrupted.','Stop',true))return;
-  $('#srvstop').disabled=true;
+  $('#srvstop').disabled=true;USER_STOP_AT=Date.now();
   try{await post('/api/server/stop');toast('Server stopped','ok')}catch(e){toast('Stop failed: '+e.message,'err')}
   pollStatus(true);$('#srvstop').disabled=false;
 });
@@ -9598,12 +9846,14 @@ async function loadBenchmarks(){
 }
 $('#benchrun').addEventListener('click',async()=>{
   const b=$('#benchrun');b.disabled=true;const old=b.textContent;b.textContent='Benchmarking…';
+  const t0=Date.now();
+  const tm=setInterval(()=>{b.textContent='Benchmarking… '+Math.round((Date.now()-t0)/1000)+'s'},1000);
   try{
     const r=await post('/api/benchmarks/run',{prompt_key:$('#benchprompt').value,max_tokens:Number($('#benchmax').value)||160});
     toast('Benchmark complete: '+r.gen_tps+' tok/s (TTFT '+r.ttft_ms+' ms)','ok',5000);
     await loadBenchmarks();await loadModels();
   }catch(e){toast('Benchmark failed: '+e.message,'err',9000)}
-  b.disabled=false;b.textContent=old;
+  clearInterval(tm);b.disabled=false;b.textContent=old;
 });
 $('#benchclear').addEventListener('click',async()=>{
   if(!await confirmDlg('Clear benchmarks','Remove all saved benchmark results?','Clear',true))return;
@@ -9613,8 +9863,19 @@ $('#benchclear').addEventListener('click',async()=>{
 
 /* ============================== private coding eval ============================== */
 let EVALPOLL=null;
+let EVAL_PROG=null,TUNE_ST=null,EVAL_CANCEL_OK=true,EVAL_STARTING=false;
 function paintEvalStatus(p){
   if(!p)return;
+  EVAL_PROG=p;
+  // The run button stays disabled (with elapsed time) for as long as the server says a run is live.
+  const b=$('#evalrun'),c=$('#evalcancel');
+  if(p.running){
+    const el=p.started?fmtUp(Math.max(0,Date.now()/1000-p.started)):'';
+    b.disabled=true;b.textContent='Running…'+(el?' '+el:'');
+    c.classList.toggle('hide',!EVAL_CANCEL_OK);
+  }else if(!EVAL_STARTING){
+    b.disabled=false;b.textContent='Run task';c.classList.add('hide');c.disabled=false;
+  }
   const lines=(p.lines||[]).slice(-4);
   const head=p.running?('running <b>'+esc(p.task)+'</b> — '+esc(p.stage||'')+(p.turn?' (turn '+p.turn+')':'')):'idle';
   $('#evalstatus').innerHTML=head+(lines.length?'<br><span style="opacity:.75">'+lines.map(esc).join('<br>')+'</span>':'');
@@ -9655,6 +9916,8 @@ async function loadEval(){
 function startEvalPoll(){
   if(EVALPOLL)return;
   EVALPOLL=setInterval(async()=>{
+    if(document.hidden||INFLIGHT.evalpoll)return;
+    INFLIGHT.evalpoll=true;
     try{
       const p=await api('/api/eval/status');
       paintEvalStatus(p);
@@ -9664,18 +9927,33 @@ function startEvalPoll(){
         if(last)toast(last.passed?'Eval passed: '+last.task:'Eval failed: '+last.task,last.passed?'ok':'err',6000);
       }
     }catch(e){clearInterval(EVALPOLL);EVALPOLL=null}
+    finally{INFLIGHT.evalpoll=false}
   },1500);
 }
 $('#evalrun').addEventListener('click',async()=>{
   const b=$('#evalrun');const id=$('#evaltask').value;
   if(!id){toast('No eval task selected','err');return}
-  b.disabled=true;const old=b.textContent;b.textContent='Running…';
+  b.disabled=true;b.textContent='Starting…';EVAL_STARTING=true;
   try{
     await post('/api/eval/run',{task_id:id});
     toast('Eval started: '+id,'ok',4000);
+    paintEvalStatus({running:true,task:id,started:Date.now()/1000,lines:[]});
     startEvalPoll();
-  }catch(e){toast('Eval failed to start: '+e.message,'err',9000)}
-  b.disabled=false;b.textContent=old;
+  }catch(e){toast('Eval failed to start: '+e.message,'err',9000);b.disabled=false;b.textContent='Run task'}
+  EVAL_STARTING=false;
+});
+$('#evalcancel').addEventListener('click',async()=>{
+  const c=$('#evalcancel');
+  if(!await confirmDlg('Cancel eval','Stop the running eval task? Its result is not recorded.','Cancel eval',true))return;
+  c.disabled=true;
+  try{
+    const r=await fetch('/api/eval/cancel',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},body:'{}'});
+    if(r.status===401)return authRedirect();
+    if(r.status===404||r.status===405){EVAL_CANCEL_OK=false;c.classList.add('hide');
+      return toast('This panel version cannot cancel an eval; it stops after its current turn','warn',6000);}
+    if(!r.ok)throw new Error(await errText(r));
+    toast('Cancelling eval…','ok');
+  }catch(e){toast('Cancel failed: '+e.message,'err');c.disabled=false}
 });
 $('#evalclear').addEventListener('click',async()=>{
   if(!await confirmDlg('Clear eval results','Remove all saved eval results?','Clear',true))return;
@@ -9684,6 +9962,8 @@ $('#evalclear').addEventListener('click',async()=>{
 });
 
 /* ============================== log viewer ============================== */
+// Follow only while the reader is already at the bottom; scrolling up to read pauses it.
+function nearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<48}
 let LOGTEXT='';
 function paintLog(){
   const f=$('#logfilter').value.trim().toLowerCase();
@@ -9697,7 +9977,7 @@ function paintLog(){
     return e;
   }).join('\n');
   const p=$('#log');
-  if(p.innerHTML!==html){p.innerHTML=html;if($('#logauto').checked)p.scrollTop=1e9}
+  if(p.innerHTML!==html){const nb=nearBottom(p);p.innerHTML=html;if($('#logauto').checked&&nb)p.scrollTop=1e9}
   $('#logn').textContent=shown.length+' / '+lines.length+' lines';
 }
 async function refreshLog(){
@@ -9782,7 +10062,7 @@ async function refreshVitals(){
 $('#vrefresh').addEventListener('click',refreshVitals);
 
 /* ============================== chat ============================== */
-let HIST=[],CHATS_CACHE=[],CID=null,BUSY=false,AC=null;
+let HIST=[],CHATS_CACHE=[],CID=null,BUSY=false,AC=null,PENDING_TRUNC=null,STREAM=null;
 const DEF_SYS='You are a helpful local assistant. Be concise.';
 $('#sysprompt').value=localStorage.getItem('ic.sys')||DEF_SYS;
 function syncSamplingLabels(){
@@ -9869,10 +10149,12 @@ $('#chat').addEventListener('click',async e=>{
   if(ed&&!BUSY){
     const idx=Number(ed.dataset.edit);
     const msg=HIST[idx];if(!msg)return;
-    $('#prompt').value=msg.content;autosize();$('#prompt').focus();
+    $('#prompt').value=msg.content;autosize();saveDraft();$('#prompt').focus();
+    // Only the local view is cut here; the saved chat is truncated when the edit is sent.
     HIST=HIST.slice(0,idx);
-    if(CID){try{await post('/api/chats/'+CID+'/truncate',{keep:idx})}catch(err){}}
+    PENDING_TRUNC=CID?{cid:CID,keep:idx}:null;
     redrawThread();
+    $('#chatnote').textContent='Editing: sending replaces the rest of this chat. Reopen the chat to cancel.';
     return;
   }
   const rg=e.target.closest('[data-regen]');
@@ -9884,7 +10166,7 @@ $('#chat').addEventListener('click',async e=>{
     if(userIdx<0)return;
     const promptText=HIST[userIdx].content;
     HIST=HIST.slice(0,userIdx);
-    if(CID){try{await post('/api/chats/'+CID+'/truncate',{keep:userIdx})}catch(err){}}
+    PENDING_TRUNC=CID?{cid:CID,keep:userIdx}:null;
     redrawThread();
     $('#prompt').value=promptText;
     send();
@@ -9939,7 +10221,7 @@ $('#chatlist').addEventListener('click',async e=>{
 });
 async function openChat(id,quiet){
   try{
-    const c=await api('/api/chats/'+id);CID=id;localStorage.setItem('ic.cid',id);
+    const c=await api('/api/chats/'+id);CID=id;localStorage.setItem('ic.cid',id);PENDING_TRUNC=null;
     $('#chattitle').textContent=c.title||'Conversation';
     HIST=(c.messages||[]).filter(m=>m.role!=='system');
     redrawThread();loadChatList();return true;
@@ -9949,7 +10231,7 @@ function emptyThread(){
   $('#chattitle').textContent='Conversation';
   $('#chat').innerHTML='<div class="empty"><b>New conversation</b>Pick a saved chat on the left, or type a message below.</div>';
 }
-function newChat(){CID=null;HIST=[];localStorage.removeItem('ic.cid');emptyThread();loadChatList();$('#prompt').focus()}
+function newChat(){CID=null;HIST=[];PENDING_TRUNC=null;localStorage.removeItem('ic.cid');emptyThread();loadChatList();$('#prompt').focus()}
 $('#newchat').addEventListener('click',newChat);
 
 $('#chatexportmd').addEventListener('click',()=>{
@@ -9967,6 +10249,22 @@ $('#chatexportjson').addEventListener('click',()=>{
 });
 
 const ta=$('#prompt');
+// Unsent draft survives reloads; cleared when the message is sent.
+function saveDraft(){try{if(ta.value)localStorage.setItem('ic.draft',ta.value);else localStorage.removeItem('ic.draft')}catch(_){}}
+try{const dr=localStorage.getItem('ic.draft');if(dr&&!ta.value)ta.value=dr;}catch(_){}
+ta.addEventListener('input',saveDraft);
+// A reload or tab close mid-stream keeps what has arrived so far (keepalive outlives the page).
+window.addEventListener('pagehide',()=>{
+  saveDraft();
+  const st=STREAM;
+  if(!st||st.saved||!CID)return;
+  const text=st.text();
+  if(!text)return;
+  st.saved=true;
+  try{fetch('/api/chats/append',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-IC':'1'},
+    body:JSON.stringify({id:CID,model:st.alias,role:'assistant',content:text.slice(-18000)+'\n\n(interrupted: page closed mid-reply)',
+      reasoning:st.reasoning().slice(-2000)})})}catch(_){}
+});
 function autosize(){
   ta.style.height='auto';ta.style.height=Math.min(220,ta.scrollHeight)+'px';
   const len=ta.value.length;
@@ -9982,10 +10280,14 @@ async function send(){
   if(!q||BUSY)return;
   const ct=chatTarget();
   if(!ct)return toast('Start a model first (Models, Strata, or Avalon tab)','warn');
-  ta.value='';autosize();
+  ta.value='';autosize();saveDraft();
   const th=$('#chat');if(th.querySelector('.empty'))th.innerHTML='';
   const um={role:'user',content:q};HIST.push(um);addMsg(um,HIST.length-1);
   BUSY=true;$('#sendbtn').disabled=true;$('#stopbtn').style.display='';
+  if(PENDING_TRUNC){
+    const pt=PENDING_TRUNC;PENDING_TRUNC=null;
+    if(pt.cid===CID){try{await post('/api/chats/'+CID+'/truncate',{keep:pt.keep})}catch(err){}}
+  }
   try{
     const r0=await post('/api/chats/append',{id:CID,model:ct.alias,role:'user',content:q});
     if(r0&&r0.id){CID=r0.id;localStorage.setItem('ic.cid',CID);loadChatList();}
@@ -9995,6 +10297,7 @@ async function send(){
   const ans=box.querySelector('.ans'),who=box.querySelector('.who');
   AC=new AbortController();
   let buff='',bufa='',t0=0,toks=0,stopped=false,hadErr=false;
+  const stream={alias:ct.alias,saved:false,text:()=>bufa||'',reasoning:()=>buff||''};STREAM=stream;
   const payload={
     messages:[{role:'system',content:$('#sysprompt').value||DEF_SYS}].concat(HIST.map(m=>({role:m.role,content:m.content}))),
     temperature:Number($('#sp-temp').value),
@@ -10005,9 +10308,10 @@ async function send(){
   const mx=Number($('#sp-max').value)||0;
   if(mx>0)payload.max_tokens=mx;
   try{
-    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal:AC.signal,
+    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},signal:AC.signal,
       body:JSON.stringify(payload)});
-    if(!r.ok){hadErr=true;const d=await r.text();ans.innerHTML='<span style="color:var(--err)">'+esc(d.indexOf('no model')>=0?'No model running. Load one first.':'error: '+d)+'</span>'}
+    if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+    if(!r.ok){hadErr=true;const d=await errText(r);ans.innerHTML='<span style="color:var(--err)">'+esc(/no model/i.test(d)?'No model running. Load one first.':'error: '+d)+'</span>'}
     else{
       const rd=r.body.getReader(),dec=new TextDecoder();let sbuf='';
       for(;;){
@@ -10041,11 +10345,17 @@ async function send(){
   const secs=Math.max(.001,(performance.now()-(t0||performance.now()))/1000);
   const tps=toks?(toks/secs).toFixed(1):Math.round((finalText.length/4)/secs);
   who.innerHTML='<span>Assistant</span><span class="tag mut">'+(stopped?'stopped · ':hadErr?'error · ':'')+tps+' tok/s · '+esc(ct.alias)+'</span>';
+  STREAM=null;
   if(finalText&&!hadErr){
     box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs" data-regen="'+asstIdx+'">Regenerate</button><button class="btn xs" data-copy="'+esc(finalText)+'">Copy</button></div>');
     HIST.push({role:'assistant',content:finalText,reasoning:buff});
-    post('/api/chats/append',{id:CID,model:ct.alias,role:'assistant',content:finalText,reasoning:buff})
+    // pagehide already stored a partial copy (page came back from bfcache): replace it.
+    const fix=stream.saved&&CID?post('/api/chats/'+CID+'/truncate',{keep:asstIdx}).catch(()=>{}):Promise.resolve();
+    fix.then(()=>post('/api/chats/append',{id:CID,model:ct.alias,role:'assistant',content:finalText,reasoning:buff}))
       .then(r=>{if(r&&r.id){CID=r.id;loadChatList()}}).catch(()=>{});
+  }else if(hadErr){
+    // Retry reuses Regenerate: it re-sends the user message right above this reply.
+    box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs primary" data-regen="'+asstIdx+'">Retry</button></div>');
   }
   BUSY=false;AC=null;$('#stopbtn').style.display='none';drawChatTarget();ta.focus();
 }
@@ -10201,16 +10511,23 @@ function stForm(){
     restart:$('#st-restart').checked,set_:sets.length?sets:null
   };
 }
+// POSIX shell quoting for the copyable preview (model paths often contain spaces).
+function shq(v){
+  v=String(v);
+  if(v==='')return "''";
+  if(/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(v))return v;
+  return "'"+v.replace(/'/g,"'\\''")+"'";
+}
 function stPreview(){
   const f=stForm();let c='strata launch';
   if(!f.access&&MODEL_HOST_STATE.lan)f.access='lan';
   const map={preset:'--preset',family:'--family',model:'--model',model_path:'--model-path',
              context:'--context',kv:'--kv',vision:'--vision',mtp:'--mtp',drafting:'--drafting',
              gpu:'--gpu',tune:'--tune',access:'--access',save_preset:'--save-preset'};
-  for(const k in map)if(f[k])c+=' '+map[k]+' '+f[k];
+  for(const k in map)if(f[k])c+=' '+map[k]+' '+shq(f[k]);
   if(f.parallel)c+=' --parallel '+f.parallel;
   if(f.port)c+=' --port '+f.port;
-  (f.set_||[]).forEach(kv=>c+=' --set '+kv);
+  (f.set_||[]).forEach(kv=>c+=' --set '+shq(kv));
   if(f.retune)c+=' --retune';
   if(f.no_api_key)c+=' --no-api-key';
   if(f.new_key)c+=' --new-key';
@@ -10298,16 +10615,16 @@ async function stLaunchConfirm(form,btn){
   // files on this machine instead of warning about a download that is not coming.
   btn.disabled=true;btn.textContent='Checking plan…';
   let msg='Strata may download model files (tens of GB) and load a server into memory. Continue?';
+  let local=false;
   try{
     const r=await post('/api/strata/launch',Object.assign({},form,{plan:true}));
     const m=r.json&&r.json.plan&&r.json.plan.model;
-    if(m)msg=(m.own_files
-      ?'Model files are already local'+(m.model_gb?' ('+m.model_gb+' GB'+(m.folder?' in '+esc(m.folder):'')+')':'')+'. '
-      :esc(m.title||'The model')+' is not on this machine, so Strata will download '+(m.model_gb!=null?m.model_gb+' GB':'it')+'. ')
-      +'Load the server into memory?';
+    if(m&&m.own_files)local=true;   // nothing to fetch: no download warning, just launch
+    else if(m)msg=esc(m.title||'The model')+' is not on this machine, so Strata will download '
+      +(m.model_gb!=null?m.model_gb+' GB':'it')+'. Load the server into memory?';
   }catch(e){}
   btn.disabled=false;btn.textContent=old;
-  if(!await confirmDlg('Launch Strata',msg,'Launch',true))return;
+  if(!local&&!await confirmDlg('Launch Strata',msg,'Launch',true))return;
   btn.disabled=true;btn.textContent='Launching…';
   try{
     const r=await post('/api/strata/launch',form);
@@ -10369,7 +10686,7 @@ function paintFilteredLog(el,text,filterId,autoId,countId){
     if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
     return e;
   }).join('\n');
-  if(el.innerHTML!==html){el.innerHTML=html;if(!autoId||$(autoId).checked)el.scrollTop=1e9;}
+  if(el.innerHTML!==html){const nb=nearBottom(el);el.innerHTML=html;if((!autoId||$(autoId).checked)&&nb)el.scrollTop=1e9;}
   if(countId&&$(countId))$(countId).textContent=shown.length+' / '+lines.length+' lines';
 }
 async function refreshStrataLog(){
@@ -10534,6 +10851,8 @@ async function loadAvalonSnaps(){
       catch(e){toast('Launch failed: '+e.message,'err',12000);b.disabled=false;}
     }));
     $$('[data-snapdel]').forEach(b=>b.addEventListener('click',async()=>{
+      const sn=AVSNAPS.find(x=>x.id===b.dataset.snapdel);
+      if(!await confirmDlg('Delete launch','Delete saved launch <b>'+esc(sn?sn.name:b.dataset.snapdel)+'</b>?','Delete',true))return;
       try{await api('/api/avalon/snapshots/'+b.dataset.snapdel,{method:'DELETE'});AV_SNAP_SIG='';loadAvalonSnaps();}
       catch(e){toast('Delete failed: '+e.message,'err')}
     }));
@@ -10553,12 +10872,13 @@ $('#avsnapsave').addEventListener('click',async()=>{
 });
 function paintInto(el,text){
   if(el.dataset.raw===text)return;el.dataset.raw=text;
+  const nb=nearBottom(el);
   el.innerHTML=text.split('\n').map(l=>{
     const e=esc(l);
     if(/error|failed|exception|abort/i.test(l))return '<span class="e">'+e+'</span>';
     if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
     return e}).join('\n');
-  el.scrollTop=1e9;
+  if(nb)el.scrollTop=1e9;
 }
 $('#avlogfilter').addEventListener('input',()=>paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn'));
 $('#avlogauto').addEventListener('change',()=>{if($('#avlogauto').checked)$('#avalonlog').scrollTop=1e9});
@@ -10712,11 +11032,16 @@ async function refreshMayaLog(){
   try{
     const d=await api('/api/maya/log');
     if(d.path)$('#mayalogpath').textContent=d.path;
-    paintInto($('#mayalog'),d.log||'');
+    MAYALOGTEXT=d.log||'';
+    paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn');
   }catch(e){}
 }
 $('#mayadetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)copy(b.dataset.copy,'Base URL')});
 $('#mayalogref').addEventListener('click',refreshMayaLog);
+let MAYALOGTEXT='';
+$('#mayalogfilter').addEventListener('input',()=>paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn'));
+$('#mayalogauto').addEventListener('change',()=>{if($('#mayalogauto').checked)$('#mayalog').scrollTop=1e9});
+$('#mayalogcopy').addEventListener('click',()=>copy(MAYALOGTEXT,'Maya log'));
 $('#mayastart').addEventListener('click',async()=>{
   if(!MSEL)return;
   $('#mayastart').disabled=true;
@@ -10803,13 +11128,15 @@ $('#hfpull').addEventListener('click',async()=>{
   catch(e){toast('Pull failed: '+e.message,'err',10000)}
 });
 function ensureDl(on){
-  if(on&&!DLTIMER)DLTIMER=setInterval(pollDownloads,1200);
+  if(on&&!DLTIMER)DLTIMER=setInterval(()=>{if(!document.hidden)poll('downloads',pollDownloads)},1200);
   if(!on&&DLTIMER){clearInterval(DLTIMER);DLTIMER=null}
 }
-let DL_DONE_IDS=new Set();
+let DL_DONE_IDS=new Set(),DL_SEEDED=false,DL_ACTIVE=0;
 async function pollDownloads(){
   let ds;try{ds=await api('/api/downloads')}catch(e){return}
+  if(!DL_SEEDED){DL_SEEDED=true;ds.forEach(d=>{if(d.status==='done')DL_DONE_IDS.add(d.id)});}  // finished before this page load
   const activeCount=ds.filter(d=>d.status==='downloading'||d.status==='queued').length;
+  DL_ACTIVE=activeCount;DL_LAST=ds;drawJobs();
   const nb=$('#nb-dl');
   if(nb){nb.textContent=String(activeCount);nb.classList.toggle('hide',activeCount===0);}
   let newlyDone=false;
@@ -10826,32 +11153,48 @@ async function pollDownloads(){
     const eta=(spd>0&&d.total&&d.done<d.total)?fmtUp((d.total-d.done)/spd):null;
     const kind=d.status==='done'?'ok':d.status==='error'?'err':(d.status==='paused'||d.status==='cancelled')?'warn':'acc';
     const canResume=d.status==='paused'||d.status==='error'||d.status==='cancelled';
+    const dis=DL_BUSY.has(d.id)?' disabled':'';
     return '<div class="dl"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
       +'<span style="flex:1;min-width:0;font-family:var(--mono);font-size:12px" title="'+esc(d.dest)+'">'+esc(d.file)+'</span>'
       +'<span class="tag '+kind+'">'+esc(d.status)+'</span>'
       +(d.total?'<span class="tag mut">'+pct+'% · '+gib(d.done)+' / '+gib(d.total)+'</span>':'')
       +(d.status==='downloading'&&spd!=null?'<span class="tag mut">'+(spd/1048576).toFixed(1)+' MB/s</span>':'')
       +(d.status==='downloading'&&eta?'<span class="tag mut">ETA '+eta+'</span>':'')
-      +(d.status==='downloading'?'<button class="btn xs" data-pause="'+esc(d.id)+'">Pause</button>':'')
-      +(canResume?'<button class="btn xs primary" data-resume="'+esc(d.id)+'">Resume</button>':'')
-      +(d.status!=='done'?'<button class="btn xs danger" data-cancel="'+esc(d.id)+'">Cancel</button>':'')
+      +(d.status==='downloading'?'<button class="btn xs" data-pause="'+esc(d.id)+'"'+dis+'>Pause</button>':'')
+      +(canResume?'<button class="btn xs primary" data-resume="'+esc(d.id)+'"'+dis+'>Resume</button>':'')
+      +(d.status!=='done'?'<button class="btn xs danger" data-cancel="'+esc(d.id)+'"'+dis+'>Cancel</button>':'')
       +'</div>'+(d.total?'<div class="meter"><i style="width:'+pct+'%"></i></div>':'')
       +(d.error?'<p class="hint" style="color:var(--err);margin:5px 0 0">'+esc(d.error)+'</p>':'')+'</div>';
   }).join('');
   ensureDl(live);
 }
-$('#downloads').addEventListener('click',e=>{
+let DL_LAST=[];
+const DL_BUSY=new Set();  // ids with a pause/resume/cancel in flight (survives the 1.2 s re-render)
+async function dlAction(btn,verb,url,body,after){
+  if(DL_BUSY.has(body.id))return;
+  DL_BUSY.add(body.id);btn.disabled=true;
+  try{await post(url,body);if(after)after();}
+  catch(err){toast(verb+' failed: '+err.message,'err');}
+  finally{DL_BUSY.delete(body.id);btn.disabled=false;pollDownloads();}
+}
+$('#downloads').addEventListener('click',async e=>{
   const p=e.target.closest('[data-pause]');
-  if(p){post('/api/downloads/cancel',{id:p.dataset.pause,delete_part:false}).then(pollDownloads);return;}
+  if(p)return dlAction(p,'Pause','/api/downloads/cancel',{id:p.dataset.pause,delete_part:false});
   const r=e.target.closest('[data-resume]');
-  if(r){post('/api/downloads/resume',{id:r.dataset.resume}).then(()=>{ensureDl(true);pollDownloads()});return;}
+  if(r)return dlAction(r,'Resume','/api/downloads/resume',{id:r.dataset.resume},()=>ensureDl(true));
   const c=e.target.closest('[data-cancel]');
-  if(c){post('/api/downloads/cancel',{id:c.dataset.cancel,delete_part:true}).then(pollDownloads);}
+  if(c){
+    const d=DL_LAST.find(x=>x.id===c.dataset.cancel)||{};
+    const part=d.done?gib(d.done):'the';
+    if(!await confirmDlg('Cancel download','Cancel <b>'+esc(d.file||'this download')+'</b> and delete '+esc(part)
+      +' partial <code>.part</code> file? It cannot be resumed afterwards.<br><br>Use <b>Pause</b> to keep it.','Delete partial',true))return;
+    return dlAction(c,'Cancel','/api/downloads/cancel',{id:c.dataset.cancel,delete_part:true});
+  }
 });
 
 /* ============================== settings ============================== */
 /* ============================== engine setup ============================== */
-let SETUP=null,SETUPTIMER=null;
+let SETUP=null,SETUPTIMER=null,SETUP_SEEN=null;
 async function loadSetup(){
   try{SETUP=await api('/api/setup/status');drawSetup()}catch(e){}
 }
@@ -10878,10 +11221,18 @@ function drawSetup(){
   const running=J.state==='running';
   $$('#t-settings button[id^="setup-"][id$="-btn"]').forEach(b=>b.disabled=running);
   if(!A.source_exists)$('#setup-avalon-btn').disabled=true;
-  if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{loadSetup();if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
+  if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{if(!document.hidden)poll('setup',loadSetup);if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
   if(!running&&SETUPTIMER){clearInterval(SETUPTIMER);SETUPTIMER=null}
-  if(J.state==='done'&&!SETUP._told){SETUP._told=true;toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
-  if(J.state==='failed'&&!SETUP._toldf){SETUP._toldf=true;toast('Engine setup failed — see log','err',8000)}
+  // SETUP is replaced on every load, so remember which job outcome was already announced;
+  // the first load only records it (a job that finished before this page load is not news).
+  const jk=(J.name||'')+':'+(J.started||0)+':'+(J.state||'');
+  if(SETUP_SEEN===null)SETUP_SEEN=jk;
+  else if(jk!==SETUP_SEEN){
+    SETUP_SEEN=jk;
+    if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
+    if(J.state==='failed')toast('Engine setup failed — see log','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
+  }
+  drawJobs();
 }
 async function setupInstall(engine,variant,msg){
   if(!await confirmDlg('Engine setup',msg,'Install',false))return;
@@ -11012,7 +11363,7 @@ $('#panelrestart').addEventListener('click',async()=>{
 let PAL_ITEMS=[],PAL_IDX=0;
 function buildPaletteItems(){
   const items=[];
-  TABS.forEach((t,i)=>items.push({label:'Go to '+t.toUpperCase()+' tab',sub:'Shortcut '+(i+1),run:()=>setTab(t)}));
+  TABS.forEach((t,i)=>items.push({label:'Go to '+(TAB_TITLES[t]||t),sub:'Shortcut '+tabKey(i),run:()=>setTab(t)}));
   items.push({label:'Run one-click benchmark on active server',sub:'llama.cpp',run:()=>{setTab('server');$('#benchrun').click()}});
   if(ACTIVE&&ACTIVE.running){
     items.push({label:'Stop active llama-server ('+ACTIVE.alias+')',sub:':'+ACTIVE.port,run:()=>$('#srvstop').click()});
@@ -11049,9 +11400,9 @@ function buildPaletteItems(){
       label:'Load model: '+m.name,
       sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+m.fit.label:''),
       run:async()=>{
-        toast('Loading '+m.name+'…','ok');
-        try{await post('/api/server/start',Object.assign({},m.saved_profile||{},{model:m.path}));pollStatus(true)}
-        catch(e){toast('Start failed: '+e.message,'err')}
+        try{await launchWithConflictRetry(Object.assign({},m.saved_profile||{},{model:m.path}),m.name);
+          toast('Loading '+m.name+'…','ok');pollStatus(true)}
+        catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err')}
       }
     });
     items.push({
@@ -11260,6 +11611,7 @@ async function loadAgentStatus(){
 }
 
 function renderTuneStatus(t){
+  TUNE_ST=t||null;drawJobs();
   const running=!!(t&&t.running);
   if($('#ag-tune-chip')){$('#ag-tune-chip').textContent=running?'tuning…':(t&&t.session?t.session.state:'idle');$('#ag-tune-chip').className='tag '+(running?'acc':'mut');}
   if(!t||!t.session){$('#ag-tune-card')?.classList.add('hide');return;}
@@ -11284,8 +11636,8 @@ async function loadAgentCheckpoints(){
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--bd)">'
       +'<div><div style="font-weight:600;font-size:12.5px">'+esc(c.label)+'</div><div class="hint">'+esc(c.id)+' · '+esc(c.engine)+' · '+new Date(c.ts*1000).toLocaleString()+'</div></div>'
       +'<div style="display:flex;gap:4px">'
-      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'">Restore</button>'
-      +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'">×</button>'
+      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'" data-cp-engine="'+esc(c.engine)+'">Restore</button>'
+      +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'" aria-label="Delete checkpoint">×</button>'
       +'</div></div>'
     ).join(''):'<span class="hint">No checkpoints yet. One is auto-created before any Apply or Auto-Tune.</span>';
   }catch(e){}
@@ -11301,7 +11653,7 @@ async function loadAgentPresets(){
       +'<div class="hint">'+esc(p.notes||p.goal)+'</div></div>'
       +'<div style="display:flex;gap:4px">'
       +'<button class="btn xs primary" data-pre-apply="'+esc(p.id)+'">Apply</button>'
-      +(p.builtin?'':'<button class="btn xs danger" data-pre-del="'+esc(p.id)+'">×</button>')
+      +(p.builtin?'':'<button class="btn xs danger" data-pre-del="'+esc(p.id)+'" aria-label="Delete preset">×</button>')
       +'</div></div>'
     ).join(''):'<span class="hint">No presets.</span>';
     $('#ag-presets')._items=ps;
@@ -11386,6 +11738,12 @@ $$('[data-tg-act]').forEach(b=>b.addEventListener('click',async()=>{
 async function runWorkloadRoute(apply){
   const out=$('#ag-route-out');
   try{
+    if(apply){
+      // Preview first so the confirm can name the engine that is about to restart.
+      const pv=await post('/api/agent/route',{task:$('#ag-route-task').value,apply:false,sync_agents:false});
+      const eng=pv&&pv.selected&&pv.selected.engine;
+      if(!await confirmRelaunch('Launch '+((pv&&pv.selected&&pv.selected.model_key)||'the selected model'),eng))return;
+    }
     const r=await post('/api/agent/route',{task:$('#ag-route-task').value,apply,sync_agents:$('#ag-route-sync').checked});
     const s=r.selected;
     out.innerHTML='<div><b>Selected:</b> '+esc(s.engine)+' · <code>'+esc(s.model_key)+'</code> (score '+s.score+')</div>'
@@ -11400,14 +11758,19 @@ $('#ag-route-apply')?.addEventListener('click',()=>runWorkloadRoute(true));
 
 /* Phase 2 UI: Speculative Decoding Tuner */
 $('#ag-spec-run')?.addEventListener('click',async()=>{
-  const btn=$('#ag-spec-run');btn.disabled=true;
+  const btn=$('#ag-spec-run');
+  const nDraft=MODELS.filter(m=>/mtp|draft/i.test(m.name)&&!/mmproj/i.test(m.name)).length;
+  if(!await confirmDlg('Auto-pair speculative decoding','This relaunches the llama.cpp server about '+(nDraft+1)
+    +' times (a baseline plus one run per candidate draft model), benchmarks each, and applies the fastest.<br><br>'
+    +'Requests on the current server are interrupted while it runs. Keep this tab open.','Start tuning',true))return;
+  const old=btn.textContent;btn.disabled=true;btn.textContent='Tuning... (do not close)';
   try{
     const r=await post('/api/agent/speculate',{model:$('#ag-spec-model').value,apply_best:true});
     $('#ag-spec-out').innerHTML='<div><b>'+esc(r.verdict)+'</b></div>'
       +(r.trials||[]).map(t=>'<div class="hint">• '+esc(t.label)+': '+(t.ok?t.tok_s+' tok/s ('+(t.speedup_pct>=0?'+':'')+t.speedup_pct+'%)':esc(t.error))+'</div>').join('');
     loadAgentCheckpoints();loadAgentMemory();
   }catch(e){toast('Speculation tuner failed: '+e.message,'err')}
-  btn.disabled=false;
+  btn.disabled=false;btn.textContent=old;
 });
 
 /* Phase 2 UI: HF Recommender */
@@ -11450,11 +11813,21 @@ $('#ag-tune-start')?.addEventListener('click',async()=>{
   }catch(e){toast('Auto-tune failed: '+e.message,'err')}
   btn.disabled=false;
 });
+const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Project Maya'};
+const engName=e=>ENGINE_LABEL[e]||e||'the engine';
+const confirmRelaunch=(what,eng)=>confirmDlg(what,esc(what)+'?<br><br>This restarts <b>'+esc(engName(eng))
+  +'</b>; requests in flight are interrupted.','Continue',true);
 $('#ag-tune-stop')?.addEventListener('click',async()=>{
-  await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok');loadAgentStatus();
+  try{await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok')}
+  catch(e){toast('Stop failed: '+e.message,'err')}
+  loadAgentStatus();
 });
 $('#ag-tune-rollback')?.addEventListener('click',async()=>{
-  await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok');loadAgentStatus();
+  const eng=TUNE_ST&&TUNE_ST.session&&TUNE_ST.session.engine;
+  if(!await confirmRelaunch('Stop auto-tune and roll back to the checkpoint',eng))return;
+  try{await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok')}
+  catch(e){toast('Rollback failed: '+e.message,'err')}
+  loadAgentStatus();
 });
 $('#ag-diagnose')?.addEventListener('click',async()=>{
   const btn=$('#ag-diagnose');btn.disabled=true;
@@ -11473,6 +11846,7 @@ $('#ag-cp-now')?.addEventListener('click',async()=>{
 $('#ag-apply-btn')?.addEventListener('click',async()=>{
   if(!AG_LAST_RESULT)return;
   const cfg=AG_LAST_RESULT.config||AG_LAST_RESULT.fix_config;if(!cfg)return;
+  if(!await confirmRelaunch('Checkpoint, apply and launch this config',AG_LAST_RESULT.engine))return;
   const btn=$('#ag-apply-btn');btn.disabled=true;
   try{
     const r=await post('/api/agent/apply',{engine:AG_LAST_RESULT.engine,config:cfg,launch:true,goal:AG_LAST_RESULT.goal||'balanced'});
@@ -11495,30 +11869,47 @@ $('#ag-cp-refresh')?.addEventListener('click',loadAgentCheckpoints);
 $('#ag-pre-refresh')?.addEventListener('click',loadAgentPresets);
 $('#ag-mem-refresh')?.addEventListener('click',loadAgentMemory);
 $('#ag-mem-clear')?.addEventListener('click',async()=>{
-  if(!confirm('Clear persistent agent experience memory?'))return;
-  await fetch('/api/agent/memory',{method:'DELETE'});toast('Agent memory cleared','ok');loadAgentMemory();
+  if(!await confirmDlg('Clear agent memory','Delete every recorded trial, winner and VRAM calibration sample? The agent falls back to estimates until it learns again.','Clear memory',true))return;
+  try{await api('/api/agent/memory',{method:'DELETE'});toast('Agent memory cleared','ok')}
+  catch(e){toast('Clear failed: '+e.message,'err')}
+  loadAgentMemory();
 });
 $('#ag-checkpoints')?.addEventListener('click',async e=>{
   const r=e.target.closest('[data-cp-restore]');
   if(r){
+    if(!await confirmRelaunch('Restore checkpoint '+r.dataset.cpRestore,r.dataset.cpEngine))return;
+    r.disabled=true;
     try{await post('/api/agent/checkpoints/'+r.dataset.cpRestore+'/restore',{relaunch:true});toast('Checkpoint restored','ok');pollStatus(true);}
     catch(err){toast('Restore failed: '+err.message,'err')}
+    r.disabled=false;
     return;
   }
   const d=e.target.closest('[data-cp-del]');
-  if(d){await fetch('/api/agent/checkpoints/'+d.dataset.cpDel,{method:'DELETE'});loadAgentCheckpoints();}
+  if(d){
+    if(!await confirmDlg('Delete checkpoint','Delete checkpoint <b>'+esc(d.dataset.cpDel)+'</b>? You will not be able to roll back to it.','Delete',true))return;
+    try{await api('/api/agent/checkpoints/'+encodeURIComponent(d.dataset.cpDel),{method:'DELETE'});toast('Checkpoint deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentCheckpoints();
+  }
 });
 $('#ag-presets')?.addEventListener('click',async e=>{
   const a=e.target.closest('[data-pre-apply]');
   if(a){
     const p=($('#ag-presets')._items||[]).find(x=>x.id===a.dataset.preApply);
     if(!p)return;
+    if(!await confirmRelaunch('Apply preset '+p.name,p.engine))return;
     try{const r=await post('/api/agent/apply',{engine:p.engine,config:p.config,launch:true,goal:p.goal||'balanced'});toast('Applied preset '+p.name+' (checkpoint '+r.checkpoint_id+')','ok');loadAgentCheckpoints();pollStatus(true);}
     catch(err){toast('Apply preset failed: '+err.message,'err')}
     return;
   }
   const d=e.target.closest('[data-pre-del]');
-  if(d){await fetch('/api/agent/presets/'+d.dataset.preDel,{method:'DELETE'});loadAgentPresets();}
+  if(d){
+    const p=($('#ag-presets')._items||[]).find(x=>x.id===d.dataset.preDel);
+    if(!await confirmDlg('Delete preset','Delete preset <b>'+esc(p?p.name:d.dataset.preDel)+'</b>?','Delete',true))return;
+    try{await api('/api/agent/presets/'+encodeURIComponent(d.dataset.preDel),{method:'DELETE'});toast('Preset deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentPresets();
+  }
 });
 
 /* Quick triggers on llama.cpp / Strata / Avalon tabs */
@@ -11699,8 +12090,12 @@ async function runAgentActionTemplate(tpl,params){
 
 function toggleAgentDrawer(force){
   const dr=$('#agentdrawer');if(!dr)return;
+  const wasFocusedInside=dr.contains(document.activeElement);
   dr.classList.toggle('open',typeof force==='boolean'?force:!dr.classList.contains('open'));
-  if(dr.classList.contains('open')){$('#ag-sb-in')?.focus();loadAgentStatus();loadAgentActions();}
+  const open=dr.classList.contains('open');
+  $('#agentdrawerbtn')?.setAttribute('aria-expanded',String(open));
+  if(open){$('#ag-sb-in')?.focus();loadAgentStatus();loadAgentActions();}
+  else if(wasFocusedInside)$('#agentdrawerbtn')?.focus();
 }
 $('#agentdrawerbtn')?.addEventListener('click',()=>toggleAgentDrawer());
 $('#ag-open-sidebar')?.addEventListener('click',()=>toggleAgentDrawer(true));
@@ -11708,7 +12103,7 @@ $('#ag-sb-close')?.addEventListener('click',()=>toggleAgentDrawer(false));
 $('#ag-menu-toggle')?.addEventListener('click',()=>toggleAgentMenu());
 $('#ag-sb-clear')?.addEventListener('click',async()=>{
   const box=$('#ag-sb-msgs');if(!box)return;
-  try{await fetch('/api/agent/chat',{method:'DELETE'});}catch(e){}
+  try{await api('/api/agent/chat',{method:'DELETE'});}catch(e){toast('Clear failed: '+e.message,'err');return}
   box.innerHTML='<div class="agent-msg bot">Chat cleared. Pick any workflow from <b>Actions Menu</b> or type below.</div>';
 });
 $('#ag-menu-filter')?.addEventListener('input',e=>renderAgentActionMenu(e.target.value));
@@ -11756,6 +12151,8 @@ function appendAgentBubble(role,text,actions){
       b.addEventListener('click',async()=>{
         b.disabled=true;
         try{
+          if((a.type==='apply'||a.type==='restore_checkpoint')
+             &&!await confirmRelaunch(a.type==='apply'?'Apply this config':'Restore checkpoint '+a.checkpoint_id,a.engine)){b.disabled=false;return;}
           if(a.type==='apply'){
             const r=await post('/api/agent/apply',{engine:a.engine,config:a.config,launch:true,goal:a.goal||'balanced'});
             toast('Applied (checkpoint '+r.checkpoint_id+')','ok');pollStatus(true);
@@ -11776,9 +12173,9 @@ function appendAgentBubble(role,text,actions){
             toast('Queued '+(a.files||[]).length+' file(s) from '+a.repo,'ok');pollDownloads();
           }else if(a.type==='stop_engine'){
             const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
-            await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
+            USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
           }else if(a.type==='killswitch'){
-            const r=await post('/api/agent/thermal/action',{action:'killswitch'});
+            USER_STOP_AT=Date.now();const r=await post('/api/agent/thermal/action',{action:'killswitch'});
             toast(r.detail||'Stopped all engines','ok');pollStatus(true);
           }else if(a.type==='downshift'){
             const r=await post('/api/agent/thermal/action',{action:'downshift'});
@@ -11836,23 +12233,56 @@ $('#ag-sb-in')?.addEventListener('keydown',e=>{
 });
 $$('[data-ag-tpl]').forEach(b=>b.addEventListener('click',()=>openAgentTemplate(b.dataset.agTpl)));
 
+/* ============================== global jobs chip ============================== */
+function drawJobs(){
+  const box=$('#jobs');if(!box)return;
+  const jobs=[];
+  const ts=TUNE_ST&&TUNE_ST.running&&TUNE_ST.session;
+  if(ts)jobs.push({t:'agent',txt:'tuning '+(ts.completed_trials||0)+'/'+(ts.max_trials||'?')});
+  if(EVAL_PROG&&EVAL_PROG.running)jobs.push({t:'server',txt:'eval '+(EVAL_PROG.task||'running')});
+  const J=SETUP&&SETUP.job;
+  if(J&&J.state==='running')jobs.push({t:'settings',txt:(J.name||'setup')+' running'});
+  if(DL_ACTIVE>0)jobs.push({t:'hf',txt:DL_ACTIVE+' download'+(DL_ACTIVE>1?'s':'')});
+  box.innerHTML=jobs.map(j=>'<button type="button" class="pill warn job" data-jobtab="'+j.t+'" title="Open '+esc(TAB_TITLES[j.t]||j.t)+'">'
+    +'<span class="dot"></span>'+esc(j.txt)+'</button>').join('');
+  box.classList.toggle('hide',!jobs.length);
+}
+$('#jobs').addEventListener('click',e=>{const b=e.target.closest('[data-jobtab]');if(b)setTab(b.dataset.jobtab)});
+async function pollJobs(){
+  const tasks=[];
+  if(tab!=='agent')tasks.push(api('/api/agent/status').then(d=>{renderAgentLlmChip(d.llm);renderTuneStatus(d.tune)}).catch(()=>{}));
+  if(!EVALPOLL)tasks.push(api('/api/eval/status').then(p=>{paintEvalStatus(p);if(p&&p.running)startEvalPoll()}).catch(()=>{}));
+  if(!DLTIMER)tasks.push(pollDownloads());
+  if(SETUP&&SETUP.job&&SETUP.job.state==='running'&&!SETUPTIMER)tasks.push(loadSetup());
+  await Promise.all(tasks);
+  drawJobs();
+}
+
 /* ============================== polling & keys ============================== */
+let TICKS=0,VITALS_AT=0;
 function tick(){
   if(document.hidden)return;
-  pollStatus();
-  pollTelemetry();
-  if(tab==='strata'){loadStrata();pollStrataTelemetry();}
-  if(tab==='avalon')loadAvalon();
-  if(tab==='agent')loadAgentStatus();
-  if(tab==='maya')loadMaya();
+  TICKS++;
+  poll('status',()=>pollStatus());
+  poll('telemetry',pollTelemetry);
+  if(tab==='strata'){poll('strata',loadStrata);poll('strataTele',pollStrataTelemetry);}
+  if(tab==='avalon')poll('avalon',()=>loadAvalon());
+  if(tab==='agent')poll('agent',loadAgentStatus);
+  if(tab==='maya')poll('maya',loadMaya);
+  if(TICKS%2===0)poll('jobs',pollJobs);
 }
 setInterval(tick,2500);
-setInterval(()=>{if(!document.hidden)refreshVitals()},5000);
-setInterval(()=>{if(!document.hidden&&tab==='vitals')refreshVitals()},2000);
-setInterval(()=>{if(!document.hidden&&tab==='server')refreshLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='strata')refreshStrataLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='avalon')refreshAvalonLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='maya')refreshMayaLog()},1500);
+// One vitals timer: 2 s while the Vitals tab is open, 5 s otherwise (feeds the rail meter).
+setInterval(()=>{
+  if(document.hidden)return;
+  const every=tab==='vitals'?2000:5000;
+  if(Date.now()-VITALS_AT<every-200)return;
+  VITALS_AT=Date.now();poll('vitals',refreshVitals);
+},1000);
+setInterval(()=>{if(!document.hidden&&tab==='server')poll('log',refreshLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='strata')poll('stlog',refreshStrataLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='avalon')poll('avlog',refreshAvalonLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='maya')poll('mayalog',refreshMayaLog)},1500);
 async function refreshAvalonLog(){
   try{const d=await api('/api/avalon/log');AVLOGTEXT=d.log||'';paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn')}catch(e){}
 }
@@ -11865,14 +12295,19 @@ document.addEventListener('keydown',e=>{
   }
   if(e.metaKey||e.ctrlKey||e.altKey)return;
   if($$('dialog[open]').length)return;
+  if(e.key==='Escape'&&$('#agentdrawer')?.classList.contains('open')){
+    const menu=$('#ag-menu-panel');
+    if(menu&&!menu.hidden&&$('#agentdrawer').contains(document.activeElement)){toggleAgentMenu(false);$('#ag-menu-toggle')?.focus();return;}
+    toggleAgentDrawer(false);$('#agentdrawerbtn')?.focus();return;
+  }
   const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
   if(e.key==='Escape'&&document.body.classList.contains('nav-open')){closeNav();return;}
   if(e.key==='/'&&!typing){
     e.preventDefault();
-    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
+    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
     return;
   }
-  if(!typing&&TABS[Number(e.key)-1])setTab(TABS[Number(e.key)-1]);
+  if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?9:Number(e.key)-1;if(TABS[i])setTab(TABS[i]);}
 });
 
 /* ============================== boot ============================== */
