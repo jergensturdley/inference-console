@@ -631,3 +631,32 @@ def test_content_range_parser():
     assert panel._content_range("bytes */10") == (None, 10)
     assert panel._content_range("bytes 0-9/*") == (0, None)
     assert panel._content_range("") == (None, None)
+
+
+# ------------------------------------------------------------------ 9. agent_memory
+def test_agent_memory_parks_corrupt_file(tmp_path, capsys):
+    import agent_memory
+    p = tmp_path / "memory.json"
+    p.write_text('{"half": ')
+    assert agent_memory._read_json(p, {"d": 1}) == {"d": 1}
+    assert not p.exists()
+    parked = list(tmp_path.glob("memory.json.corrupt-*"))
+    assert len(parked) == 1 and parked[0].read_text() == '{"half": '
+    assert "not valid JSON" in capsys.readouterr().err
+
+
+def test_agent_memory_missing_file_is_quiet(tmp_path, capsys):
+    import agent_memory
+    assert agent_memory._read_json(tmp_path / "nope.json", []) == []
+    assert capsys.readouterr().err == ""
+    assert not list(tmp_path.iterdir())
+
+
+def test_agent_memory_write_fsyncs(tmp_path, monkeypatch):
+    import agent_memory
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(agent_memory.os, "fsync", lambda fd: synced.append(fd) or real(fd))
+    agent_memory._write_json(tmp_path / "x" / "m.json", {"a": 1})
+    assert synced
+    assert json.loads((tmp_path / "x" / "m.json").read_text()) == {"a": 1}
