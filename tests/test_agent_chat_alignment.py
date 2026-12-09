@@ -197,3 +197,11 @@ def test_failed_llm_answer_is_said_plainly_not_swapped_for_a_list(tmp_path):
     agent._llm_complete = timeout
     r = agent.chat("Which of my local models is best for coding?")
     assert r["reply"].startswith("_Custom OpenAI-Compatible · stub did not answer (ReadTimeout")
+
+
+def test_free_gpu_chip_asks_first_and_bot_bubbles_render_markdown():
+    src = Path(panel.__file__).read_text()
+    m = re.search(r"function openAgentTemplate\(actionId\)\{.*?\n\}", src, re.S)
+    assert m and "tpl.id==='stop_all_engines'" in m.group(0) and "confirmDlg(" in m.group(0)
+    m = re.search(r"function appendAgentBubble\(role,text,actions\)\{.*?\n  box.appendChild", src, re.S)
+    assert m and "div.innerHTML=md(text)" in m.group(0) and "div.textContent=text" in m.group(0)

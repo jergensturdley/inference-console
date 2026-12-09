@@ -12578,6 +12578,12 @@ function openAgentTemplate(actionId){
   if(tpl.instant||!(tpl.fields&&tpl.fields.length)){
     toggleAgentMenu(false);
     closeAgentTemplateForm();
+    // one-click "Free GPU" unloads every engine: ask first like every other stop in the app
+    if(tpl.id==='stop_all_engines'){
+      confirmDlg('Stop all engines','Stop every running engine and unload its model?<br><br>A checkpoint is saved first so you can restore them.','Stop all',true)
+        .then(ok=>{if(ok){USER_STOP_AT=Date.now();runAgentActionTemplate(tpl,{});}});
+      return;
+    }
     runAgentActionTemplate(tpl,{});
     return;
   }
@@ -12699,7 +12705,8 @@ function appendAgentBubble(role,text,actions){
   const box=$('#ag-sb-msgs');if(!box)return;
   const div=document.createElement('div');
   div.className='agent-msg '+(role==='user'?'usr':'bot');
-  div.textContent=text;
+  // agent replies are markdown (**bold**, `code`, lists): render them instead of showing the markup
+  if(role==='user')div.textContent=text;else div.innerHTML=md(text);
   if(actions&&actions.length){
     const acts=document.createElement('div');acts.className='agent-acts';
     actions.forEach((a,idx)=>{
