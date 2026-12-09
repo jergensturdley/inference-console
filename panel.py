@@ -6,15 +6,16 @@ Config: ~/.config/inference-console/config.json (created with defaults on first 
 """
 import json, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, tarfile, threading, time, uuid, zipfile, platform
 from collections import deque
+from functools import wraps
 from pathlib import Path
-
 import tempfile
+
 import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel
 
 HOME = Path.home()
 APP_DIR = HOME / ".local/share/inference-console"
@@ -111,19 +112,208 @@ def _host_from_cmd(cmd: str) -> str:
     m = re.search(r"--host(?:=|\s+)(\S+)", cmd or "")
     return m.group(1) if m else "127.0.0.1"
 
+_PROC_ROOT = "/proc"     # tests point this at a fake tree; Linux-only probes fall back without it
+_REAPED: dict = {}       # pid -> exit code, for former children reaped by _reap() (adopted after re-exec)
+
+def _proc_stat_fields(pid) -> list | None:
+    """Fields of /proc/<pid>/stat after the ')' of comm: [state, ppid, pgrp, ...], so
+    field N of proc(5) is index N-3 (starttime, field 22, is index 19). None if unreadable."""
+    try:
+        data = Path(_PROC_ROOT, str(int(pid)), "stat").read_text()
+        return data.rsplit(")", 1)[1].split()
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+def _reap(pid) -> int | None:
+    """waitpid(WNOHANG) a former child. After an execv the panel is still the parent of the
+    engines it launched, so an exited one stays a zombie until reaped here. Returns the exit
+    code if it was reaped now, else None (still running, or not our child)."""
+    try:
+        got, status = os.waitpid(int(pid), os.WNOHANG)
+    except (ChildProcessError, OSError, ValueError, TypeError):
+        return None
+    if got == 0:
+        return None
+    try:
+        rc = os.waitstatus_to_exitcode(status)
+    except (AttributeError, ValueError):
+        rc = None
+    _REAPED[int(pid)] = rc
+    return rc
+
 def _pid_alive(pid) -> bool:
-    """True if the process exists (portable: no /proc needed)."""
+    """True if the process exists and is not a zombie. The zombie check needs /proc; without
+    it (non-Linux) this falls back to the signal-0 probe."""
     if not pid:
         return False
     try:
         os.kill(int(pid), 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except Exception:
         return False
+    fields = _proc_stat_fields(pid)
+    if fields and fields[0] in ("Z", "X"):
+        _reap(pid)
+        return False
+    return True
+
+def _boot_id() -> str:
+    try:
+        return Path(_PROC_ROOT, "sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+def _proc_starttime(pid) -> str:
+    f = _proc_stat_fields(pid)
+    return f[19] if f and len(f) > 19 else ""
+
+def _proc_cmdline(pid) -> str | None:
+    try:
+        return Path(_PROC_ROOT, str(int(pid)), "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except (OSError, ValueError, TypeError):
+        return None
+
+def _proc_identity(pid, marker: str) -> dict:
+    """What a state file stores so a later load can tell its process from a reused PID."""
+    return {"boot_id": _boot_id(), "starttime": _proc_starttime(pid), "cmd_marker": marker}
+
+def _identity_ok(st: dict, marker: str) -> bool:
+    """True if the PID in a state file is still the process that wrote it: same boot, same
+    start time, and a cmdline carrying the expected marker. Without /proc (non-Linux) only
+    liveness can be checked. A legacy state file (no boot_id) is accepted on the cmdline
+    marker alone, so upgrading the panel does not drop a running engine."""
+    pid = st.get("pid")
+    if not _pid_alive(pid):
+        return False
+    if not Path(_PROC_ROOT).is_dir():
+        return True
+    cmd = _proc_cmdline(pid)
+    if cmd is None or (marker and marker not in cmd):
+        return False
+    if "boot_id" not in st:
+        return True
+    return st.get("boot_id") == _boot_id() and str(st.get("starttime")) == _proc_starttime(pid)
+
+def _signal_group(pid, sig) -> None:
+    """killpg only when pid leads its own group (the session start_new_session created);
+    otherwise signal just the pid, so a stray PID never takes an unrelated group down."""
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+def _stop_popen(proc, timeout: float = 5.0, group: bool = False) -> int | None:
+    """Terminate an owned Popen and wait for it, escalating to SIGKILL. Returns its rc."""
+    if proc is None:
+        return None
+    if proc.poll() is None:
+        if group:
+            _signal_group(proc.pid, signal.SIGTERM)
+        else:
+            try: proc.terminate()
+            except (ProcessLookupError, OSError): pass
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if group:
+                _signal_group(proc.pid, signal.SIGKILL)
+            else:
+                try: proc.kill()
+                except (ProcessLookupError, OSError): pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+    return proc.returncode
+
+# One lock serialises every engine start/stop/switch (llama.cpp, Avalon, Maya, Strata and the
+# idle watchdog), so two requests cannot both pick the same port or both pass a GPU check.
+ENGINE_LOCK = threading.RLock()
+
+def _engine_locked(fn):
+    @wraps(fn)
+    def wrapper(*a, **kw):
+        with ENGINE_LOCK:
+            return fn(*a, **kw)
+    return wrapper
+
+# ---------------------------------------------------------------- engine log files
+# Engines write straight to a file (never a pipe), so a panel execv or systemd restart
+# with KillMode=process cannot SIGPIPE them; the panel tails the file into logbuf.
+ENGINE_LOG_CAP = 64 * 1024 * 1024
+LLAMA_LOG_PATH = APP_DIR / "llama-server.log"
+AVALON_LOG_PATH = APP_DIR / "avalon-server.log"
+_LOG_ERR_RE = re.compile(r"error|fail|abort|exception|fatal|terminate|out of memory|\boom\b|"
+                         r"cannot|unable|segmentation|core dumped|panic|what\(\)", re.I)
+
+def _open_engine_log(path: Path):
+    """Rotate the previous run's log to <name>.1 and open a fresh one for the child."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.exists() and path.stat().st_size > 0:
+            path.replace(path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+    return open(path, "ab")
+
+def _follow_engine_log(path: Path, offset: int, on_line, keep_going, poll: float = 0.5,
+                       cap: int = ENGINE_LOG_CAP):
+    """Feed lines appended to `path` (from byte `offset`) to on_line until keep_going()
+    is False, then drain once more. Truncates the file in place past `cap`; the child
+    opened it O_APPEND, so its next write lands at the new end."""
+    partial = b""
+    def drain() -> bool:
+        nonlocal offset, partial
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        if size < offset:
+            offset, partial = 0, b""
+        if size == offset:
+            return False
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                data = fh.read(min(size - offset, 1 << 20))
+        except OSError:
+            return False
+        offset += len(data)
+        chunks = (partial + data).split(b"\n")
+        partial = chunks.pop()
+        for c in chunks:
+            on_line(c.decode("utf-8", errors="replace").rstrip("\r"))
+        if offset > cap:
+            try:
+                os.truncate(path, 0)
+                offset, partial = 0, b""
+            except OSError:
+                pass
+        return True
+    while True:
+        if drain():
+            continue
+        if not keep_going():
+            drain()
+            if partial:
+                on_line(partial.decode("utf-8", errors="replace"))
+            return
+        time.sleep(poll)
+
+def _exit_tail(lines: list, n: int = 8) -> list:
+    """Last n error-looking lines, else the last n lines."""
+    lines = [ln for ln in lines if ln and ln.strip()]
+    errs = [ln for ln in lines if _LOG_ERR_RE.search(ln)]
+    return [_redact_cmd(ln) for ln in (errs or lines)[-n:]]
 
 def _read_json(path: Path, default):
     try:
@@ -675,30 +865,49 @@ class ServerManager:
         self.last_active = time.time()
         self.last_tok_s = 0.0
         self.last_prompt_s = 0.0
+        self.last_exit = None   # {rc, ts, model, tail} of the last exit the panel didn't ask for
+        self._log_gen = 0       # bumps per launch so an old log follower stops
+        self._idle_tok = None   # token counters at the last watchdog tick
         self._load_state()
         threading.Thread(target=self._idle_watchdog, daemon=True).start()
 
     def touch(self):
         self.last_active = time.time()
 
+    def _idle_tick(self):
+        mins = int(CFG.get("idle_unload_min", 0) or 0)
+        if mins <= 0 or not self.info:
+            self._idle_tok = None
+            return
+        st = self.status()
+        if not st.get("running"):
+            return
+        # Agents talk to :883x directly, bypassing the panel's touch(); the server's own
+        # token counters are the only sign of that traffic.
+        tel = self.telemetry(st["port"])
+        tok = int(tel.get("tokens_predicted_total") or 0) + int(tel.get("tokens_prompted_total") or 0)
+        if self._idle_tok is not None and tok > self._idle_tok:
+            self.touch()
+        self._idle_tok = tok
+        if time.time() - self.last_active < mins * 60:
+            return
+        # Don't unload if a slot is currently processing
+        if tel.get("active_slots", 0) > 0:
+            self.touch()
+            return
+        with ENGINE_LOCK:
+            # Re-check under the lock: a start/stop may have run since the probe above.
+            if not self.info or self.info.get("pid") != st.get("pid") \
+                    or time.time() - self.last_active < mins * 60:
+                return
+            self.log(f"idle watchdog: unloading {st.get('alias')} after {mins}m of inactivity")
+            self.stop()
+
     def _idle_watchdog(self):
         while True:
             time.sleep(15)
             try:
-                mins = int(CFG.get("idle_unload_min", 0) or 0)
-                if mins <= 0 or not self.info:
-                    continue
-                idle = time.time() - self.last_active
-                if idle >= mins * 60:
-                    st = self.status()
-                    if st.get("running"):
-                        # Don't unload if a slot is currently processing
-                        tel = self.telemetry(st["port"])
-                        if tel.get("active_slots", 0) > 0:
-                            self.touch()
-                            continue
-                        self.log(f"idle watchdog: unloading {st.get('alias')} after {mins}m of inactivity")
-                        self.stop()
+                self._idle_tick()
             except Exception:
                 pass
 
@@ -707,33 +916,56 @@ class ServerManager:
             try:
                 st = json.loads(STATE_PATH.read_text())
                 pid, port = st.get("pid"), st.get("port")
-                if pid and port and self._health(port, timeout=1.0):
+                if pid and "boot_id" in st and not _identity_ok(st, st.get("cmd_marker") or ""):
+                    self.log("discarding stale state: pid %s is not the server that wrote it" % pid)
+                    STATE_PATH.unlink(missing_ok=True)
+                elif pid and port and self._health(port, timeout=1.0):
                     self.proc = None
                     self.info = {**st, "adopted": True}
                     self.last_active = time.time()
                     self.log("adopted running server pid=%s port=%s" % (pid, port))
+                    self._follow_adopted()
                 elif pid and not _pid_alive(pid):
                     self.log("discarding stale state: pid %s is gone" % pid)
                     STATE_PATH.unlink(missing_ok=True)
             except Exception:
                 pass
 
+    def _follow_adopted(self):
+        """After a panel restart, keep the adopted server's log flowing into logbuf."""
+        lp = self.info.get("log")
+        if not lp or not Path(lp).exists():
+            return
+        # Replay the recent tail (logbuf is bounded), then keep following from there.
+        self._start_follower(Path(lp), max(0, os.path.getsize(lp) - 65536), None, self.info.get("pid"))
+
+    def _start_follower(self, path: Path, offset: int, proc, pid):
+        self._log_gen += 1
+        gen = self._log_gen
+        alive = (lambda: proc.poll() is None) if proc is not None else (lambda: _pid_alive(pid))
+        threading.Thread(target=_follow_engine_log, daemon=True,
+                         args=(path, offset, self._ingest_line,
+                               lambda: self._log_gen == gen and alive())).start()
+
     @staticmethod
     def _discover_running():
-        """Find every running llama-server process via /proc; parse model, port, preset."""
-        if not Path("/proc").is_dir():
+        """Find every running llama-server process via /proc; parse model, port, preset.
+        Only the configured server binary counts, and never Avalon's port: Avalon's fork is
+        also named llama-server, and adopting it here let llama.cpp Stop kill Avalon."""
+        if not Path(_PROC_ROOT).is_dir():
             return []
+        want_bin = os.path.realpath(str(CFG.get("server_binary") or BIN))
         clk = os.sysconf("SC_CLK_TCK") or 100
         btime = 0
         try:
-            with open("/proc/stat") as f:
+            with open(os.path.join(_PROC_ROOT, "stat")) as f:
                 for ln in f:
                     if ln.startswith("btime"):
                         btime = int(ln.split()[1]); break
         except OSError:
             pass
         out = []
-        for pdir in Path("/proc").iterdir():
+        for pdir in Path(_PROC_ROOT).iterdir():
             if not pdir.name.isdigit():
                 continue
             try:
@@ -763,7 +995,14 @@ class ServerManager:
                 elif a == "-ot":
                     ot = True
                 i += 1
-            if not (model and port):
+            if not (model and port) or port == AVALON_PORT:
+                continue
+            try:
+                exe = os.readlink(pdir / "exe").removesuffix(" (deleted)")
+            except OSError:
+                exe = ""
+            a0 = argv[0] if os.path.isabs(argv[0]) else ""
+            if want_bin not in {os.path.realpath(p) for p in (exe, a0) if p}:
                 continue
             if ot:
                 preset = "moe-split"
@@ -926,6 +1165,7 @@ class ServerManager:
                     "ready": self._health(i["port"], timeout=1.0), "adopted": i.get("adopted", False),
                 }
             self.log("server pid %s exited" % pid)
+            self._record_exit(i)
             self.info = {}
             STATE_PATH.unlink(missing_ok=True)
             i = {}
@@ -945,7 +1185,10 @@ class ServerManager:
                 i = self.info
                 break
         if not i:
-            return {"running": False, "configured_host": model_server_host()}
+            out = {"running": False, "configured_host": model_server_host()}
+            if self.last_exit:
+                out["last_exit"] = self.last_exit
+            return out
         idle_sec = int(max(0, time.time() - self.last_active))
         return {
             "running": True, "pid": i.get("pid"), "alias": i.get("alias"), "model": i.get("model"),
@@ -1075,15 +1318,20 @@ class ServerManager:
             args += ["--port", str(port)]
         return args, preset, eff_ctx
 
+    @_engine_locked
     def start(self, model, preset="auto", extra_args="", ctx=None, ngl=None, threads=None,
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
               ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True):
         if preset not in ("cpu-only",) and not str(preset).startswith("igpu"):
-            if MAYA.status().get("running"):
-                raise HTTPException(409, "Stop Maya first — this model needs its GPU VRAM.")
+            busy = _gpu_busy("llama")
+            if busy:
+                raise HTTPException(409, f"Stop {busy} first — this model needs its GPU VRAM.")
         if self.status()["running"]:
             self.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc)   # never orphan a child the panel still owns
+        self.proc = None
         mp = Path(model)
         if not mp.exists():
             raise HTTPException(404, f"model not found: {model}")
@@ -1121,15 +1369,20 @@ class ServerManager:
 
         cmd_str = " ".join(args)
         self.log("starting: " + cmd_str)
+        log_fh = _open_engine_log(LLAMA_LOG_PATH)
         try:
-            self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         text=True, errors="replace")
+            self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
         except FileNotFoundError:
             raise HTTPException(503, f"llama-server binary not found at {args[0]} — check Settings")
-        threading.Thread(target=self._pump_logs, daemon=True).start()
+        finally:
+            log_fh.close()
+        self.last_exit = None
+        self._idle_tok = None
         self.last_active = time.time()
         self.last_tok_s = 0.0
         self.last_prompt_s = 0.0
+        self._start_follower(LLAMA_LOG_PATH, 0, self.proc, self.proc.pid)
         eff_host = _host_from_cmd(cmd_str)
         launch_opts = {
             "preset": preset, "extra_args": extra_args, "ctx": eff_ctx, "ngl": ngl,
@@ -1142,10 +1395,12 @@ class ServerManager:
         self.info = {"pid": self.proc.pid, "port": port, "alias": mp.stem, "model": model,
                      "preset": resolved_preset, "ctx": eff_ctx, "host": eff_host,
                      "cmd": _redact_cmd(cmd_str), "launch_opts": launch_opts,
+                     "log": str(LLAMA_LOG_PATH),
                      "started_at": time.time(), "adopted": False}
         self._save_state()
         return self.status()
 
+    @_engine_locked
     def restart(self):
         st = self.status()
         if not st.get("running") or not st.get("model"):
@@ -1173,28 +1428,48 @@ class ServerManager:
         with socket.socket() as s:
             return s.connect_ex(("127.0.0.1", port)) == 0
 
-    def _pump_logs(self):
-        proc = self.proc
-        for line in proc.stdout:
-            s = _redact_cmd(line.rstrip())
-            self.logbuf.append(s)
-            # Parse tok/s from llama-server log lines when /metrics isn't scraped yet
-            m = re.search(r"eval time\s*=.*?\(\s*([0-9.]+)\s*tokens per second\)", s)
-            if m:
-                try:
-                    v = float(m.group(1))
-                    if "prompt eval" in s:
-                        self.last_prompt_s = v
-                    else:
-                        self.last_tok_s = v
-                except ValueError:
-                    pass
+    def _ingest_line(self, line):
+        s = _redact_cmd(line.rstrip())
+        self.logbuf.append(s)
+        # Parse tok/s from llama-server log lines when /metrics isn't scraped yet
+        # llama.cpp prints "( 2.00 ms per token, 42.50 tokens per second)"
+        m = re.search(r"eval time\s*=.*?[(,]\s*([0-9.]+)\s*tokens per second\)", s)
+        if m:
+            try:
+                v = float(m.group(1))
+                if "prompt eval" in s:
+                    self.last_prompt_s = v
+                else:
+                    self.last_tok_s = v
+            except ValueError:
+                pass
 
+    def _record_exit(self, i: dict):
+        """Remember why a tracked server went away (crash during load, OOM, ...) for the UI.
+        Panel-initiated stops never land here as a 'last_exit'."""
+        pid = i.get("pid")
+        if not pid or pid == getattr(self, "_stop_pid", None):
+            return
+        rc = None
+        if self.proc is not None and self.proc.pid == pid:
+            rc = self.proc.returncode
+        if pid in _REAPED:
+            rc = _REAPED[pid] if _REAPED[pid] is not None else rc
+        lp = i.get("log")
+        lines = _tail_file_lines(Path(lp), 200) if lp and Path(lp).exists() else list(self.logbuf)
+        self.last_exit = {"rc": rc, "ts": time.time(), "model": i.get("model") or "",
+                          "tail": _exit_tail(lines)}
+
+    @_engine_locked
     def stop(self):
         i = self.info
         if not i:
             return {"stopped": False}
         pid = i.get("pid")
+        self._stop_pid = pid
+        self.last_exit = None
+        if self.proc is not None and pid == self.proc.pid:
+            _stop_popen(self.proc)
         if pid and _pid_alive(pid):
             try: os.kill(pid, signal.SIGTERM)
             except ProcessLookupError: pass
@@ -1213,13 +1488,23 @@ class ServerManager:
                 except ProcessLookupError: pass
                 except PermissionError:
                     self.log(f"pid {pid} survived SIGTERM and cannot be SIGKILLed (foreign owner)")
+            _reap(pid)
         self.log(f"stopped {i.get('alias')} (pid {pid})")
         self.proc, self.info = None, {}
+        self.last_exit = None
         STATE_PATH.unlink(missing_ok=True)
         return {"stopped": True}
 
     def _save_state(self):
-        STATE_PATH.write_text(json.dumps(self.info))
+        st = dict(self.info)
+        if st.get("pid") and "boot_id" not in st:
+            st.update(_proc_identity(st["pid"], os.path.basename(str(CFG.get("server_binary") or BIN))))
+            if st.get("starttime"):
+                self.info.update({k: st[k] for k in ("boot_id", "starttime", "cmd_marker")})
+            else:   # no /proc: nothing to verify against later
+                for k in ("boot_id", "starttime", "cmd_marker"):
+                    st.pop(k, None)
+        STATE_PATH.write_text(json.dumps(st))
 
 MGR = ServerManager()
 
@@ -1352,6 +1637,52 @@ AVALON_PROFILES = {
     },
 }
 
+_SYS_DRM = "/sys/class/drm"
+_SYS_PCI = "/sys/bus/pci/devices"
+_EGPU_TTL = 300.0
+_egpu_cache: dict = {"at": 0.0, "dev": None, "warning": None}
+
+def _egpu_device() -> Path | None:
+    """sysfs device dir of the eGPU the VRAM guard watches. CFG['egpu_pci'] (e.g.
+    "0000:03:00.0") wins; otherwise the amdgpu card with the largest mem_info_vram_total,
+    since the iGPU only has its BIOS carve-out. That heuristic is unverified on hardware:
+    if the carve-out ever exceeds the eGPU's VRAM, set egpu_pci. Cached for _EGPU_TTL."""
+    now = time.time()
+    if _egpu_cache["at"] and now - _egpu_cache["at"] < _EGPU_TTL:
+        return _egpu_cache["dev"]
+    dev, warning = None, None
+    pin = str(CFG.get("egpu_pci") or "").strip()
+    if pin:
+        cand = Path(_SYS_PCI, pin)
+        if (cand / "mem_info_vram_used").exists():
+            dev = cand
+        else:
+            warning = f"egpu_pci {pin} has no mem_info_vram_used; VRAM conflict guard is off"
+    else:
+        best = -1
+        for total in sorted(Path(_SYS_DRM).glob("card*/device/mem_info_vram_total")):
+            try:
+                n = int(total.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if n > best:
+                best, dev = n, total.parent
+        if dev is not None:
+            try:
+                dev = dev.resolve()
+            except OSError:
+                pass
+        else:
+            warning = "no amdgpu card with mem_info_vram_total found; VRAM conflict guard is off"
+    if warning and warning != _egpu_cache.get("warning"):
+        print(f"panel: {warning}", flush=True)
+    _egpu_cache.update(at=now, dev=dev, warning=warning)
+    return dev
+
+def _egpu_warning() -> str | None:
+    _egpu_device()
+    return _egpu_cache.get("warning")
+
 class AvalonManager:
     """Runs the Avalon llama-server (Qwen3.8-Flash-Next 125B) on port 8086."""
 
@@ -1359,6 +1690,9 @@ class AvalonManager:
         self.proc = None
         self.info = {}   # profile, pid, started_at, adopted, cmd
         self.logbuf = deque(maxlen=400)
+        self.last_exit = None
+        self._log_gen = 0
+        self._stop_pid = None
         self._load_state()
 
     def _load_state(self):
@@ -1367,12 +1701,26 @@ class AvalonManager:
         try:
             st = json.loads(AVALON_STATE_PATH.read_text())
             pid = st.get("pid")
-            if pid and _pid_alive(pid):
+            if pid and _identity_ok(st, st.get("cmd_marker") or AVALON_BIN):
                 self.proc = None
                 self.info = {**st, "adopted": True}
                 self.log(f"adopted running avalon pid={pid} profile={st.get('profile')}")
+                lp = st.get("log")
+                if lp and Path(lp).exists():
+                    self._start_follower(Path(lp), max(0, os.path.getsize(lp) - 65536), None, pid)
+            else:
+                self.log(f"discarding stale avalon state: pid {pid} is gone or not the server that wrote it")
+                AVALON_STATE_PATH.unlink(missing_ok=True)
         except Exception:
             pass
+
+    def _start_follower(self, path: Path, offset: int, proc, pid):
+        self._log_gen += 1
+        gen = self._log_gen
+        alive = (lambda: proc.poll() is None) if proc is not None else (lambda: _pid_alive(pid))
+        threading.Thread(target=_follow_engine_log, daemon=True,
+                         args=(path, offset, lambda ln: self.logbuf.append(_redact_cmd(ln.rstrip())),
+                               lambda: self._log_gen == gen and alive())).start()
 
     def log(self, line):
         self.logbuf.append(f"[{time.strftime('%H:%M:%S')}] {_redact_cmd(line)}")
@@ -1398,11 +1746,29 @@ class AvalonManager:
             pid = st.get("pid")
             alive = (self.proc and self.proc.poll() is None) or _pid_alive(pid)
             if not alive:
-                return {"running": False, "last_exit": True, "profile": st.get("profile")}
+                self.log(f"avalon pid {pid} exited")
+                if pid != self._stop_pid:
+                    rc = self.proc.returncode if (self.proc is not None and self.proc.pid == pid) else None
+                    if _REAPED.get(pid) is not None:
+                        rc = _REAPED[pid]
+                    lp = st.get("log")
+                    lines = _tail_file_lines(Path(lp), 200) if lp and Path(lp).exists() else list(self.logbuf)
+                    self.last_exit = {"rc": rc, "ts": time.time(), "model": st.get("model") or "",
+                                      "profile": st.get("profile"), "tail": _exit_tail(lines)}
+                self.proc, self.info = None, {}
+                AVALON_STATE_PATH.unlink(missing_ok=True)
+                st = {}
         state, detail = self._health(timeout=1.0)
+        warn = _egpu_warning()
         if state == "down" and not st:
-            return {"running": False}
-        return {
+            out: dict = {"running": False}
+            if self.last_exit:
+                out["last_exit"] = self.last_exit
+                out["profile"] = self.last_exit.get("profile")
+            if warn:
+                out["gpu_warning"] = warn
+            return out
+        out = {
             "running": True, "state": state,
             "pid": st.get("pid"), "profile": st.get("profile"), "port": AVALON_PORT,
             "host": st.get("host") or _host_from_cmd(st.get("cmd", "")),
@@ -1411,6 +1777,9 @@ class AvalonManager:
             "cmd": st.get("cmd", ""),
             "adopted": st.get("adopted", False),
         }
+        if warn:
+            out["gpu_warning"] = warn
+        return out
 
     def build_args(self, profile: str, tune_override: dict | None = None, target: dict | None = None) -> list[str]:
         p = AVALON_PROFILES.get(profile) or AVALON_PROFILES["flagship"]
@@ -1467,6 +1836,7 @@ class AvalonManager:
                 args += ["--api-key", CFG["avalon_api_key"]]
         return args
 
+    @_engine_locked
     def start(self, profile: str, tune: dict | None = None):
         p = AVALON_PROFILES.get(profile)
         if not p:
@@ -1476,12 +1846,17 @@ class AvalonManager:
             raise HTTPException(503, "Avalon build not found — build ~/avalon first (cmake --build build --target llama-server).")
         if not tgt["model"] or not tgt["model"].exists():
             raise HTTPException(404, "no Flash-Next pack detected in the model dirs — finish a download first or set avalon_model in config.json.")
-        if p["exclusive"] and MAYA.status().get("running"):
-            raise HTTPException(409, "Stop Maya first — Avalon needs its GPU VRAM.")
-        if p["exclusive"] and self._gpu_conflict():
+        if p["exclusive"]:
+            busy = _gpu_busy("avalon")
+            if busy:
+                raise HTTPException(409, f"Stop {busy} first — Avalon needs its GPU VRAM.")
+        if p["exclusive"] and not self.status().get("running") and self._gpu_conflict() is True:
             raise HTTPException(409, "Stop the llama.cpp server first — this profile needs its VRAM.")
         if self.status()["running"] or not self._port_free():
             self.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc, group=True)   # never orphan a child the panel still owns
+        self.proc = None
         for _ in range(150):
             if self._port_free():
                 break
@@ -1494,43 +1869,43 @@ class AvalonManager:
         args = self.build_args(profile, tune, target=tgt)
         cmd_str = " ".join(args)
         self.log(f"starting profile {profile}{' [lan]' if CFG.get('avalon_lan') else ''}: {cmd_str}")
-        self.proc = subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace", start_new_session=True)
-        threading.Thread(target=self._pump_logs, daemon=True).start()
+        log_fh = _open_engine_log(AVALON_LOG_PATH)
+        try:
+            self.proc = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+        finally:
+            log_fh.close()
+        self.last_exit = None
+        self._start_follower(AVALON_LOG_PATH, 0, self.proc, self.proc.pid)
         self.info = {"profile": profile, "pid": self.proc.pid, "cmd": _redact_cmd(cmd_str),
-                     "host": _host_from_cmd(cmd_str),
+                     "host": _host_from_cmd(cmd_str), "model": str(tgt["model"]),
+                     "log": str(AVALON_LOG_PATH),
                      "started_at": time.time(), "adopted": False}
         self._save_state()
         return self.status()
 
-    def _pump_logs(self):
-        proc = self.proc
-        for line in proc.stdout:
-            self.logbuf.append(_redact_cmd(line.rstrip()))
-
+    @_engine_locked
     def stop(self):
         st = self.info
         pid = st.get("pid")
+        self._stop_pid = pid
+        self.last_exit = None
         killed = False
+        if pid and self.proc is not None and self.proc.pid == pid:
+            _stop_popen(self.proc, timeout=10.0, group=True)
         if pid and _pid_alive(pid):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                try: os.kill(pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError): pass
+            _signal_group(pid, signal.SIGTERM)
             for _ in range(100):
                 if not (_pid_alive(pid) and not self._port_free()):
                     killed = True
                     break
                 time.sleep(0.1)
             if not killed:
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    try: os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError): pass
+                _signal_group(pid, signal.SIGKILL)
+            _reap(pid)
+            killed = True
+        elif pid and self.proc is not None and self.proc.pid == pid:
             killed = True
         self.log(f"stopped avalon (pid {pid})" if killed else "avalon not running")
         self.proc, self.info = None, {}
@@ -1577,11 +1952,18 @@ class AvalonManager:
 
     @staticmethod
     def _gpu_conflict():
-        """True if the eGPU holds a meaningful VRAM reservation (another server resident)."""
+        """True if the eGPU holds a meaningful VRAM reservation (another server resident),
+        False if not, "unknown" if the eGPU could not be found or read. Callers treat
+        "unknown" as no conflict (compare with `is True`) and surface _egpu_warning()."""
+        dev = _egpu_device()
+        if dev is None:
+            return "unknown"
         try:
-            used = int(Path("/sys/bus/pci/devices/0000:03:00.0/mem_info_vram_used").read_text())
+            used = int((dev / "mem_info_vram_used").read_text())
         except Exception:
-            return False
+            _egpu_cache["at"] = 0.0      # card may have been re-enumerated: rediscover next time
+            _egpu_cache["warning"] = f"eGPU VRAM unreadable at {dev}; VRAM conflict guard is off"
+            return "unknown"
         return used > 3 * 1024**3
 
     @staticmethod
@@ -1590,7 +1972,13 @@ class AvalonManager:
             return s.connect_ex(("127.0.0.1", AVALON_PORT)) != 0
 
     def _save_state(self):
-        AVALON_STATE_PATH.write_text(json.dumps(self.info))
+        st = dict(self.info)
+        if st.get("pid") and "boot_id" not in st:
+            ident = _proc_identity(st["pid"], AVALON_BIN)
+            if ident["starttime"]:
+                st.update(ident)
+                self.info.update(ident)
+        AVALON_STATE_PATH.write_text(json.dumps(st))
 
 SMGR = AvalonManager()
 
@@ -1732,10 +2120,13 @@ class MayaMgr:
         try:
             st = json.loads(MAYA_STATE_PATH.read_text())
             pid = st.get("pid")
-            if pid and _pid_alive(pid):
+            if pid and _identity_ok(st, st.get("cmd_marker") or "maya.py"):
                 self.proc = None
                 self.info = {**st, "adopted": True}
                 self.log(f"adopted running maya pid={pid} config={st.get('config_id')}")
+            elif pid:
+                self.log(f"discarding stale maya state: pid {pid} is gone or not the server that wrote it")
+                MAYA_STATE_PATH.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -2041,6 +2432,9 @@ class MayaMgr:
         if not refresh and self._cache["val"] is not None and (now - self._cache["at"]) < _MAYA_STATUS_TTL:
             return self._cache["val"]
         val = self._status_now()
+        warn = _egpu_warning()
+        if warn:
+            val["gpu_warning"] = warn
         self._cache["val"] = val
         self._cache["at"] = now
         return val
@@ -2071,6 +2465,7 @@ class MayaMgr:
         env["ROCM_PATH"] = self._rocm_path()
         return argv, env, base_dir
 
+    @_engine_locked
     def start(self, config_ref: str) -> dict:
         found = self._find_config(config_ref)
         if not found:
@@ -2088,14 +2483,14 @@ class MayaMgr:
             )
 
         # GPU-conflict guard against other engines & VRAM.
-        if MGR.status().get("running"):
-            raise HTTPException(409, "Stop the llama.cpp server first — Maya needs the GPU VRAM.")
-        if SMGR.status().get("running"):
-            raise HTTPException(409, "Stop Avalon first — Maya needs the GPU VRAM.")
-        if strata_status().get("running"):
-            raise HTTPException(409, "Stop Strata first — Maya needs the GPU VRAM.")
-        if self._gpu_conflict():
+        busy = _gpu_busy("maya")
+        if busy:
+            raise HTTPException(409, f"Stop {busy} first — Maya needs the GPU VRAM.")
+        if self._gpu_conflict() is True:
             raise HTTPException(409, "Another engine is holding GPU VRAM — stop it first.")
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc, group=True)   # never orphan a child the panel still owns
+        self.proc = None
 
         argv, env, base_dir = self.build_start_spec(cfg_path, pub)
         if not Path(argv[0]).exists():
@@ -2155,13 +2550,7 @@ class MayaMgr:
             if "maya.py" in cmd or "build-hip/maya" in cmd:
                 victims.append(int(d.name))
         for v in victims:
-            try:
-                os.killpg(os.getpgid(v), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    os.kill(v, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            _signal_group(v, signal.SIGTERM)
         for _ in range(80):
             port_free = (not port) or (not MayaMgr._port_open(port))
             if port_free and not any(_pid_alive(v) for v in victims):
@@ -2179,34 +2568,27 @@ class MayaMgr:
             time.sleep(0.1)
         return bool(victims)
 
+    @_engine_locked
     def stop(self) -> dict:
         cur = self.status(refresh=True)
         st = self.info
         pid = st.get("pid") or cur.get("pid")
         port = st.get("port") or cur.get("port")
         killed = False
+        if pid and self.proc is not None and self.proc.pid == pid:
+            _stop_popen(self.proc, timeout=10.0, group=True)
+            killed = True
         if pid and _pid_alive(pid):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            _signal_group(pid, signal.SIGTERM)
             for _ in range(100):
                 port_free = (not port) or (not self._port_open(port))
-                if not _pid_alive(pid) and port_free and not self._gpu_conflict():
+                if not _pid_alive(pid) and port_free and self._gpu_conflict() is not True:
                     killed = True
                     break
                 time.sleep(0.1)
             if _pid_alive(pid):
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
+                _signal_group(pid, signal.SIGKILL)
+            _reap(pid)
             killed = True
         if port and self._port_open(port):
             if self._kill_orphans(port):
@@ -2219,6 +2601,7 @@ class MayaMgr:
         self.log(f"stopped maya (pid {pid})" if killed else ("maya not running" if stopped else f"stop failed: port {port} still busy"))
         return {"stopped": stopped}
 
+    @_engine_locked
     def switch(self, config_ref: str) -> dict:
         found = self._find_config(config_ref)
         if not found:
@@ -2251,10 +2634,33 @@ class MayaMgr:
         return {"log": _redact_cmd(text), "path": source_path}
 
     def _save_state(self):
-        MAYA_STATE_PATH.write_text(json.dumps(self.info))
+        st = dict(self.info)
+        if st.get("pid") and "boot_id" not in st:
+            ident = _proc_identity(st["pid"], str(self._maya_dir() / "maya.py"))
+            if ident["starttime"]:
+                st.update(ident)
+                self.info.update(ident)
+        MAYA_STATE_PATH.write_text(json.dumps(st))
 
 
 MAYA = MayaMgr()
+
+def _gpu_busy(except_engine: str = "") -> str | None:
+    """Name of another engine currently holding the eGPU, else None. Every GPU start path
+    (llama.cpp, Avalon, Maya, Strata) asks this same question so they refuse each other
+    consistently. A llama.cpp server on a CPU or iGPU preset doesn't count."""
+    if except_engine != "llama":
+        m = MGR.status()
+        pr = str(m.get("preset") or "")
+        if m.get("running") and m.get("port") != AVALON_PORT and pr != "cpu-only" and not pr.startswith("igpu"):
+            return "the llama.cpp server"
+    if except_engine != "avalon" and SMGR.status().get("running"):
+        return "Avalon"
+    if except_engine != "maya" and MAYA.status(refresh=True).get("running"):
+        return "Maya"
+    if except_engine != "strata" and strata_status().get("running"):
+        return "Strata"
+    return None
 
 # ---------------------------------------------------------------- vitals
 _prev_cpu = None
@@ -3637,6 +4043,7 @@ def api_server_host_get():
     return _model_host_state()
 
 @app.post("/api/server/host")
+@_engine_locked
 def api_server_host_set(b: ModelServerHostBody):
     if b.host is not None:
         host = _normalize_model_host(b.host)
@@ -3680,6 +4087,7 @@ def api_server_host_set(b: ModelServerHostBody):
     state["restart_errors"] = restart_errors
     return state
 
+@_engine_locked
 def _apply_avalon_access():
     st = SMGR.status()
     if st.get("running") and st.get("profile"):
@@ -3812,6 +4220,18 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
         return {"ok": False, "rc": None, "installed": False, "json": None,
                 "stdout": "", "stderr": "", "error": "strata CLI not found",
                 "install_cmd": STRATA_INSTALL_CMD}
+    # Output goes to temp files, not pipes: a server that `strata launch` leaves running
+    # inherits stdout/stderr, and with pipes run() would wait on it until the timeout.
+    fo, fe = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    def _read_back(f, extra=None) -> str:
+        try:
+            f.seek(0)
+            data = f.read()
+        except (OSError, ValueError):
+            data = b""
+        if not data and extra:
+            data = extra if isinstance(extra, bytes) else str(extra).encode()
+        return data.decode("utf-8", errors="replace")
     try:
         p = subprocess.run([b] + args, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, timeout=timeout)
         rc, out_raw, err_raw = p.returncode, _read_back(fo, p.stdout), _read_back(fe, p.stderr)
@@ -4117,10 +4537,17 @@ def api_strata_update():
 
 @app.post("/api/strata/launch")
 def api_strata_launch(b: StrataLaunchBody):
+    if b.plan:   # read-only: no need to hold other engines' start/stop for it
+        return _strata_launch(b)
+    with ENGINE_LOCK:
+        return _strata_launch(b)
+
+def _strata_launch(b: StrataLaunchBody):
     if not strata_bin():
         raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
-    if not b.plan and MAYA.status().get("running"):
-        raise HTTPException(409, "Stop Maya first — Strata needs its GPU VRAM.")
+    busy = None if b.plan else _gpu_busy("strata")
+    if busy:
+        raise HTTPException(409, f"Stop {busy} first — Strata needs its GPU VRAM.")
     args = strata_build_args(b, plan=b.plan)
     # A plan is read-only, so it is worth the long timeout; a real launch downloads and
     # loads a model and must not be cut off mid-download by a short client-side wait.
@@ -4153,6 +4580,7 @@ def api_strata_launch(b: StrataLaunchBody):
             "raw": r["stdout"] or r["stderr"] or "", "state": strata_status(refresh=True)}
 
 @app.post("/api/strata/stop")
+@_engine_locked
 def api_strata_stop():
     if not strata_bin():
         raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
@@ -4225,18 +4653,6 @@ def api_maya_switch(b: MayaStartBody):
 @app.post("/api/maya/stop")
 def api_maya_stop():
     return MAYA.stop()
-    # Output goes to temp files, not pipes: a server that `strata launch` leaves running
-    # inherits stdout/stderr, and with pipes run() would wait on it until the timeout.
-    fo, fe = tempfile.TemporaryFile(), tempfile.TemporaryFile()
-    def _read_back(f, extra=None) -> str:
-        try:
-            f.seek(0)
-            data = f.read()
-        except (OSError, ValueError):
-            data = b""
-        if not data and extra:
-            data = extra if isinstance(extra, bytes) else str(extra).encode()
-        return data.decode("utf-8", errors="replace")
 
 @app.get("/api/maya/log")
 def api_maya_log():
