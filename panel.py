@@ -8113,7 +8113,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       <h2>Router mode</h2>
       <div class="meta">
         <span class="tag mut" id="rt-chip">off</span>
-        <label class="switch" title="Serve the whole library from one llama-server (--models-preset); models load and unload without restarts"><input type="checkbox" id="rt-on"><span class="track"></span><span class="hint">Router mode</span></label>
+        <label class="switch" title="Serve the whole library from one llama-server (--models-preset); models load and unload without restarts"><input type="checkbox" id="rt-on"><span class="track"></span><span class="hint">Enabled</span></label>
       </div>
     </div>
     <p class="hint" style="margin:0 0 8px">One llama-server serves every library model, each with its saved launch profile. Requests pick a model by its id; up to <b>models max</b> stay loaded (least recently used is unloaded first).</p>
@@ -8129,8 +8129,8 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       <span class="hint" id="rt-suggest-out"></span>
       <button class="btn primary sm" id="rt-start">Start router</button>
       <button class="btn sm" id="rt-preview">Preview preset INI</button>
-      <button class="btn xs" id="rt-copy">Copy INI</button>
-      <button class="btn xs" id="rt-write" title="Write the INI to the app data dir without starting">Write file</button>
+      <button class="btn sm" id="rt-copy">Copy INI</button>
+      <button class="btn sm" id="rt-write" title="Write the INI to the app data dir without starting">Write file</button>
     </div>
     <div class="cmdbox hide" id="rt-ini" style="white-space:pre;max-height:320px;overflow:auto;margin-top:10px"></div>
     <div id="rt-models" class="kvs" style="margin-top:10px"></div>
@@ -8367,9 +8367,9 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
   <div class="card">
     <div class="hd"><h2>Avalon · Qwen3.8-Flash-Next (125B MoE)</h2><span class="tag" id="avalonchip">checking…</span></div>
     <div id="avalondetail" class="kvs" style="margin-bottom:10px"></div>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
       <span class="hint">Avalon target</span>
-      <select id="avtargetsel" style="min-width:280px;flex:1"><option>loading…</option></select>
+      <select id="avtargetsel" style="min-width:min(280px,100%);flex:1"><option>loading…</option></select>
       <span class="hint" id="avtargetdraft"></span>
     </div>
     <div id="avalonprofiles"></div>
@@ -8539,7 +8539,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
     <div class="hd">
       <h2>Engine Optimization Agent</h2>
       <div class="meta">
-        <span class="tag mut" id="ag-llm-chip">deterministic</span>
+        <span class="tag mut" id="ag-llm-chip" title="No LLM configured: advice comes from built-in rules and docs">rules only</span>
         <span class="tag mut" id="ag-tune-chip">idle</span>
         <button class="btn sm" id="ag-open-sidebar">Open Chat Sidebar</button>
       </div>
@@ -8622,9 +8622,9 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       </div>
       <div class="field">
         <label>Model (auto-polled or type custom ID)</label>
-        <div style="display:flex;gap:6px">
-          <input id="ag-prov-model" type="text" list="ag-prov-models-dl" placeholder="select or type model id" style="flex:1">
-          <select id="ag-prov-model-pick" aria-label="Polled models" style="max-width:48%"><option value="">— polled models —</option></select>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <input id="ag-prov-model" type="text" list="ag-prov-models-dl" placeholder="select or type model id" style="flex:1 1 9rem;min-width:0">
+          <select id="ag-prov-model-pick" aria-label="Polled models" style="flex:1 1 9rem;min-width:0"><option value="">— polled models —</option></select>
         </div>
         <datalist id="ag-prov-models-dl"></datalist>
       </div>
@@ -9089,7 +9089,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
           <div class="field"><label for="rm-name">Name</label><input id="rm-name" type="text" maxlength="64" placeholder="Acer laptop"></div>
           <div class="field"><label for="rm-url">Base URL</label><input id="rm-url" type="url" required placeholder="http://100.110.19.28:8080"></div>
           <div class="field"><label for="rm-key">API key (optional)</label><input id="rm-key" type="password" autocomplete="off" placeholder="--api-key of the remote server"></div>
-          <div class="field"><label for="rm-prio">Proxy priority</label><input id="rm-prio" type="number" step="1" value="0"></div>
+          <div class="field"><label for="rm-prio">Proxy priority</label><input id="rm-prio" type="number" step="1" value="0"><span class="hint">Only used when no local engine is ready; higher wins.</span></div>
           <div class="field" style="grid-column:1 / -1"><label class="switch"><input type="checkbox" id="rm-enabled" checked><span class="track"></span><span class="hint">Enabled (polled, offered to chat and the proxy)</span></label></div>
         </div>
         <details style="margin-top:10px"><summary>SSH control (optional)</summary>
@@ -9124,7 +9124,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
     <div style="display:flex;gap:6px;align-items:center">
       <button type="button" class="btn xs" id="ag-menu-toggle" aria-expanded="false" aria-controls="ag-menu-panel">Actions Menu</button>
       <button type="button" class="btn xs" id="ag-sb-clear" title="Clear chat">Clear</button>
-      <span class="tag mut" id="ag-sb-llm">deterministic</span>
+      <span class="tag mut" id="ag-sb-llm" title="No LLM configured: answers come from built-in rules and docs">rules only</span>
       <button class="icon" id="ag-sb-close" aria-label="Close sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
   </div>
@@ -9467,7 +9467,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
 <footer>
   <div class="ft-group">
     <span><kbd>⌘K</kbd> command palette</span>
-    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Requests · 9 Vitals · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (rail order)</span>
+    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Requests · 9 Remote · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (sidebar order)</span>
     <span><kbd>/</kbd> filter</span>
     <span><kbd>Esc</kbd> close</span>
   </div>
@@ -9688,7 +9688,7 @@ const TABS=['models','agent','chat','server','strata','avalon','maya','requests'
 // 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
 const tabKey=i=>TABS[i]==='settings'?'0':i<9?String(i+1):'';
 const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
-  avalon:'Avalon 125B MoE',maya:'Project Maya',requests:'Requests & Proxy',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Pull',settings:'Settings & Setup'};
+  avalon:'Avalon 125B MoE',maya:'Project Maya',requests:'Requests & Proxy',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Downloads',settings:'Settings & Setup'};
 let tab='models';
 function closeNav(){document.body.classList.remove('nav-open')}
 $('#mobmenu').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
@@ -9754,7 +9754,7 @@ function fitMeterHtml(fit){
 function modelRow(m,i){
   const running=ACTIVE&&ACTIVE.model===m.path;
   const savedP=(m.saved_profile&&m.saved_profile.preset)||'auto';
-  const tags=['<span class="tag">'+esc(m.arch)+'</span>','<span class="tag acc">'+esc(m.quant)+'</span>'];
+  const tags=[(m.arch&&m.arch!=='?'?'<span class="tag">'+esc(m.arch)+'</span>':'<span class="tag mut" title="Architecture not found in the GGUF header">unknown arch</span>'),'<span class="tag acc">'+esc(m.quant)+'</span>'];
   if(m.params)tags.push('<span class="tag">'+esc(m.params)+'</span>');
   if(m.ctx_len)tags.push('<span class="tag mut">'+n0(m.ctx_len)+' ctx</span>');
   tags.push('<span class="tag mut">'+esc(m.size_h)+'</span>');
@@ -9783,7 +9783,7 @@ function modelRow(m,i){
     +'<button class="btn primary sm" data-act="start">'+(running?'Reload':'Load')+'</button>'
     +'<button class="btn sm acc2" data-act="tune" title="Open Launch &amp; Config Optimizer">Tune &amp; Launch…</button>'
     +'<button class="btn xs" data-act="copy" title="Copy file path">Path</button>'
-    +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Del</button></div></div>';
+    +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Delete</button></div></div>';
 }
 function shardListHtml(m){
   if(!(m.shards&&m.shards.length>1&&SHX.has(m.path)))return '';
@@ -9821,7 +9821,7 @@ function renderModels(){
   }
   if(!list.length){
     $('#modellist').innerHTML='<div class="empty"><b>'+(MODELS.length?'No model matches this filter':'No GGUF models found')+'</b>'
-      +(MODELS.length?'Clear the filter or press Rescan.':'Add files under a configured model dir in Settings, or use the HF Pull tab.')+'</div>';
+      +(MODELS.length?'Clear the filter or press Rescan.':'Add files under a configured model dir in Settings, or use the Downloads tab.')+'</div>';
     return;
   }
   $('#modellist').innerHTML=list.map(m=>modelRow(m,MODELS.indexOf(m))+shardListHtml(m)).join('');
@@ -9990,7 +9990,7 @@ function schedLaunchPreview(){
 function openLaunchModal(m){
   LD_MODEL=m;
   $('#ld-title').textContent='Tune & Launch — '+m.name;
-  $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+esc(m.arch)+' ('+esc(m.size_h)+') model.</span>';
+  $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+(m.arch&&m.arch!=='?'?esc(m.arch)+' ':'')+'('+esc(m.size_h)+') model.</span>';
   $$('#ld-opt-btns button').forEach(b=>b.classList.remove('on'));
   const draft=loadLaunchDraft(m.path);
   const base=draft||m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
@@ -11129,7 +11129,7 @@ async function loadStrataPresets(){
       +(p.context?' · '+esc(p.context):'')+(p.model?' · '+esc(p.model):'')
       +' <button class="btn xs" data-stp="'+esc(p.name)+'" data-act="use">Use</button>'
       +' <button class="btn xs danger" data-stp="'+esc(p.name)+'" data-act="del" title="Delete preset" aria-label="Delete preset">'+xSvg+'</button></span>').join('')
-      :'<span class="hint">'+(d.error?'strata --list-presets failed: '+esc(d.error):'No saved presets yet. Name one in the launch form to save this exact configuration.')+'</span>';
+      :'<span class="hint">'+(d.error?(/not found/i.test(d.error)?'Install Strata to see its presets here.':'Could not list Strata presets: '+esc(d.error)):'No saved presets yet. Name one in the launch form to save this exact configuration.')+'</span>';
     const sel=$('#st-preset'),cur=sel.value;
     sel.value=cur;
     if(STRATA)drawStrata(STRATA);
@@ -11466,7 +11466,7 @@ async function loadAvalonAccess(){
           :'<button class="btn sm" id="regen">Add API key</button>'
             +'<span class="hint">no API key required · click to protect LAN access with a bearer token</span>')
       :'<span class="tag mut">local only · http://127.0.0.1:'+port+'/v1</span>'
-        +'<span class="hint">toggle above (or the header 0.0.0.0 switch) to expose on the LAN</span>';
+        +'<span class="hint">Turn on the switch above to expose it on the LAN.</span>';
     const rg=$('#regen');
     if(rg)rg.addEventListener('click',async()=>{
       if(hasKey&&!await confirmDlg('Rotate API key','Every LAN client must be updated with the new key.','Rotate',true))return;
@@ -11826,8 +11826,12 @@ async function loadSettings(){
     $('#set-caps-badge').textContent=c.exists?'binary verified':'binary missing';
     $('#set-caps-badge').className='tag '+(c.exists?'ok':'err');
     $('#set-bin-ver').textContent=c.version||'';
-    $('#set-bin-flags').innerHTML=['fa_value','ncmoe','metrics','fit','ctk','mlock','no_mmap','parallel','draft','draft_max','ot','tensor_split','tbatch','keep','jinja']
-      .map(k=>'<span class="tag '+(c[k]?'ok':'mut')+'">'+k+(c[k]?' ✓':' –')+'</span>').join('');
+    const FLAGS={fa_value:'-fa on|off',ncmoe:'--n-cpu-moe',metrics:'--metrics',fit:'--fit',ctk:'-ctk / -ctv',mlock:'--mlock',no_mmap:'--no-mmap',
+      parallel:'--parallel',draft:'--model-draft',draft_max:'--draft-max',ot:'-ot',tensor_split:'--tensor-split',tbatch:'--threads-batch',keep:'--keep',jinja:'--jinja'};
+    $('#set-bin-flags').innerHTML=c.exists
+      ?'<span class="hint">Supported flags:</span>'+Object.keys(FLAGS)
+        .map(k=>'<span class="tag '+(c[k]?'ok':'mut')+'" title="'+(c[k]?'Supported by this build':'Not supported by this build')+'">'+esc(FLAGS[k])+(c[k]?' ✓':' –')+'</span>').join('')
+      :'<span class="hint">Flag support is checked once the llama-server binary is found (install it under Engine setup above).</span>';
     $('#set-disks').innerHTML=(s.disks||[]).map(d=>d.exists?d.path+': '+d.free_gb+' GB free':d.path+': missing').join(' · ');
     loadPanelProc();
   }catch(e){toast('Failed to load settings: '+e.message,'err')}
@@ -12048,7 +12052,7 @@ async function pollAgentProviderModels(silent){
       pk.innerHTML='<option value="">— '+(list.length?list.length+' polled models':'no models polled')+' —</option>'
         +list.map(m=>'<option value="'+esc(m)+'"'+(m===cur?' selected':'')+'>'+esc(m)+'</option>').join('');
     }
-    if(msg)msg.textContent=r.error?('Model poll note: '+r.error):(list.length?'Polled '+list.length+' model(s) from '+r.url:'');
+    if(msg)msg.textContent=r.error?r.error:(list.length?'Polled '+list.length+' model(s) from '+r.url:'');
   }catch(e){
     if(chip){chip.textContent='models: err';chip.className='tag warn';}
     if(!silent)toast('Model poll failed: '+e.message,'warn');
@@ -12142,7 +12146,7 @@ function renderAgentResult(title,data){
 
 function renderAgentLlmChip(lm){
   lm=lm||{};
-  const ltxt=lm.mode==='external'?'LLM: '+lm.model:(lm.mode==='local_fallback'?'LLM: local fallback':'deterministic');
+  const ltxt=lm.mode==='external'?'LLM: '+lm.model:(lm.mode==='local_fallback'?'LLM: local fallback':'rules only');
   if($('#ag-llm-chip')){$('#ag-llm-chip').textContent=ltxt;$('#ag-llm-chip').className='tag '+(lm.available?'ok':'mut');}
   if($('#ag-sb-llm')){$('#ag-sb-llm').textContent=ltxt;$('#ag-sb-llm').className='tag '+(lm.available?'ok':'mut');}
 }
@@ -12251,7 +12255,9 @@ async function loadThermalGuard(){
     }
     const hc=d.hw_caps||{};
     if($('#tg-hw-hint')&&hc.setup_hint){
-      $('#tg-hw-hint').textContent='Hardware: '+hc.vendor+' (fan writable: '+hc.fan_writable+', power writable: '+hc.power_writable+'). '+hc.setup_hint;
+      $('#tg-hw-hint').textContent=(hc.vendor&&hc.vendor!=='none'
+        ?'GPU: '+hc.vendor+' · fan control '+(hc.fan_writable?'available':'unavailable')+' · power limit '+(hc.power_writable?'available':'unavailable')+'. '
+        :'')+(hc.setup_hint||'');
     }
     const evs=d.events||[];
     if($('#tg-events')){
@@ -12988,7 +12994,7 @@ $('#lk-tpl-preview').addEventListener('click',lkPreviewTemplate);
   const grid=$('#t-server .grid4');if(!grid)return;
   grid.insertAdjacentHTML('afterend',
     '<div class="card" id="lk-slots-card"><div class="hd"><h2>Slots, cache &amp; export</h2><div class="meta">'
-    +'<span class="tag mut" id="lk-spec-tag" title="Draft tokens accepted / drafted (from /metrics)">spec: n/a</span>'
+    +'<span class="tag mut" id="lk-spec-tag" title="Speculative decoding: draft tokens accepted / drafted (from /metrics)">draft accept: n/a</span>'
     +'<a class="btn xs hide" id="lk-webui" target="_blank" rel="noopener">Built-in web UI</a>'
     +'<button class="btn xs" id="lk-tpl-run">Preview template</button>'
     +'<select id="lk-run-export" aria-label="Export running config"><option value="">Export…</option>'
@@ -13013,9 +13019,9 @@ async function lkLoadSlots(loud){
   try{st=await api('/api/launch-knobs/stats')}catch(e){if(loud)toast(e.message,'err');return}
   const tag=$('#lk-spec-tag'),wl=$('#lk-webui');
   if(!st.running){$('#lk-slots').innerHTML='<span class="hint">Start a llama.cpp server to manage its slots.</span>';
-    tag.textContent='spec: n/a';wl.classList.add('hide');lkRenderLib([],null);return}
+    tag.textContent='draft accept: n/a';wl.classList.add('hide');lkRenderLib([],null);return}
   const sp=st.spec||{};
-  tag.textContent=sp.accept_rate!=null?'spec accept '+sp.accept_rate+'% ('+n0(sp.accepted_tokens)+'/'+n0(sp.draft_tokens)+')':'spec: none yet';
+  tag.textContent=sp.accept_rate!=null?'draft accept '+sp.accept_rate+'% ('+n0(sp.accepted_tokens)+'/'+n0(sp.draft_tokens)+')':'draft accept: none yet';
   tag.className='tag '+(sp.accept_rate==null?'mut':sp.accept_rate>=60?'ok':sp.accept_rate>=35?'warn':'err');
   wl.classList.toggle('hide',!st.webui);wl.href=location.protocol+'//'+location.hostname+':'+st.port+'/';
   try{LK_SLOTS=await api('/api/launch-knobs/slots')}catch(e){if(loud)toast(e.message,'err');return}
