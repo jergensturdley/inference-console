@@ -8,6 +8,7 @@ Offline and local: temp-dir repos, a fake model, no engine, no network.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -272,6 +273,280 @@ class GiveUpTest(Base):
         fix = "GIVE_UP\n" + GOOD_FIX
         row = self.bench(chat=lambda m, t: fix).run("calc-add")
         self.assertTrue(row["passed"], row)
+
+
+# ------------------------------------------- item 2: workspace reset, item 9: git argv
+FIX_PATCH = """--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a - b
++    return a + b
+"""
+
+
+def git(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                           "-c", "commit.gpgsign=false", *args], cwd=str(cwd), env=env,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+class WorkspaceResetTest(Base):
+    def use_break_patch(self, **extra):
+        (self.src / "calc.py").write_text("def add(a, b):\n    return a + b\n")   # fixed upstream
+        (self.tmp / "fix.patch").write_text(FIX_PATCH)
+        self.task_def.update({"break": {"patch": "fix.patch", "reverse": True}, **extra})
+        self.tasks_path.write_text(json.dumps({"tasks": [self.task_def]}))
+
+    def test_second_run_with_a_break_patch_works(self):
+        self.use_break_patch()
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        first, second = b.run("calc-add"), b.run("calc-add")
+        self.assertTrue(first["passed"], first)
+        self.assertTrue(second["passed"], second)
+        self.assertTrue(second["baseline_failed"])
+
+    def test_model_files_are_removed_and_setup_artifacts_kept(self):
+        (self.src / ".gitignore").write_text("build_out/\n")
+        self.task_def["setup"] = ["mkdir -p .venv build_out && touch .venv/marker build_out/x"]
+        self.tasks_path.write_text(json.dumps({"tasks": [self.task_def]}))
+        reply = "<<<FILE helper.py>>>\nX = 1\n<<<END>>>\n<<<FILE calc.py>>>\nbroken(\n<<<END>>>"
+        b = self.bench(chat=lambda m, t: reply, max_turns=1)
+        row = b.run("calc-add")
+        self.assertFalse(row["passed"])
+        repo = self.repo()
+        self.assertFalse((repo / "helper.py").exists())
+        self.assertEqual((repo / "calc.py").read_text(), "def add(a, b):\n    return a - b\n")
+        self.assertTrue((repo / ".venv" / "marker").exists())
+        self.assertTrue((repo / "build_out" / "x").exists())
+        self.assertIn("helper.py", row["diff"])
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_workspace_inside_an_enclosing_repo_is_isolated(self):
+        git(self.tmp, "init", "-q")
+        (self.tmp / "outer.txt").write_text("keep me\n")
+        git(self.tmp, "add", "outer.txt")
+        git(self.tmp, "commit", "-q", "-m", "outer")
+        outer_head = git(self.tmp, "rev-parse", "HEAD")
+        (self.tmp / "untracked-outer.txt").write_text("also keep\n")
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        self.assertTrue(b.run("calc-add")["passed"])
+        self.assertTrue(b.run("calc-add")["passed"])
+        self.assertTrue((self.repo() / ".git").is_dir())
+        self.assertEqual(git(self.tmp, "rev-parse", "HEAD"), outer_head)
+        self.assertTrue((self.tmp / "untracked-outer.txt").exists())
+        self.assertEqual(git(self.repo(), "rev-parse", "--show-toplevel"),
+                         str(self.repo().resolve()))
+
+    def test_reset_failure_raises_eval_error(self):
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        task = b.task("calc-add")
+        b.prepare(task)
+        b._baseline_path(task).write_text(json.dumps({"head": "0" * 40, "keep": []}))
+        with self.assertRaises(eval_bench.EvalError):
+            b._reset(task, self.repo())
+        row = b.run("calc-add")
+        self.assertFalse(row["passed"])
+        self.assertIn("workspace reset failed", row["error"])
+
+    def test_missing_baseline_reprovisions(self):
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        task = b.task("calc-add")
+        b.prepare(task)
+        b._baseline_path(task).unlink()             # workspace from an older version
+        (self.repo() / "stray.py").write_text("x")
+        b.prepare(task)
+        self.assertFalse((self.repo() / "stray.py").exists())
+        self.assertTrue(b._baseline_path(task).exists())
+
+    def test_clone_task_records_head_and_resets(self):
+        upstream = self.tmp / "upstream"
+        shutil.copytree(self.src, upstream)
+        (upstream / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        git(upstream, "init", "-q")
+        git(upstream, "add", "-A")
+        git(upstream, "commit", "-q", "-m", "fixed")
+        sha = git(upstream, "rev-parse", "HEAD")
+        (self.tmp / "fix.patch").write_text(FIX_PATCH)
+        self.task_def.pop("local_path")
+        self.task_def.update(url=str(upstream), sha=sha,
+                             **{"break": {"patch": "fix.patch", "reverse": True}})
+        self.tasks_path.write_text(json.dumps({"tasks": [self.task_def]}))
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        for _ in range(2):
+            row = b.run("calc-add")
+            self.assertTrue(row["passed"], row)
+        base = json.loads(b._baseline_path(b.task("calc-add")).read_text())
+        self.assertEqual(base["head"], sha)
+        self.assertEqual(git(self.repo(), "rev-parse", "HEAD"), sha)
+
+    def test_url_and_sha_are_not_shell_interpolated(self):
+        marker = self.tmp / "PWNED"
+        self.task_def.pop("local_path")
+        self.task_def["url"] = f"{self.tmp}/nope; touch {marker}"
+        self.tasks_path.write_text(json.dumps({"tasks": [self.task_def]}))
+        row = self.bench(chat=lambda m, t: GOOD_FIX).run("calc-add")
+        self.assertIn("clone failed", row["error"])
+        self.assertFalse(marker.exists())
+
+    def test_option_like_url_or_sha_is_refused(self):
+        for key, val in (("url", "--upload-pack=touch /tmp/x"), ("sha", "--orphan")):
+            task = dict(self.task_def, **{key: val})
+            with self.assertRaises(eval_bench.EvalError):
+                self.bench().prepare(task)
+
+    def test_git_calls_use_argument_lists(self):
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        seen = []
+        orig = b._run_proc
+
+        def spy(cmd, *a, **k):
+            seen.append((cmd, k.get("shell", False)))
+            return orig(cmd, *a, **k)
+
+        b._run_proc = spy
+        b.run("calc-add")
+        gits = [c for c, sh in seen if isinstance(c, list) and c[0] == "git"]
+        self.assertTrue(gits)
+        self.assertFalse(any(sh and "git " in c for c, sh in seen if isinstance(c, str)))
+
+
+# ------------------------------------------------------------------ item 5: timeouts
+class TimeoutTest(Base):
+    def test_timeout_kills_the_process_group_and_is_rc_124(self):
+        pidfile = self.tmp / "child.pid"
+        script = self.tmp / "slow.py"
+        script.write_text(
+            "import subprocess, sys, time\n"
+            "p = subprocess.Popen(['sleep', '60'])\n"
+            f"open({str(pidfile)!r}, 'w').write(str(p.pid))\n"
+            "time.sleep(60)\n")
+        self.task_def["verifier"] = [f"{PY} {script}"]
+        self.tasks_path.write_text(json.dumps({"tasks": [self.task_def]}))
+        b = self.bench(verifier_timeout=1)
+        task = b.task("calc-add")
+        repo = b.prepare(task)
+        t0 = time.time()
+        check = b.verify(task, repo)
+        self.assertLess(time.time() - t0, 15)
+        self.assertFalse(check["ok"])
+        self.assertEqual(check["runs"][0]["rc"], 124)
+        self.assertIn("timed out", check["runs"][0]["out"])
+        pid = int(pidfile.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"grandchild {pid} survived the timeout")
+
+    def test_timeout_during_a_run_is_a_failed_turn_not_an_exception(self):
+        self.task_def["verifier"] = [f"{PY} -c 'import time; time.sleep(30)'"]
+        self.tasks_path.write_text(json.dumps({"tasks": [self.task_def]}))
+        row = self.bench(chat=lambda m, t: GOOD_FIX, verifier_timeout=1, max_turns=1).run("calc-add")
+        self.assertFalse(row["passed"])
+        self.assertTrue(row["baseline_failed"])
+        self.assertEqual(row["last_failure"]["rc"], 124)
+        self.assertNotIn("error", row)
+
+
+# ------------------------------------------------------- item 8: atomic start + cancel
+class StartCancelTest(Base):
+    def test_start_is_atomic(self):
+        gate = threading.Event()
+
+        def chat(m, t):
+            gate.wait(10)
+            return "GIVE_UP"
+
+        b = self.bench(chat=chat)
+        th = b.start("calc-add")
+        self.assertTrue(b.progress()["running"])
+        with self.assertRaises(eval_bench.EvalError):
+            b.start("calc-add")
+        gate.set()
+        th.join(10)
+        self.assertFalse(b.progress()["running"])
+        self.assertFalse(b._lock.locked())
+
+    def test_concurrent_starts_only_one_wins(self):
+        gate = threading.Event()
+        b = self.bench(chat=lambda m, t: (gate.wait(10), "GIVE_UP")[1])
+        wins, losses = [], []
+        barrier = threading.Barrier(8)
+
+        def go():
+            barrier.wait()
+            try:
+                wins.append(b.start("calc-add"))
+            except eval_bench.EvalError:
+                losses.append(1)
+
+        ts = [threading.Thread(target=go) for _ in range(8)]
+        [x.start() for x in ts]
+        [x.join() for x in ts]
+        self.assertEqual((len(wins), len(losses)), (1, 7))
+        gate.set()
+        wins[0].join(10)
+
+    def test_cancel_between_turns_restores_the_workspace(self):
+        holder = {}
+
+        def chat(m, t):
+            holder["b"].cancel()
+            return GOOD_FIX
+
+        b = holder["b"] = self.bench(chat=chat)
+        row = b.run("calc-add")
+        self.assertFalse(row["passed"])
+        self.assertTrue(row["cancelled"])
+        self.assertEqual(row["turns"], 0)                  # the fix was never verified
+        p = b.progress()
+        self.assertTrue(p["cancel_requested"])
+        self.assertTrue(p["cancelled"])
+        self.assertEqual(p["stage"], "cancelled")
+        self.assertEqual((self.repo() / "calc.py").read_text(), "def add(a, b):\n    return a - b\n")
+        self.assertTrue(json.loads(self.results.read_text())[0]["cancelled"])
+
+    def test_cancel_kills_a_running_verifier(self):
+        self.task_def["verifier"] = [f"{PY} -c 'import time; time.sleep(60)'"]
+        self.tasks_path.write_text(json.dumps({"tasks": [self.task_def]}))
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        th = b.start("calc-add")
+        for _ in range(200):
+            if b._proc is not None:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(b._proc)
+        t0 = time.time()
+        self.assertTrue(b.cancel())
+        th.join(15)
+        self.assertFalse(th.is_alive())
+        self.assertLess(time.time() - t0, 10)
+        row = b.results()[0]
+        self.assertTrue(row["cancelled"])
+        self.assertFalse(row["passed"])
+
+    def test_cancel_when_idle_is_a_noop(self):
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        self.assertFalse(b.cancel())
+        row = b.run("calc-add")                        # a stale flag must not leak in
+        self.assertTrue(row["passed"], row)
+
+    def test_progress_reports_elapsed(self):
+        gate = threading.Event()
+        b = self.bench(chat=lambda m, t: (gate.wait(10), "GIVE_UP")[1])
+        th = b.start("calc-add")
+        time.sleep(0.2)
+        p = b.progress()
+        self.assertGreater(p["elapsed"], 0)
+        for key in ("running", "cancel_requested", "cancelled", "started", "run_id"):
+            self.assertIn(key, p)
+        gate.set()
+        th.join(10)
 
 
 if __name__ == "__main__":
