@@ -7742,6 +7742,7 @@ kbd {
       <button data-t="strata"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l9 5-9 5-9-5 9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg><span class="nl">Strata</span><span class="ndot" id="nd-strata" title="Strata status"></span></button>
       <button data-t="avalon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg><span class="nl">Avalon</span><span class="ndot" id="nd-avalon" title="Avalon status"></span></button>
       <button data-t="maya"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L4 7v10l8 5 8-5V7l-8-5z"/><circle cx="12" cy="12" r="3"/></svg><span class="nl">Maya</span><span class="ndot" id="nd-maya" title="Maya status"></span></button>
+      <button data-t="requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h11M4 12h16M4 18h9"/><path d="M17 3l3 3-3 3"/><path d="M17 15l3 3-3 3"/></svg><span class="nl">Requests</span><span class="ndot" id="nd-requests" title="Stable /v1 proxy status"></span></button>
     </div>
     <div class="nav-grp">
       <div class="nav-lbl">System</div>
@@ -8663,6 +8664,70 @@ kbd {
     </div>
   </div>
 </section>
+<!-- ==================== feature:proxy (Requests tab) ==================== -->
+<section id="t-requests" class="hide">
+  <style>
+  #t-requests .rq-url { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+  #t-requests .rq-url code { font-family: var(--font-mono); padding: 0.25rem 0.5rem; border: 1px solid var(--outline-variant); border-radius: var(--r-md); background: var(--surface-lowest); }
+  #t-requests .rq-filters { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.75rem; }
+  #t-requests .rq-filters select, #t-requests .rq-filters input[type="text"] { width: auto; min-width: 8rem; }
+  #t-requests table.tbl td { white-space: nowrap; padding: 0.4375rem 0.625rem; }
+  #t-requests table.tbl tbody tr { cursor: pointer; }
+  #t-requests .rq-slots { display: flex; gap: 0.25rem; flex-wrap: wrap; margin: 0.375rem 0; }
+  #t-requests .rq-slot { min-width: 1.75rem; padding: 0.125rem 0.375rem; border-radius: 0.375rem; border: 1px solid var(--outline-variant); font-family: var(--font-mono); font-size: 0.75rem; text-align: center; }
+  #t-requests .rq-slot.busy { background: var(--primary-container, #2a3b6b); border-color: transparent; }
+  #rq-dlg pre { max-height: 32vh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  </style>
+  <div class="card">
+    <div class="hd"><h2>Stable /v1 proxy</h2>
+      <div class="meta"><span class="tag mut" id="rq-chip">checking…</span><span class="tag mut hide" id="rq-route"></span></div></div>
+    <p class="hint" style="margin:0 0 10px">Point clients here once. The proxy routes each request to the live engine (or the one its <code>model</code> names), adds the engine key, and holds requests while an engine is loading.</p>
+    <div class="rq-url" style="margin-bottom:10px">
+      <span class="hint">OpenAI base URL</span><code id="rq-baseurl">—</code><button class="btn xs" id="rq-copyurl">Copy</button>
+      <span class="hint">Anthropic base URL</span><code id="rq-anthurl">—</code><button class="btn xs" id="rq-copyanth">Copy</button>
+    </div>
+    <p class="hint hide" id="rq-err" style="color:var(--warn,#c80);margin:0 0 10px"></p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
+      <div class="field"><label>Enabled</label><label class="switch"><input type="checkbox" id="rq-enabled"><span class="track"></span><span class="hint">Listen on the proxy port</span></label></div>
+      <div class="field"><label>Port</label><input id="rq-port" type="number" min="1024" max="65535" placeholder="8800"></div>
+      <div class="field"><label>Bind address</label><input id="rq-bind" type="text" placeholder="same as panel"></div>
+      <div class="field"><label>Queue timeout (s)</label><input id="rq-qto" type="number" min="0" max="3600" placeholder="120"></div>
+      <div class="field"><label>Client key (optional)</label><input id="rq-key" type="text" autocomplete="off" spellcheck="false" placeholder="none: no key required"></div>
+      <div class="field"><label>Body capture</label><label class="switch"><input type="checkbox" id="rq-capture"><span class="track"></span><span class="hint">Keep request/response bodies (64KB each, memory only)</span></label></div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px">
+      <button class="btn" id="rq-copykey">Copy key</button>
+      <button class="btn" id="rq-genkey">Generate key</button>
+      <button class="btn primary" id="rq-save">Save &amp; restart proxy</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Queue</h2><div class="meta"><span class="tag mut" id="rq-qchip">—</span></div></div>
+    <div class="grid4" id="rq-queue"><div class="empty">No engine is running.</div></div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Requests</h2>
+      <div class="meta"><span class="tag mut" id="rq-count">0</span>
+        <label class="switch"><input type="checkbox" id="rq-live" checked><span class="track"></span><span class="hint">Live</span></label>
+        <button class="btn sm danger" id="rq-clear">Clear</button></div></div>
+    <div class="rq-filters">
+      <select id="rq-f-engine" aria-label="Engine filter"><option value="">all engines</option></select>
+      <select id="rq-f-status" aria-label="Status filter"><option value="">all statuses</option><option value="ok">ok</option><option value="error">errors</option></select>
+      <input id="rq-f-q" type="text" placeholder="search model, route, client, error" aria-label="Search requests">
+      <select id="rq-f-limit" aria-label="Rows"><option>50</option><option selected>100</option><option>250</option><option>500</option></select>
+    </div>
+    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Time</th><th>Route</th><th>Model</th><th>Engine</th><th>Status</th><th>Prompt</th><th>Cached</th><th>Out</th><th>TTFT</th><th>Prefill t/s</th><th>Decode t/s</th><th>Draft acc</th><th>Duration</th></tr></thead>
+      <tbody id="rq-rows"><tr><td colspan="13" class="hint">No requests yet.</td></tr></tbody></table></div>
+  </div>
+  <dialog id="rq-dlg" closedby="any" style="max-width:min(820px,96vw)">
+    <div class="dlg-hd"><h2 id="rq-dlg-title">Request</h2>
+      <button class="icon" data-close="rq-dlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+    <div class="dlg-bd" id="rq-dlg-body"></div>
+    <div class="dlg-ft"><button type="button" class="btn" data-close="rq-dlg">Close</button></div>
+  </dialog>
+</section>
+<!-- ==================== end feature:proxy ==================== -->
+
 </main>
 
 <!-- ==================== AGENT CHAT SIDEBAR ==================== -->
@@ -8944,7 +9009,7 @@ kbd {
 <footer>
   <div class="ft-group">
     <span><kbd>⌘K</kbd> command palette</span>
-    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Vitals · 9 Downloads · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (rail order)</span>
+    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Requests · 9 Vitals · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (rail order)</span>
     <span><kbd>/</kbd> filter</span>
     <span><kbd>Esc</kbd> close</span>
   </div>
@@ -9161,10 +9226,11 @@ $('#logout').addEventListener('click',async()=>{
 
 /* ============================== tabs & workbench rail ============================== */
 // Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
-const TABS=['models','agent','chat','server','strata','avalon','maya','vitals','hf','settings'];
-const tabKey=i=>i===9?'0':String(i+1);
+const TABS=['models','agent','chat','server','strata','avalon','maya','requests','vitals','hf','settings'];
+// 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
+const tabKey=i=>TABS[i]==='settings'?'0':i<9?String(i+1):'';
 const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
-  avalon:'Avalon 125B MoE',maya:'Project Maya',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Pull',settings:'Settings & Setup'};
+  avalon:'Avalon 125B MoE',maya:'Project Maya',requests:'Requests & Proxy',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Pull',settings:'Settings & Setup'};
 let tab='models';
 function closeNav(){document.body.classList.remove('nav-open')}
 $('#mobmenu').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
@@ -9189,7 +9255,7 @@ function setTab(t){
 $$('.nav button').forEach(b=>{
   b.addEventListener('click',()=>setTab(b.dataset.t));
   const i=TABS.indexOf(b.dataset.t);
-  if(i>=0){const k=tabKey(i),nl=b.querySelector('.nl');
+  if(i>=0&&tabKey(i)){const k=tabKey(i),nl=b.querySelector('.nl');
     b.title=(nl?nl.textContent:b.dataset.t)+' (press '+k+')';b.setAttribute('aria-keyshortcuts',k);}
 });
 $('#hdrstatus').addEventListener('click',()=>{
@@ -9779,7 +9845,7 @@ function pollStatus(force){
         ['alias',st.alias],['pid',st.pid],['host',bindHost],['port',':'+st.port],['preset',st.preset],
         ['uptime',fmtUp(st.uptime)],st.adopted?['source','adopted']:null]
         .filter(Boolean).map(kv=>'<span class="tag'+(kv[0]==='host'&&kv[1]==='0.0.0.0'?' ok':'')+'">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
-        +'<button class="btn xs" data-copy="http://127.0.0.1:'+st.port+'/v1">Copy base URL</button>'
+        +'<button class="btn xs" data-copy="http://127.0.0.1:'+st.port+'/v1">Copy base URL</button>'+proxyCopyBtn()
         +(lanUrl?'<span class="tag ok">LAN · '+esc(lanUrl)+'</span><button class="btn xs" data-copy="'+esc(lanUrl)+'">Copy LAN URL</button>':'');
       if(st.cmd){$('#srvcmdwrap').classList.remove('hide');$('#srvcmd').textContent=st.cmd;}
       else $('#srvcmdwrap').classList.add('hide');
@@ -10417,6 +10483,7 @@ async function openAgentsDlg(source,keepResults){
     +'<button type="button" class="btn xs" id="ag-none">None</button></div>'
     +'<p class="hint'+(srcOk?' hide':'')+'" id="ag-src-warn" style="margin:0 0 8px;color:var(--warn,#c80)">'
     +(srcOk?'':(selSrc==='auto'?'No server is running — start an engine first.':'The '+esc(selSrc)+' server isn’t running — start it on its tab, or pick another source.'))+'</p>'
+    +agProxyRow(d.proxy)
     +'<div style="max-height:42vh;overflow:auto">'+rows+'</div>'
     +'<div id="agres" style="margin-top:10px">'+AGRES+'</div>';
   $('#ag-src').addEventListener('change',e=>{
@@ -10449,7 +10516,7 @@ $('#ag-apply').addEventListener('click',async()=>{
     return toast('Pick at least one agent','warn');
   }
   apply.disabled=true;apply.textContent='Applying…';
-  let r;try{r=await post('/api/agents/sync',{agents:picks,source:AGSRC||'auto'})}
+  let r;try{r=await post('/api/agents/sync',{agents:picks,source:AGSRC||'auto',proxy:Boolean($('#ag-proxy')&&$('#ag-proxy').checked)})}
   catch(e){
     apply.disabled=false;apply.textContent='Apply';
     const ar=$('#agres');
@@ -10995,7 +11062,7 @@ function drawMaya(s,list){
     ].filter(Boolean);
     $('#mayadetail').innerHTML=kvs.map(kv=>'<span class="tag'+(kv[0]==='host'&&kv[1]==='0.0.0.0'?' ok':'')+'">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
       +(s.engine==='hy4'?'<span class="tag warn" title="Hy4 serves one request at a time">1 req/time</span>':'')
-      +'<button class="btn xs" data-copy="http://127.0.0.1:'+s.port+'/v1">Copy base URL</button>'
+      +'<button class="btn xs" data-copy="http://127.0.0.1:'+s.port+'/v1">Copy base URL</button>'+proxyCopyBtn()
       +(mLanUrl?'<span class="tag ok">LAN · '+esc(mLanUrl)+'</span><button class="btn xs" data-copy="'+esc(mLanUrl)+'">Copy LAN URL</button>':'');
   }else{
     $('#mayadetail').innerHTML='<span class="hint">Maya is stopped. Choose a config below to start serving.</span>';
@@ -11381,7 +11448,7 @@ $('#panelrestart').addEventListener('click',async()=>{
 let PAL_ITEMS=[],PAL_IDX=0;
 function buildPaletteItems(){
   const items=[];
-  TABS.forEach((t,i)=>items.push({label:'Go to '+(TAB_TITLES[t]||t),sub:'Shortcut '+tabKey(i),run:()=>setTab(t)}));
+  TABS.forEach((t,i)=>items.push({label:'Go to '+(TAB_TITLES[t]||t),sub:tabKey(i)?'Shortcut '+tabKey(i):'',run:()=>setTab(t)}));
   items.push({label:'Run one-click benchmark on active server',sub:'llama.cpp',run:()=>{setTab('server');$('#benchrun').click()}});
   if(ACTIVE&&ACTIVE.running){
     items.push({label:'Stop active llama-server ('+ACTIVE.alias+')',sub:':'+ACTIVE.port,run:()=>$('#srvstop').click()});
@@ -12325,8 +12392,157 @@ document.addEventListener('keydown',e=>{
     if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
     return;
   }
-  if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?9:Number(e.key)-1;if(TABS[i])setTab(TABS[i]);}
+  if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?TABS.indexOf('settings'):Number(e.key)-1;if(TABS[i]&&tabKey(i)===e.key)setTab(TABS[i]);}
 });
+
+/* ==== feature:proxy ==== */
+// Requests tab: stable /v1 proxy settings, live queue (engine /slots + /metrics, proxy
+// in-flight/queued) and the request inspector. Polls only while the tab is visible.
+let RQ_STATUS=null,RQ_CFG=null,RQ_ROWS=[],RQ_TIMER=null;
+function proxyCopyBtn(){
+  const s=RQ_STATUS;
+  if(!s||!s.running)return '';
+  return '<button class="btn xs" data-copy="'+esc(s.base_url)+'" title="Stable proxy: routes to whichever engine is live">Copy proxy URL</button>';
+}
+function agProxyRow(p){
+  const up=Boolean(p&&p.running);
+  const on=up&&localStorage.getItem('ic.agproxy')==='1';
+  return '<label class="switch" style="margin:0 0 8px"><input type="checkbox" id="ag-proxy"'+(on?' checked':'')+(up?'':' disabled')+'>'
+    +'<span class="track"></span><span class="hint">Point agents at the stable proxy'
+    +(up?' <b class="mono">'+esc(p.base_url)+'</b> (configs never need rewriting)':' (proxy not listening: enable it on the Requests tab)')+'</span></label>';
+}
+document.addEventListener('change',e=>{if(e.target&&e.target.id==='ag-proxy')localStorage.setItem('ic.agproxy',e.target.checked?'1':'0');});
+const rqNum=(v,d)=>v==null?'—':(typeof v==='number'?(d!=null?v.toFixed(d):n0(v)):esc(v));
+const rqMs=v=>v==null?'—':(v>=1000?(v/1000).toFixed(2)+' s':Math.round(v)+' ms');
+function rqStatusTag(r){
+  const st=r.status||0,bad=!(st>=200&&st<400)||r.error;
+  return '<span class="tag '+(bad?(st===503?'warn':'err'):'ok')+'"'+(r.error?' title="'+esc(r.error)+'"':'')+'>'+(st||'…')+'</span>';
+}
+async function rqLoadStatus(){
+  try{RQ_STATUS=await api('/api/proxy/status')}catch(e){return}
+  const s=RQ_STATUS,chip=$('#rq-chip'),nd=$('#nd-requests');
+  const cls=s.running?(s.exposed_without_key?'warn':'ok'):(s.enabled?'err':'mut');
+  chip.className='tag '+cls;
+  chip.textContent=s.running?('listening :'+s.port+(s.queued?' · '+s.queued+' queued':'')+(s.in_flight?' · '+s.in_flight+' in flight':'')):(s.enabled?'not listening':'disabled');
+  if(nd){nd.className='ndot'+(s.running?(s.default_engine?' ok':' warn'):'');nd.title='Proxy '+chip.textContent;}
+  $('#rq-baseurl').textContent=s.base_url;$('#rq-anthurl').textContent=s.anthropic_base_url;
+  const rt=$('#rq-route');
+  rt.textContent=s.default_engine?('default → '+s.default_engine):'no engine ready';
+  rt.className='tag '+(s.default_engine?'acc':'warn');
+  const err=$('#rq-err');
+  const msg=s.error||(s.exposed_without_key?'Listening on '+s.bind+' without a client key: anyone on the network can use your engines. Set a key or bind 127.0.0.1.':'');
+  err.textContent=msg;err.classList.toggle('hide',!msg);
+  const sel=$('#rq-f-engine'),cur=sel.value;
+  const names=(s.backends||[]).map(b=>b.name);
+  sel.innerHTML='<option value="">all engines</option>'+names.map(n=>'<option'+(n===cur?' selected':'')+'>'+esc(n)+'</option>').join('');
+}
+async function rqLoadConfig(){
+  try{RQ_CFG=await api('/api/proxy/config')}catch(e){return toast('Proxy config: '+e.message,'err')}
+  const c=RQ_CFG;
+  $('#rq-enabled').checked=Boolean(c.enabled);$('#rq-port').value=c.port;
+  $('#rq-bind').value=c.bind_raw||'';$('#rq-bind').placeholder='same as panel ('+(c.bind_default||'0.0.0.0')+')';
+  $('#rq-qto').value=c.queue_timeout_s;$('#rq-key').value=c.require_key||'';$('#rq-capture').checked=Boolean(c.capture_bodies);
+}
+async function rqSave(extra){
+  const btn=$('#rq-save');btn.disabled=true;
+  try{
+    await post('/api/proxy/config',Object.assign({enabled:$('#rq-enabled').checked,port:Number($('#rq-port').value)||8800,
+      bind:$('#rq-bind').value.trim(),queue_timeout_s:Number($('#rq-qto').value)||0,
+      require_key:$('#rq-key').value.trim(),capture_bodies:$('#rq-capture').checked},extra||{}));
+    await rqLoadConfig();await rqLoadStatus();
+    toast(RQ_STATUS&&RQ_STATUS.running?'Proxy listening at '+RQ_STATUS.base_url:(RQ_STATUS&&RQ_STATUS.error)||'Proxy disabled',RQ_STATUS&&RQ_STATUS.error?'err':'ok');
+  }catch(e){toast('Proxy: '+e.message,'err')}
+  finally{btn.disabled=false}
+}
+async function rqLoadQueue(){
+  let d;try{d=await api('/api/proxy/queue')}catch(e){return}
+  const p=d.proxy||{in_flight:[],queued:[]};
+  $('#rq-qchip').textContent=p.in_flight.length+' in flight · '+p.queued.length+' queued';
+  const cards=(d.engines||[]).map(e=>{
+    const slots=e.slots||[],busy=slots.filter(s=>s.is_processing).length,m=e.metrics||{};
+    return '<div class="card" style="margin:0"><div class="hd" style="margin-bottom:6px"><h2>'+esc(e.name)+'</h2>'
+      +'<span class="tag '+(e.state==='ready'?'ok':'warn')+'">'+esc(e.state)+(e.kind==='remote'?' · remote':'')+'</span></div>'
+      +(e.slots?'<div class="hint">slots '+busy+' / '+slots.length+' busy</div><div class="rq-slots">'
+        +slots.map(s=>'<span class="rq-slot'+(s.is_processing?' busy':'')+'" title="slot '+esc(s.id)+(s.n_ctx?' · ctx '+n0(s.n_ctx):'')+(s.n_decoded!=null?' · decoded '+n0(s.n_decoded):'')+'">'+esc(s.id)+'</span>').join('')+'</div>'
+        :'<div class="hint">slots: '+esc(e.slots_error||'n/a')+'</div>')
+      +(e.metrics?'<div class="kvs"><span class="tag">processing <b>'+rqNum(m.requests_processing)+'</b></span><span class="tag">deferred <b>'+rqNum(m.requests_deferred)+'</b></span>'
+        +(m.draft_acceptance!=null?'<span class="tag acc">draft acc <b>'+(m.draft_acceptance*100).toFixed(1)+'%</b></span>':'')+'</div>'
+        :'<div class="hint">metrics: '+esc(e.metrics_error||'n/a')+'</div>')
+      +'</div>';
+  });
+  const pl=p.in_flight.concat(p.queued);
+  cards.push('<div class="card" style="margin:0"><div class="hd" style="margin-bottom:6px"><h2>Proxy</h2><span class="tag mut">'+pl.length+' open</span></div>'
+    +(pl.length?pl.map(x=>'<div class="hint mono">'+esc(x.phase)+' · '+esc(x.route)+' · '+esc(x.model||'—')+' → '+esc(x.engine||'?')+' · '+x.age_s+'s</div>').join(''):'<div class="hint">idle</div>')+'</div>');
+  $('#rq-queue').innerHTML=cards.join('');
+}
+async function rqLoadRequests(){
+  const q=new URLSearchParams({limit:$('#rq-f-limit').value});
+  if($('#rq-f-engine').value)q.set('engine',$('#rq-f-engine').value);
+  if($('#rq-f-status').value)q.set('status',$('#rq-f-status').value);
+  if($('#rq-f-q').value.trim())q.set('q',$('#rq-f-q').value.trim());
+  let d;try{d=await api('/api/proxy/requests?'+q)}catch(e){return}
+  RQ_ROWS=d.requests||[];
+  $('#rq-count').textContent=RQ_ROWS.length+' shown · '+d.total+' logged';
+  $('#rq-rows').innerHTML=RQ_ROWS.length?RQ_ROWS.map(r=>'<tr data-rq="'+esc(r.id)+'">'
+    +'<td>'+esc(new Date(r.ts*1000).toLocaleTimeString())+'</td><td>'+esc(r.route)+(r.stream?' <span class="tag mut">sse</span>':'')+'</td>'
+    +'<td>'+esc(r.model||'—')+'</td><td>'+esc(r.engine||'—')+'</td><td>'+rqStatusTag(r)+'</td>'
+    +'<td>'+rqNum(r.prompt_tokens)+'</td><td>'+rqNum(r.cached_tokens)+'</td><td>'+rqNum(r.completion_tokens)+'</td>'
+    +'<td>'+rqMs(r.ttft_ms)+'</td><td>'+rqNum(r.prefill_tps,1)+'</td><td>'+rqNum(r.decode_tps,1)+'</td>'
+    +'<td>'+(r.draft_acceptance!=null?(r.draft_acceptance*100).toFixed(0)+'%':'—')+'</td><td>'+rqMs(r.duration_ms)+'</td></tr>').join('')
+    :'<tr><td colspan="13" class="hint">No requests match. Point a client at '+esc(RQ_STATUS?RQ_STATUS.base_url:'the proxy')+'.</td></tr>';
+}
+async function rqOpen(id){
+  let r;try{r=await api('/api/proxy/requests/'+encodeURIComponent(id))}catch(e){return toast(e.message,'err')}
+  $('#rq-dlg-title').textContent=(r.method||'')+' '+r.route+' · '+(r.engine||'no engine');
+  const kv=[['id',r.id],['time',new Date(r.ts*1000).toLocaleString()],['client',r.client],['model',r.model],['engine',r.engine],
+    ['status',r.status],['stream',r.stream?'yes':'no'],['prompt',r.prompt_tokens],['cached',r.cached_tokens],['completion',r.completion_tokens],
+    ['ttft',rqMs(r.ttft_ms)],['prefill t/s',r.prefill_tps],['decode t/s',r.decode_tps],['draft',r.draft_n!=null?(r.draft_accepted||0)+' / '+r.draft_n:null],
+    ['queued',r.queued_ms!=null?rqMs(r.queued_ms)+(r.queued_for?' for '+r.queued_for:''):null],['duration',rqMs(r.duration_ms)],
+    ['bytes',(r.req_bytes||0)+' in / '+(r.resp_bytes||0)+' out']].filter(x=>x[1]!=null&&x[1]!=='');
+  const body=$('#rq-dlg-body');
+  body.innerHTML='<div class="kvs" style="margin-bottom:10px">'+kv.map(x=>'<span class="tag">'+esc(x[0])+' <b>'+esc(x[1])+'</b></span>').join('')+'</div>'
+    +(r.error?'<p class="hint" style="color:var(--warn,#c80)">'+esc(r.error)+'</p>':'')
+    +'<h3 style="margin:8px 0 4px">Rendered prompt</h3><pre class="log" id="rq-tpl">'+(r.req_body?'rendering via /apply-template…':'Turn on body capture to see the request and its rendered prompt.')+'</pre>'
+    +(r.req_body?'<h3 style="margin:8px 0 4px">Request body</h3><pre class="log">'+esc(r.req_body)+'</pre>':'')
+    +(r.resp_body?'<h3 style="margin:8px 0 4px">Response body</h3><pre class="log">'+esc(r.resp_body)+'</pre>':'');
+  const dlg=$('#rq-dlg');if(!dlg.open)dlg.showModal();
+  if(r.req_body){
+    try{const t=await api('/api/proxy/requests/'+encodeURIComponent(id)+'/template');
+      const el=$('#rq-tpl');if(el)el.textContent=t.supported?t.prompt:('Not rendered: '+t.detail);}
+    catch(e){const el=$('#rq-tpl');if(el)el.textContent='Not rendered: '+e.message;}
+  }
+}
+let RQ_TICKS=0;
+function rqTick(){
+  if(document.hidden)return;
+  RQ_TICKS++;
+  if(tab!=='requests'){if(RQ_TICKS%4===0)poll('rqstatus',rqLoadStatus);return;}
+  if(!RQ_CFG)poll('rqcfg',rqLoadConfig);
+  poll('rqstatus',rqLoadStatus);poll('rqqueue',rqLoadQueue);
+  if($('#rq-live').checked)poll('rqreqs',rqLoadRequests);
+}
+function rqInit(){
+  $('#rq-copyurl').addEventListener('click',()=>RQ_STATUS&&copy(RQ_STATUS.base_url,'Proxy base URL'));
+  $('#rq-copyanth').addEventListener('click',()=>RQ_STATUS&&copy(RQ_STATUS.anthropic_base_url,'Anthropic base URL'));
+  $('#rq-copykey').addEventListener('click',()=>{const k=$('#rq-key').value.trim();if(!k)return toast('No client key set','warn');copy(k,'Proxy key')});
+  $('#rq-genkey').addEventListener('click',async()=>{
+    if(RQ_CFG&&RQ_CFG.require_key&&!(await confirmDlg('Replace proxy key?','Clients using the current key will get 401 until they are updated.','Replace',true)))return;
+    rqSave({regenerate_key:true});
+  });
+  $('#rq-save').addEventListener('click',()=>rqSave());
+  $('#rq-clear').addEventListener('click',async()=>{
+    if(!(await confirmDlg('Clear request log?','Removes every logged proxy request.','Clear',true)))return;
+    try{await api('/api/proxy/requests',{method:'DELETE'});rqLoadRequests();toast('Request log cleared','ok')}catch(e){toast(e.message,'err')}
+  });
+  ['#rq-f-engine','#rq-f-status','#rq-f-limit'].forEach(s=>$(s).addEventListener('change',rqLoadRequests));
+  let qt=null;$('#rq-f-q').addEventListener('input',()=>{clearTimeout(qt);qt=setTimeout(rqLoadRequests,250)});
+  $('#rq-rows').addEventListener('click',e=>{const tr=e.target.closest('tr[data-rq]');if(tr)rqOpen(tr.dataset.rq)});
+  const nb=$('.nav button[data-t="requests"]');
+  if(nb)nb.addEventListener('click',()=>{rqLoadConfig();rqLoadStatus().then(()=>{rqLoadQueue();rqLoadRequests();});});
+  rqLoadStatus().then(()=>{if(tab==='requests'){rqLoadConfig();rqLoadQueue();rqLoadRequests();}});
+  if(!RQ_TIMER)RQ_TIMER=setInterval(rqTick,2500);
+}
+/* ==== end feature:proxy ==== */
 
 /* ============================== boot ============================== */
 setTab(localStorage.getItem('ic.tab')||'models');
@@ -12336,6 +12552,7 @@ loadChatList();
   if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
 refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
+rqInit();
 </script>
 </body></html>"""
 
