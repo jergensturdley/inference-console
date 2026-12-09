@@ -7958,6 +7958,36 @@ kbd {
     </div>
   </div>
 
+  <!-- ==== feature:router ==== -->
+  <div class="card" id="rt-card">
+    <div class="hd">
+      <h2>Router mode</h2>
+      <div class="meta">
+        <span class="tag mut" id="rt-chip">off</span>
+        <label class="switch" title="Serve the whole library from one llama-server (--models-preset); models load and unload without restarts"><input type="checkbox" id="rt-on"><span class="track"></span><span class="hint">Router mode</span></label>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">One llama-server serves every library model, each with its saved launch profile. Requests pick a model by its id; up to <b>models max</b> stay loaded (least recently used is unloaded first).</p>
+    <div class="form-grid">
+      <div class="field"><label>Models max (0 = unlimited)</label><input id="rt-max" type="number" min="0" max="16" step="1"></div>
+      <div class="field"><label>Memory margin MiB (auto or number, 0 = off)</label><input id="rt-margin" type="text" placeholder="auto"></div>
+      <div class="field"><label>Stop timeout (s)</label><input id="rt-stopto" type="number" min="0" max="600" step="1"></div>
+      <div class="field"><label class="switch"><input type="checkbox" id="rt-autoload"><span class="track"></span><span class="hint">Autoload on request</span></label></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center">
+      <button class="btn sm" id="rt-save">Save settings</button>
+      <button class="btn sm" id="rt-suggest" title="Fit the most-used models' VRAM estimates into the GPU minus the reserve">Suggest models max</button>
+      <span class="hint" id="rt-suggest-out"></span>
+      <button class="btn primary sm" id="rt-start">Start router</button>
+      <button class="btn sm" id="rt-preview">Preview preset INI</button>
+      <button class="btn xs" id="rt-copy">Copy INI</button>
+      <button class="btn xs" id="rt-write" title="Write the INI to the app data dir without starting">Write file</button>
+    </div>
+    <div class="cmdbox hide" id="rt-ini" style="white-space:pre;max-height:320px;overflow:auto;margin-top:10px"></div>
+    <div id="rt-models" class="kvs" style="margin-top:10px"></div>
+  </div>
+  <!-- ==== end feature:router ==== -->
+
   <div class="grid4" style="margin-bottom:14px">
     <div class="card" style="margin:0">
       <div class="hd" style="margin-bottom:6px"><h2>Generation speed</h2><span class="tag acc" id="t-gen-src">idle</span></div>
@@ -12427,6 +12457,157 @@ document.addEventListener('keydown',e=>{
   if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?9:Number(e.key)-1;if(TABS[i])setTab(TABS[i]);}
 });
 
+/* ==== feature:router ==== */
+// F3 router mode: one llama-server (--models-preset) serving the whole library.
+const RT={st:null,filled:false,es:null,ssePort:null,sseFailed:false,timer:null,tick:0,debounce:null,ini:''};
+function rtRunning(){return !!(RT.st&&RT.st.running)}
+function rtFillCfg(c){
+  $('#rt-on').checked=!!c.enabled;$('#rt-max').value=c.models_max;
+  $('#rt-margin').value=String(c.memory_margin_mb);$('#rt-stopto').value=c.stop_timeout;
+  $('#rt-autoload').checked=!!c.autoload;
+}
+function rtCfgBody(){
+  return {models_max:Math.max(0,Number($('#rt-max').value)||0),memory_margin_mb:($('#rt-margin').value.trim()||'auto'),
+    autoload:$('#rt-autoload').checked,stop_timeout:Math.max(0,Number($('#rt-stopto').value)||0)};
+}
+const RT_TONE={loaded:'ok',loading:'warn',sleeping:'acc',downloading:'warn',unloaded:'mut'};
+function rtDraw(){
+  const s=RT.st||{},c=s.cfg||{},caps=s.caps||{};
+  const chip=$('#rt-chip');
+  chip.textContent=s.running?('running · :'+s.port):(c.enabled?'on · not started':'off');
+  chip.className='tag '+(s.running?'ok':(c.enabled?'warn':'mut'));
+  $('#rt-start').textContent=s.running?'Restart router':'Start router';
+  $('#rt-start').classList.toggle('hide',!c.enabled&&!s.running);
+  const ms=s.models||[];
+  let h='';
+  if(caps.exists!==false&&caps.router===false)h+='<span class="tag err">this llama-server build has no router mode: update llama.cpp in Settings</span>';
+  if(!s.running){
+    if(c.enabled)h+='<span class="hint">Router not running. <b>Start router</b>, or press <b>Load</b> on a library model to start it with that model.</span>';
+  }else if(!ms.length){
+    h+='<span class="hint">Router is starting or lists no models yet…</span>';
+  }else{
+    h+=ms.map(m=>{
+      const st=m.failed?'failed':m.state,tone=m.failed?'err':(RT_TONE[m.state]||'mut');
+      const busy=m.state==='loading';
+      return '<div class="rt-row" data-id="'+esc(m.id)+'" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%;padding:4px 0">'
+        +'<b style="flex:1;min-width:12rem;overflow-wrap:anywhere">'+esc(m.id)+'</b>'
+        +'<span class="tag '+tone+'">'+esc(st)+(m.progress!=null?' '+Math.round(100*m.progress)+'%':'')+(m.failed&&m.exit_code!=null?' (exit '+esc(m.exit_code)+')':'')+'</span>'
+        +(s.chat_model===m.id?'<span class="tag acc" title="Panel chat, benchmark and eval route here">chat</span>':'<button class="btn xs" data-rt-act="select">Use for chat</button>')
+        +(m.state==='loaded'||m.state==='sleeping'
+          ?'<button class="btn xs" data-rt-act="unload">Unload</button>'
+          :'<button class="btn xs primary" data-rt-act="load"'+(busy?' disabled':'')+'>'+(busy?'Loading…':'Load')+'</button>')
+        +'</div>';
+    }).join('');
+  }
+  $('#rt-models').innerHTML=h;
+  rtRelabel();
+}
+function rtRelabel(){
+  $$('#modellist [data-act="start"]').forEach(b=>{
+    if(rtRunning()){if(!b.dataset.rtOrig)b.dataset.rtOrig=b.textContent;b.textContent='Load in router';b.title='Load into the running router (no restart)'}
+    else if(b.dataset.rtOrig){b.textContent=b.dataset.rtOrig;delete b.dataset.rtOrig;b.removeAttribute('title')}
+  });
+}
+function rtSse(){
+  const s=RT.st||{};
+  if(!s.running||RT.ssePort!==s.port){
+    if(RT.es){RT.es.close();RT.es=null}
+    if(!s.running){RT.ssePort=null;RT.sseFailed=false;return}
+  }
+  if(RT.es||RT.sseFailed||typeof EventSource==='undefined')return;
+  RT.ssePort=s.port;
+  const es=new EventSource('/api/router/events');RT.es=es;
+  const bump=()=>{clearTimeout(RT.debounce);RT.debounce=setTimeout(()=>poll('router',rtLoad),250)};
+  es.onmessage=bump;
+  es.addEventListener('unavailable',()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null});
+  es.onerror=()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null};   // fall back to 3s polling
+}
+async function rtLoad(){
+  try{
+    RT.st=await api('/api/router/state');
+    if(!RT.filled){rtFillCfg(RT.st.cfg||{});RT.filled=true}
+    rtDraw();rtSse();
+  }catch(e){}
+}
+async function rtPreset(){const r=await api('/api/router/preset');RT.ini=r.ini||'';return r}
+function rtInit(){
+  new MutationObserver(rtRelabel).observe($('#modellist'),{childList:true});
+  // Library "Load" becomes a router load while the router runs (capture beats the row handler).
+  $('#modellist').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-act="start"]');
+    if(!b||!rtRunning())return;
+    e.stopPropagation();e.preventDefault();
+    const row=b.closest('.mrow');if(!row)return;
+    b.disabled=true;b.textContent='Loading…';
+    try{const r=await post('/api/router/load',{model:row.dataset.path});toast('Router loaded '+r.model,'ok')}
+    catch(err){toast('Router load failed: '+err.message,'err',12000)}
+    b.disabled=false;b.textContent='Load in router';rtLoad();
+  },true);
+  $('#rt-on').addEventListener('change',async e=>{
+    const on=e.target.checked;
+    try{
+      await post('/api/router/config',{enabled:on});
+      toast(on?'Router mode on: Load and Start router launch llama-server with the library preset'
+        :(rtRunning()?'Router mode off: the running router stays up until you stop it':'Router mode off'),'ok',5000);
+    }catch(err){e.target.checked=!on;toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-save').addEventListener('click',async()=>{
+    try{await post('/api/router/config',rtCfgBody());RT.filled=false;toast('Router settings saved'+(rtRunning()?' (restart the router to apply)':''),'ok')}
+    catch(err){toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-suggest').addEventListener('click',async()=>{
+    try{
+      const r=await api('/api/router/suggest');
+      $('#rt-max').value=r.suggested;
+      $('#rt-suggest-out').textContent=r.models.length
+        ?('suggested '+r.suggested+': '+r.models.filter(m=>m.fits).map(m=>m.id+' '+n0(m.vram_mb)+' MB').join(' + ')+' of '+n0(r.usable_mb)+' MB usable')
+        :'no launch history yet: suggested 1';
+      toast('Suggested models max: '+r.suggested+' (press Save settings to keep it)','info',5000);
+    }catch(err){toast('Suggestion failed: '+err.message,'err')}
+  });
+  $('#rt-start').addEventListener('click',async()=>{
+    if(rtRunning()&&!await confirmDlg('Restart router','Restart the router? Loaded models are unloaded and in-flight requests are interrupted.','Restart',true))return;
+    const b=$('#rt-start');b.disabled=true;
+    try{await withConflictRetry(()=>post('/api/router/start',{}));toast('Router starting…','ok')}
+    catch(err){if(!err.cancelled)toast('Router start failed: '+err.message,'err',12000)}
+    b.disabled=false;pollStatus(true);rtLoad();
+  });
+  $('#rt-preview').addEventListener('click',async()=>{
+    const box=$('#rt-ini');
+    if(!box.classList.contains('hide')){box.classList.add('hide');return}
+    try{await rtPreset();box.textContent=RT.ini;box.classList.remove('hide')}
+    catch(err){toast('Preview failed: '+err.message,'err')}
+  });
+  $('#rt-copy').addEventListener('click',async()=>{
+    try{if(!RT.ini)await rtPreset();copy(RT.ini,'Preset INI')}catch(err){toast('Copy failed: '+err.message,'err')}
+  });
+  $('#rt-write').addEventListener('click',async()=>{
+    try{const r=await post('/api/router/preset',{});RT.ini=r.ini||RT.ini;toast('Wrote '+r.path,'ok')}
+    catch(err){toast('Write failed: '+err.message,'err')}
+  });
+  $('#rt-models').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-rt-act]');if(!b)return;
+    const id=b.closest('.rt-row').dataset.id,act=b.dataset.rtAct;
+    b.disabled=true;
+    try{
+      if(act==='select'){await post('/api/router/select',{model:id});toast('Chat now routes to '+id,'ok')}
+      else{const r=await post('/api/router/'+act,{model:id});toast((act==='load'?'Loaded ':'Unloaded ')+r.model,'ok')}
+    }catch(err){toast('Router '+act+' failed: '+err.message,'err',12000)}
+    b.disabled=false;rtLoad();pollStatus(true);
+  });
+  rtLoad();
+  RT.timer=setInterval(()=>{
+    if(document.hidden)return;
+    const onTab=(typeof tab!=='undefined'&&tab==='server');
+    if(!onTab&&!rtRunning()&&(RT.tick++%10))return;     // idle: check every 30s
+    if(RT.es&&(RT.tick++%5))return;                        // live via SSE: light refresh only
+    poll('router',rtLoad);
+  },3000);
+}
+/* ==== end feature:router ==== */
+
 /* ============================== boot ============================== */
 setTab(localStorage.getItem('ic.tab')||'models');
 loadModels().then(()=>{pollStatus(true);pollTelemetry();}).catch(e=>toast('Panel load failed: '+e.message,'err'));
@@ -12434,6 +12615,7 @@ loadChatList();
 (async()=>{const s=localStorage.getItem('ic.cid');
   if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
 refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
+rtInit();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
 </script>
 </body></html>"""
