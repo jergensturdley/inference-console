@@ -101,6 +101,29 @@ enabled). A host with an `rpc_endpoint` (a ggml `rpc-server`, `host:port`)
 adds an experimental `--rpc` option to the llama.cpp launch dialog; it is off
 unless ticked per launch, and usually slower than local over a LAN.
 
+## Image generation (ComfyUI)
+
+The Images tab (`image_gen.py`) runs workflows on one or more ComfyUI servers,
+local or on the LAN/tailnet. Build the workflow in ComfyUI; the panel lists
+the workflows saved there (plus any imported into the panel) and turns each
+one into a plain form: prompts, input images, seed, size, steps and batch up
+front, models, sampler and every other widget behind expanders. Generate
+queues 1-8 runs (fresh or incrementing seeds; seeds that share a value, such
+as both passes of a hires fix, stay linked), polls the job and shows the
+outputs, proxied through the panel so the browser never talks to ComfyUI
+directly. Cancel drops pending jobs and interrupts the running one, Free VRAM
+calls ComfyUI's `/free`, and Open in ComfyUI links to the server's own editor
+for anything the form cannot do. A result that is one flat colour is flagged
+(usually a NaN/precision failure in the model).
+
+Saved UI-format workflows are converted to API prompts with the server's
+`/object_info` (muted and bypassed nodes, reroutes, legacy primitive nodes and
+widgets converted to inputs are handled). Workflows that use subgraphs, or
+custom nodes the converter cannot map, can be exported from ComfyUI with
+Workflow > Export (API) and imported as-is. Servers live under
+`image_gen.hosts` in `config.json`; imported workflows under
+`~/.local/share/inference-console/image_workflows/`.
+
 ## Router mode
 
 The llama.cpp tab has a router mode card (`router_mode.py`): `llama-server`
@@ -271,6 +294,7 @@ agent_memory.py                   agent presets, checkpoints, persistent memory
 thermal_guard.py                  graduated GPU thermal & VRAM guard
 proxy.py                          stable /v1 proxy and request inspector
 remote_engines.py                 remote llama-server hosts and --rpc
+image_gen.py                      ComfyUI image generation (Images tab)
 router_mode.py                    llama.cpp router mode (--models-preset)
 launch_knobs.py                   advanced launch knobs, slots, config export
 lastgood.py                       last-good configs, A/B, regression check
