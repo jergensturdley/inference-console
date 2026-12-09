@@ -18,6 +18,8 @@ from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Red
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+import launch_knobs
+
 HOME = Path.home()
 APP_DIR = HOME / ".local/share/inference-console"
 CONFIG_PATH = HOME / ".config/inference-console/config.json"
@@ -1304,7 +1306,7 @@ class ServerManager:
                    draft: str = "", draft_max: int = 16, draft_min: int = 0,
                    ot: str = "", tensor_split: str = "", tbatch: int | None = None,
                    keep: int | None = None, jinja: str = "on",
-                   port: int | None = None, host: str | None = None):
+                   port: int | None = None, host: str | None = None, knobs: dict | None = None):
         mp = Path(model)
         meta = next((m for m in scan_models()["models"] if m["path"] == model), None)
         igpu = preset.startswith("igpu")
@@ -1408,6 +1410,8 @@ class ServerManager:
             raise HTTPException(400, "vision preset needs an mmproj file next to the model")
         if mm:
             args += ["--mmproj", mm]
+        args += launch_knobs.extra_args({"draft": draft, "knobs": knobs or {}},
+                                        launch_knobs.knob_caps(binary, caps))
         if extra_args:
             args += extra_args.split()
         if port is not None:
@@ -1418,7 +1422,8 @@ class ServerManager:
     def start(self, model, preset="auto", extra_args="", ctx=None, ngl=None, threads=None,
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
-              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True):
+              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True,
+              knobs=None):
         if preset not in ("cpu-only",) and not str(preset).startswith("igpu"):
             busy = _gpu_busy("llama")
             if busy:
@@ -1443,7 +1448,7 @@ class ServerManager:
             fa=fa, ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch,
             ncmoe=ncmoe, mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
             draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
-            jinja=jinja, port=port,
+            jinja=jinja, port=port, knobs=knobs,
         )
         if save_profile:
             profs = _read_json(LAUNCH_PROFILES_PATH, {})
@@ -1454,7 +1459,7 @@ class ServerManager:
                 "mlock": mlock, "no_mmap": no_mmap, "extra_args": extra_args,
                 "draft": draft, "draft_max": draft_max, "draft_min": draft_min,
                 "ot": ot, "tensor_split": tensor_split, "tbatch": tbatch, "keep": keep,
-                "jinja": jinja,
+                "jinja": jinja, "knobs": knobs or {},
                 "updated_at": time.time(),
             }
             _write_json(LAUNCH_PROFILES_PATH, profs)
@@ -1486,7 +1491,7 @@ class ServerManager:
             "batch": batch, "ubatch": ubatch, "ncmoe": ncmoe, "mlock": mlock,
             "no_mmap": no_mmap, "draft": draft, "draft_max": draft_max,
             "draft_min": draft_min, "ot": ot, "tensor_split": tensor_split,
-            "tbatch": tbatch, "keep": keep, "jinja": jinja,
+            "tbatch": tbatch, "keep": keep, "jinja": jinja, "knobs": knobs or {},
         }
         self.info = {"pid": self.proc.pid, "port": port, "alias": mp.stem, "model": model,
                      "preset": resolved_preset, "ctx": eff_ctx, "host": eff_host,
@@ -1511,7 +1516,7 @@ class ServerManager:
             opts = {k: saved[k] for k in (
                 "preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv",
                 "parallel", "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft",
-                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja",
+                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs",
             ) if k in saved}
             if "preset" not in opts and st.get("preset") and st["preset"] != "external":
                 opts["preset"] = st["preset"]
@@ -3809,6 +3814,7 @@ class FitQueryBody(BaseModel):
     keep: int | None = None
     jinja: str = "on"
     extra_args: str = ""
+    knobs: dict = {}
 
 @app.post("/api/models/fit")
 def api_model_fit(b: FitQueryBody):
@@ -3827,7 +3833,7 @@ def api_model_fit(b: FitQueryBody):
             ncmoe=b.ncmoe, mlock=b.mlock, no_mmap=b.no_mmap,
             draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
             ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
-            jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830),
+            jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830), knobs=b.knobs,
         )
         cmd = _redact_cmd(shlex.join(args))
     except HTTPException as e:
@@ -5650,6 +5656,7 @@ class StartBody(BaseModel):
     keep: int | None = None
     jinja: str = "on"
     save_profile: bool = True
+    knobs: dict = {}
 
 @app.post("/api/server/start")
 def api_start(b: StartBody):
@@ -5660,7 +5667,7 @@ def api_start(b: StartBody):
         ncmoe=b.ncmoe, mlock=b.mlock, no_mmap=b.no_mmap,
         draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
         ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
-        jinja=b.jinja, save_profile=b.save_profile,
+        jinja=b.jinja, save_profile=b.save_profile, knobs=b.knobs,
     )
 
 @app.post("/api/server/stop")
@@ -6615,6 +6622,20 @@ async def api_chat(req: Request):
         finally:
             await client.aclose()
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+# ---------------------------------------------------------------- launch knobs (F1)
+def _lk_build_args(model: str, opts: dict, port):
+    allowed = set(StartBody.model_fields) - {"model", "save_profile"}
+    args, _, _ = MGR.build_args(model, port=port, **{k: v for k, v in opts.items() if k in allowed})
+    return args
+
+launch_knobs.init(
+    app_dir=APP_DIR, status=lambda: _cached_mgr_status(), atomic_write=_atomic_write,
+    launch_opts=lambda: (MGR.info or {}).get("launch_opts") or {}, build_args=_lk_build_args,
+    default_port=lambda: int(CFG.get("port_base", 8830) or 8830),
+    server_binary=lambda: CFG.get("server_binary", BIN),
+)
+app.include_router(launch_knobs.router)
 
 # ---------------------------------------------------------------- UI
 @app.get("/", response_class=HTMLResponse)
@@ -8852,6 +8873,74 @@ kbd {
         <input id="ld-extra" type="text" placeholder="e.g. --temp 0.6 --cache-reuse 256">
       </div>
     </div>
+
+    <!-- ==== feature:launch-knobs ==== -->
+    <details class="card sub" id="lk-adv" style="margin-top:12px">
+      <summary style="cursor:pointer;font-weight:650;font-size:12.5px">Advanced: speculation, reasoning, cache, misc <span class="tag mut" id="lk-count"></span></summary>
+      <div class="kvs" id="lk-notes" style="margin:8px 0"></div>
+      <div class="form-grid">
+        <div class="field"><label>Speculation type (--spec-type)</label>
+          <select id="lk-spec_type" data-lk="spec_type"><option value="">auto (draft-simple with a draft model)</option></select></div>
+        <div class="field"><label>Draft devices (-devd)</label>
+          <input id="lk-device_draft" data-lk="device_draft" type="text" placeholder="e.g. ROCm0, Vulkan1, none"></div>
+        <div class="field"><label>Draft GPU layers (-ngld)</label>
+          <input id="lk-gpu_layers_draft" data-lk="gpu_layers_draft" type="text" placeholder="auto / all / N"></div>
+        <div class="field"><label>Draft MoE CPU layers (--n-cpu-moe-draft)</label>
+          <input id="lk-n_cpu_moe_draft" data-lk="n_cpu_moe_draft" type="number" min="0" max="256" placeholder="off"></div>
+        <div class="field"><label>Draft KV K / V (-ctkd / -ctvd)</label>
+          <div style="display:flex;gap:6px">
+            <select id="lk-ctk_draft" data-lk="ctk_draft" style="width:50%"><option value="">K: default</option></select>
+            <select id="lk-ctv_draft" data-lk="ctv_draft" style="width:50%"><option value="">V: default</option></select>
+          </div></div>
+        <div class="field"><label>Reasoning (--reasoning)</label>
+          <select id="lk-reasoning" data-lk="reasoning"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning format (--reasoning-format)</label>
+          <select id="lk-reasoning_format" data-lk="reasoning_format"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning effort (--reasoning-effort)</label>
+          <select id="lk-reasoning_effort" data-lk="reasoning_effort"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning budget tokens (-1 = unlimited)</label>
+          <input id="lk-reasoning_budget" data-lk="reasoning_budget" type="number" min="-1" placeholder="default"></div>
+        <div class="field"><label>Budget-exhausted message</label>
+          <input id="lk-reasoning_budget_message" data-lk="reasoning_budget_message" type="text" placeholder="--reasoning-budget-message"></div>
+        <div class="field"><label>Built-in chat template (--chat-template)</label>
+          <select id="lk-chat_template" data-lk="chat_template"><option value="">from model metadata</option></select></div>
+        <div class="field"><label>Template file (--chat-template-file)</label>
+          <input id="lk-chat_template_file" data-lk="chat_template_file" type="text" placeholder="/path/to/template.jinja"></div>
+        <div class="field"><label>Server built-in tools (--tools, comma list or all)</label>
+          <input id="lk-tools" data-lk="tools" type="text" list="lk-toollist" placeholder="off"><datalist id="lk-toollist"></datalist></div>
+        <div class="field"><label>Cache reuse chunk (--cache-reuse)</label>
+          <input id="lk-cache_reuse" data-lk="cache_reuse" type="number" min="0" placeholder="0 = off"></div>
+        <div class="field"><label>Prompt cache RAM MiB (--cache-ram, -1 = no limit)</label>
+          <input id="lk-cache_ram" data-lk="cache_ram" type="number" min="-1" placeholder="default 8192"></div>
+        <div class="field"><label>Context checkpoints per slot (--ctx-checkpoints)</label>
+          <input id="lk-ctx_checkpoints" data-lk="ctx_checkpoints" type="number" min="0" placeholder="default 32"></div>
+        <div class="field"><label>Unified KV (--kv-unified)</label>
+          <select id="lk-kv_unified" data-lk="kv_unified"><option value="">default</option><option value="on">on</option><option value="off">off</option></select></div>
+        <div class="field"><label>Slot save path (--slot-save-path, off = disable)</label>
+          <input id="lk-slot_save_path" data-lk="slot_save_path" type="text" placeholder="default: panel slots dir"></div>
+        <div class="field"><label>Sleep when idle, seconds (--sleep-idle-seconds)</label>
+          <input id="lk-sleep_idle_seconds" data-lk="sleep_idle_seconds" type="number" min="1" placeholder="off (panel idle-unload kills instead)"></div>
+        <div class="field"><label>Fit margin MiB per device (--fit-target)</label>
+          <input id="lk-fit_target" data-lk="fit_target" type="text" placeholder="e.g. 1024 or 1024,512"></div>
+        <div class="field"><label>Fit minimum ctx (--fit-ctx)</label>
+          <input id="lk-fit_ctx" data-lk="fit_ctx" type="number" min="0" placeholder="default 4096"></div>
+        <div class="field"><label>Toggles</label>
+          <div style="display:flex;gap:12px;padding-top:5px;flex-wrap:wrap">
+            <label class="switch"><input type="checkbox" id="lk-swa_full" data-lk="swa_full"><span class="track"></span><span class="hint">swa-full</span></label>
+            <label class="switch"><input type="checkbox" id="lk-no_kv_offload" data-lk="no_kv_offload"><span class="track"></span><span class="hint">no-kv-offload</span></label>
+            <label class="switch"><input type="checkbox" id="lk-no_webui" data-lk="no_webui"><span class="track"></span><span class="hint">no-webui</span></label>
+          </div></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;align-items:center">
+        <button type="button" class="btn xs" id="lk-tpl-preview" title="POST a sample conversation to the running server's /apply-template">Preview template</button>
+        <span class="hint">Export:</span>
+        <button type="button" class="btn xs" data-lk-export="sh">bash</button>
+        <button type="button" class="btn xs" data-lk-export="systemd">systemd unit</button>
+        <button type="button" class="btn xs" data-lk-export="docker">docker</button>
+        <button type="button" class="btn xs" data-lk-export="ini">preset INI</button>
+      </div>
+    </details>
+    <!-- ==== end feature:launch-knobs ==== -->
 
     <div style="margin-top:12px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
@@ -12309,6 +12398,213 @@ document.addEventListener('keydown',e=>{
   }
   if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?9:Number(e.key)-1;if(TABS[i])setTab(TABS[i]);}
 });
+
+/* ==== feature:launch-knobs ==== */
+// llama.cpp launch knobs (Advanced group in the launch dialog), slot save/restore, template
+// preview and config export. Backend: launch_knobs.py (/api/launch-knobs/*).
+let LK_CAPS=null,LK_TIMER=null,LK_SEQ=0;
+async function lkLoadCaps(){
+  if(LK_CAPS)return LK_CAPS;
+  try{LK_CAPS=await api('/api/launch-knobs/caps')}catch(e){LK_CAPS={supported:{},spec_types:[],chat_templates:[],tools:[]}}
+  const opts=(sel,vals,keep)=>{const el=$(sel);if(!el)return;const first=el.options[0]?el.options[0].outerHTML:'';
+    el.innerHTML=(keep?first:'')+(vals||[]).map(v=>'<option value="'+esc(v)+'">'+esc(v)+'</option>').join('')};
+  opts('#lk-spec_type',(LK_CAPS.spec_types||[]).filter(v=>v!=='none').concat((LK_CAPS.spec_types||[]).includes('none')?['none']:[]),true);
+  opts('#lk-ctk_draft',LK_CAPS.draft_kv_types,true);opts('#lk-ctv_draft',LK_CAPS.draft_kv_types,true);
+  opts('#lk-reasoning',LK_CAPS.reasoning,true);opts('#lk-reasoning_format',LK_CAPS.reasoning_formats,true);
+  opts('#lk-reasoning_effort',LK_CAPS.reasoning_efforts,true);opts('#lk-chat_template',LK_CAPS.chat_templates,true);
+  $('#lk-toollist').innerHTML=['all'].concat(LK_CAPS.tools||[]).map(v=>'<option value="'+esc(v)+'">').join('');
+  const sup=LK_CAPS.supported||{};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    const ok=sup[el.dataset.lk]!==false;el.disabled=!ok;
+    const f=el.closest('.field');if(f&&el.type!=='checkbox')f.title=ok?'':'not supported by this llama-server build';
+    if(el.type==='checkbox'){const l=el.closest('label');if(l){l.title=ok?'':'not supported by this llama-server build';l.style.opacity=ok?'':'.45'}}
+  });
+  return LK_CAPS;
+}
+function lkCollect(){
+  const k={};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    if(el.disabled)return;
+    if(el.type==='checkbox'){if(el.checked)k[el.dataset.lk]=true;return}
+    const v=String(el.value||'').trim();if(v==='')return;
+    k[el.dataset.lk]=el.type==='number'?Number(v):v;
+  });
+  return k;
+}
+function lkApply(k){
+  k=k||{};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    const v=k[el.dataset.lk];
+    if(el.type==='checkbox')el.checked=!!v;
+    else{
+      if(el.tagName==='SELECT'&&v!=null&&v!==''&&![...el.options].some(o=>o.value===String(v)))
+        el.insertAdjacentHTML('beforeend','<option value="'+esc(v)+'">'+esc(v)+'</option>');
+      el.value=v==null?'':String(v);
+    }
+  });
+  const n=Object.keys(lkCollect()).length;$('#lk-count').textContent=n?n+' set':'';
+}
+const _lkGetForm=getLaunchForm;
+getLaunchForm=function(){const f=_lkGetForm();f.knobs=lkCollect();return f};
+const _lkApplyForm=applyLaunchForm;
+applyLaunchForm=function(p){_lkApplyForm(p);lkApply((p&&p.knobs)||{});lkLoadCaps().then(()=>{lkApply((p&&p.knobs)||{});lkSched()})};
+function lkSched(){if(LK_TIMER)clearTimeout(LK_TIMER);LK_TIMER=setTimeout(lkCheck,250)}
+async function lkCheck(){
+  if(!LD_MODEL)return;
+  const f=getLaunchForm(),seq=++LK_SEQ;
+  $('#lk-count').textContent=Object.keys(f.knobs).length?Object.keys(f.knobs).length+' set':'';
+  try{
+    const r=await post('/api/launch-knobs/preview',{model:f.model,draft:f.draft,knobs:f.knobs});
+    if(seq!==LK_SEQ)return;
+    const out=[];
+    if(r.error)out.push('<span class="tag err">'+esc(r.error)+'</span>');
+    (r.warnings||[]).forEach(w=>out.push('<span class="tag warn">'+esc(w)+'</span>'));
+    const pk=(r.propose&&r.propose.knobs)||{};
+    const pend=Object.keys(pk).filter(k=>String(f.knobs[k]||'')!==String(pk[k]));
+    if(pend.length){
+      (r.propose.notes||[]).forEach(n=>out.push('<span class="tag acc">Suggested: '+esc(n)+'</span>'));
+      out.push('<button type="button" class="btn xs" id="lk-apply-prop" data-prop="'+esc(JSON.stringify(pk))+'">Apply suggestion</button>');
+    }
+    $('#lk-notes').innerHTML=out.join('');
+  }catch(e){if(seq===LK_SEQ)$('#lk-notes').innerHTML='<span class="tag err">'+esc(e.message)+'</span>'}
+}
+$('#lk-adv').addEventListener('input',lkSched);
+$('#lk-adv').addEventListener('toggle',()=>{if($('#lk-adv').open){lkLoadCaps();lkSched()}});
+$('#lk-notes').addEventListener('click',e=>{
+  const b=e.target.closest('#lk-apply-prop');if(!b)return;
+  let pk={};try{pk=JSON.parse(b.dataset.prop)}catch(_){}
+  lkApply(Object.assign(lkCollect(),pk));schedLaunchPreview();lkSched();
+});
+function lkDialog(){
+  let d=$('#lkdlg');if(d)return d;
+  document.body.insertAdjacentHTML('beforeend',
+    '<dialog id="lkdlg" closedby="any" style="max-width:min(820px,96vw);width:820px">'
+    +'<div class="dlg-hd"><div><div class="dlg-eyebrow">llama.cpp</div><h2 id="lkdlg-title">Export</h2></div>'
+    +'<button class="icon" data-close="lkdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>'
+    +'<div class="dlg-bd"><div class="kvs" id="lkdlg-opts" style="margin-bottom:8px"></div>'
+    +'<pre class="cmdbox" id="lkdlg-text" style="white-space:pre-wrap;max-height:60vh;overflow:auto"></pre></div>'
+    +'<div class="dlg-ft"><button type="button" class="btn" id="lkdlg-copy">Copy</button>'
+    +'<button type="button" class="btn" id="lkdlg-dl">Download</button>'
+    +'<button type="button" class="btn primary" data-close="lkdlg">Close</button></div></dialog>');
+  d=$('#lkdlg');
+  $('#lkdlg-copy').addEventListener('click',()=>copy($('#lkdlg-text').textContent,$('#lkdlg-title').textContent));
+  $('#lkdlg-dl').addEventListener('click',()=>{
+    const fn=d.dataset.filename||'export.txt';
+    const url=URL.createObjectURL(new Blob([$('#lkdlg-text').textContent],{type:'text/plain'}));
+    const a=document.createElement('a');a.href=url;a.download=fn;document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+  });
+  return d;
+}
+function lkShow(title,text,filename,optsHtml){
+  const d=lkDialog();
+  $('#lkdlg-title').textContent=title;$('#lkdlg-text').textContent=text||'';
+  $('#lkdlg-opts').innerHTML=optsHtml||'';d.dataset.filename=filename||'';
+  $('#lkdlg-dl').classList.toggle('hide',!filename);
+  if(!d.open)d.showModal();
+}
+const LK_FMT={sh:'bash script',systemd:'systemd --user unit',docker:'docker run',ini:'--models-preset INI section'};
+async function lkExport(fmt,source,backend){
+  backend=backend||localStorage.getItem('ic.lk.backend')||'rocm';
+  const body={format:fmt,source:source,backend:backend};
+  if(source==='form'){if(!LD_MODEL)return;body.form=getLaunchForm()}
+  try{
+    const r=await post('/api/launch-knobs/export',body);
+    const opts=fmt==='docker'?'<span class="hint">Image:</span> <select id="lk-backend"><option value="rocm">server-rocm</option><option value="vulkan">server-vulkan</option></select>':'';
+    lkShow('Export: '+LK_FMT[fmt],r.text,r.filename,opts);
+    const sel=$('#lk-backend');
+    if(sel){sel.value=backend;sel.onchange=()=>{localStorage.setItem('ic.lk.backend',sel.value);lkExport(fmt,source,sel.value)}}
+  }catch(e){toast('Export failed: '+e.message,'err')}
+}
+$$('#lk-adv [data-lk-export]').forEach(b=>b.addEventListener('click',()=>lkExport(b.dataset.lkExport,'form')));
+async function lkPreviewTemplate(){
+  try{
+    const r=await post('/api/launch-knobs/apply-template',{});
+    lkShow('Chat template preview (running server)',r.prompt||'(empty prompt)','',
+      '<span class="hint">Rendered by the running server for a sample 4-turn conversation; relaunch to see template changes.</span>');
+  }catch(e){toast('Template preview failed: '+e.message,'err')}
+}
+$('#lk-tpl-preview').addEventListener('click',lkPreviewTemplate);
+/* ---- llama.cpp tab: speculation/cache stats, slots and slot library ---- */
+(function lkSlotsCard(){
+  const grid=$('#t-server .grid4');if(!grid)return;
+  grid.insertAdjacentHTML('afterend',
+    '<div class="card" id="lk-slots-card"><div class="hd"><h2>Slots, cache &amp; export</h2><div class="meta">'
+    +'<span class="tag mut" id="lk-spec-tag" title="Draft tokens accepted / drafted (from /metrics)">spec: n/a</span>'
+    +'<a class="btn xs hide" id="lk-webui" target="_blank" rel="noopener">Built-in web UI</a>'
+    +'<button class="btn xs" id="lk-tpl-run">Preview template</button>'
+    +'<select id="lk-run-export" aria-label="Export running config"><option value="">Export…</option>'
+    +'<option value="sh">bash script</option><option value="systemd">systemd unit</option>'
+    +'<option value="docker">docker run</option><option value="ini">preset INI</option></select>'
+    +'<button class="btn xs" id="lk-slots-refresh">Refresh</button></div></div>'
+    +'<div class="kvs" style="margin-bottom:8px"><span class="hint">Slot file name</span>'
+    +'<input id="lk-slot-name" type="text" placeholder="e.g. repo-context" style="max-width:220px"></div>'
+    +'<div id="lk-slots"><span class="hint">Start a llama.cpp server to manage its slots.</span></div>'
+    +'<div class="hd" style="margin-top:10px"><h2 style="font-size:13px">Saved slot library</h2></div>'
+    +'<div id="lk-lib"></div></div>');
+  $('#lk-slots-refresh').addEventListener('click',()=>lkLoadSlots(true));
+  $('#lk-tpl-run').addEventListener('click',lkPreviewTemplate);
+  $('#lk-run-export').addEventListener('change',e=>{const v=e.target.value;e.target.value='';if(v)lkExport(v,'running')});
+  $('#lk-slots-card').addEventListener('click',lkSlotClick);
+  setInterval(()=>{if(tab==='server'&&!document.hidden)poll('lkslots',()=>lkLoadSlots(false))},6000);
+})();
+const lkSize=b=>b>=1073741824?(b/1073741824).toFixed(2)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':Math.round((b||0)/1024)+' KB';
+let LK_SLOTS=null;
+async function lkLoadSlots(loud){
+  let st;
+  try{st=await api('/api/launch-knobs/stats')}catch(e){if(loud)toast(e.message,'err');return}
+  const tag=$('#lk-spec-tag'),wl=$('#lk-webui');
+  if(!st.running){$('#lk-slots').innerHTML='<span class="hint">Start a llama.cpp server to manage its slots.</span>';
+    tag.textContent='spec: n/a';wl.classList.add('hide');lkRenderLib([],null);return}
+  const sp=st.spec||{};
+  tag.textContent=sp.accept_rate!=null?'spec accept '+sp.accept_rate+'% ('+n0(sp.accepted_tokens)+'/'+n0(sp.draft_tokens)+')':'spec: none yet';
+  tag.className='tag '+(sp.accept_rate==null?'mut':sp.accept_rate>=60?'ok':sp.accept_rate>=35?'warn':'err');
+  wl.classList.toggle('hide',!st.webui);wl.href=location.protocol+'//'+location.hostname+':'+st.port+'/';
+  try{LK_SLOTS=await api('/api/launch-knobs/slots')}catch(e){if(loud)toast(e.message,'err');return}
+  const d=LK_SLOTS,canSave=!!d.slot_dir;
+  const mine=(d.library||[]).filter(x=>x.model===d.model);
+  const restoreOpts=mine.map(x=>'<option value="'+esc(x.file)+'">'+esc(x.name)+'</option>').join('');
+  $('#lk-slots').innerHTML=(canSave?'':'<p class="hint">This server has no --slot-save-path; set one under Advanced &gt; Cache and relaunch to save or restore.</p>')
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Slot</th><th>State</th><th>ctx</th><th></th></tr></thead><tbody>'
+    +(d.slots||[]).map(s=>'<tr><td>#'+esc(s.id)+'</td><td>'+(s.busy?'<span class="tag warn">busy</span>':'<span class="tag mut">idle</span>')+'</td><td>'+n0(s.n_ctx)+'</td><td style="text-align:right;white-space:nowrap">'
+      +'<button class="btn xs" data-lk-slot="save" data-id="'+esc(s.id)+'"'+(canSave?'':' disabled')+'>Save</button> '
+      +'<select data-lk-restore-sel="'+esc(s.id)+'"'+(canSave&&mine.length?'':' disabled')+'>'+(restoreOpts||'<option value="">nothing saved for this model</option>')+'</select> '
+      +'<button class="btn xs" data-lk-slot="restore" data-id="'+esc(s.id)+'"'+(canSave&&mine.length?'':' disabled')+'>Restore</button> '
+      +'<button class="btn xs danger" data-lk-slot="erase" data-id="'+esc(s.id)+'">Erase</button></td></tr>').join('')
+    +'</tbody></table></div>';
+  lkRenderLib(d.library||[],d.model);
+}
+function lkRenderLib(items,model){
+  $('#lk-lib').innerHTML=items.length?'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Model</th><th>Tokens</th><th>Size</th><th>Saved</th><th></th></tr></thead><tbody>'
+    +items.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(String(x.model||'').split('/').pop())+(model&&x.model!==model?' <span class="tag mut">other model</span>':'')+'</td><td>'+n0(x.n_tokens)+'</td><td>'+lkSize(x.size)
+      +'</td><td>'+esc(new Date((x.date||0)*1000).toLocaleString())+'</td><td style="text-align:right"><button class="btn xs danger" data-lk-del="'+esc(x.file)+'">Delete</button></td></tr>').join('')
+    +'</tbody></table></div>':'<span class="hint">No saved slots yet.</span>';
+}
+async function lkSlotClick(e){
+  const del=e.target.closest('[data-lk-del]');
+  if(del){
+    if(!await confirmDlg('Delete saved slot','Delete <b>'+esc(del.dataset.lkDel)+'</b> from disk?','Delete',true))return;
+    try{await api('/api/launch-knobs/slots/library/'+encodeURIComponent(del.dataset.lkDel),{method:'DELETE'});lkLoadSlots(true)}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    return;
+  }
+  const b=e.target.closest('[data-lk-slot]');if(!b)return;
+  const id=b.dataset.id,act=b.dataset.lkSlot;let filename='';
+  if(act==='save'){
+    filename=($('#lk-slot-name').value||'').trim()||('slot'+id+'-'+new Date().toISOString().slice(0,16).replace(/[:T]/g,'-'));
+  }else if(act==='restore'){
+    const sel=$('[data-lk-restore-sel="'+id+'"]');filename=sel?sel.value:'';
+    if(!filename)return;
+  }else if(!await confirmDlg('Erase slot','Erase the KV cache of slot #'+esc(id)+'?','Erase',true))return;
+  b.disabled=true;
+  try{
+    const r=await post('/api/launch-knobs/slots/'+encodeURIComponent(id),{action:act,filename:filename});
+    toast(act==='save'?'Saved slot #'+id+' ('+n0(r.n_saved)+' tokens)':act==='restore'?'Restored '+n0(r.n_restored)+' tokens into slot #'+id:'Erased slot #'+id,'ok');
+    lkLoadSlots(false);
+  }catch(err){toast('Slot '+act+' failed: '+err.message,'err')}
+  finally{b.disabled=false}
+}
+/* ==== end feature:launch-knobs ==== */
 
 /* ============================== boot ============================== */
 setTab(localStorage.getItem('ic.tab')||'models');
