@@ -1,7 +1,34 @@
-venv/
-bin/
+# The install dir doubles as the app data dir (~/.local/share/inference-console),
+# so runtime state lands next to the code. Rules are anchored to the root so the
+# same names deeper in the tree (fixtures, docs) are not silently ignored.
+
+# Python
 __pycache__/
-chats/
-*.json
+.pytest_cache/
+/venv/
+/.venv/
+
+# Runtime state written by the panel
+/*.json
+/*.log
+/*.out
+/agent/
+/chats/
+/slots/
+/evals/tasks.json
+/evals/results.json
+/evals/work/
+/.requirements.installed
+
+# Engine builds the setup installer drops in the app dir
+/bin/
+/llama-b*/
+/prism-b*/
+
+# Hand-made backups (panel.py.bak, panel.py.bak.pre-x, *.bak-<ts>)
+*.bak
 *.bak.*
-*.log
+*.bak-*
+
+# OS
+.DS_Store
