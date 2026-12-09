@@ -46,6 +46,9 @@ FILE_BLOCK = re.compile(r"<<<FILE\s+([^\n>]+?)>>>[ \t]*\n(.*?)\n?<<<END>>>", re.
 EDIT_BLOCK = re.compile(r"<<<EDIT\s+([^\n>]+?)>>>[ \t]*\n(.*?)\n?<<<END>>>", re.S)
 EDIT_SPLIT = re.compile(r"<<<<<<<\s*OLD[ \t]*\n(.*?)\n?=======[ \t]*\n(.*?)\n?>>>>>>>\s*NEW", re.S)
 READ_DIRECTIVE = re.compile(r"<<<READ\s+([^\n>]+?)>>>")
+# The give-up sentinel counts only as a line of its own, never inside code or prose
+# ("raise GIVE_UP_ERROR", "don't GIVE_UP yet").
+GIVE_UP = re.compile(r"^[ \t*_`]*GIVE_UP[ \t*_`.!]*$", re.M)
 
 DEFAULT_TEST_PATHS = ("tests/", "test/", "__tests__/", "spec/")
 MAX_TREE_ENTRIES = 220
@@ -188,6 +191,7 @@ class EvalBench:
         self.verifier_timeout = int(verifier_timeout)
         self._log = log
         self._lock = threading.Lock()
+        self._results_lock = threading.Lock()
         self._progress = {"running": False, "task": "", "stage": "", "turn": 0,
                           "lines": [], "started": 0, "run_id": ""}
 
@@ -210,19 +214,47 @@ class EvalBench:
 
     def results(self) -> list[dict]:
         try:
-            return json.loads(self.results_path.read_text())
-        except Exception:
+            raw = self.results_path.read_text()
+        except FileNotFoundError:
             return []
+        except (OSError, UnicodeError):
+            return []
+        try:
+            rows = json.loads(raw)
+        except ValueError:
+            self._quarantine_results()
+            return []
+        return rows if isinstance(rows, list) else []
+
+    def _quarantine_results(self):
+        """Move an unparseable results file aside so the next save doesn't wipe it."""
+        dest = self.results_path.with_name(
+            f"{self.results_path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
+        try:
+            os.replace(self.results_path, dest)
+            self._note(f"results file was corrupt; moved to {dest.name}")
+        except OSError:
+            pass
+
+    def _write_results(self, rows: list):
+        """tmp + fsync + rename, so a crash mid-write never leaves half a JSON file."""
+        self.results_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.results_path.with_name(f".{self.results_path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w") as f:
+            f.write(json.dumps(rows, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.results_path)
 
     def _save_result(self, row: dict):
-        rows = self.results()
-        rows.insert(0, row)
-        self.results_path.parent.mkdir(parents=True, exist_ok=True)
-        self.results_path.write_text(json.dumps(rows[:200], indent=1))
+        with self._results_lock:
+            rows = self.results()
+            rows.insert(0, row)
+            self._write_results(rows[:200])
 
     def clear_results(self):
-        self.results_path.parent.mkdir(parents=True, exist_ok=True)
-        self.results_path.write_text("[]")
+        with self._results_lock:
+            self._write_results([])
 
     # ---------------------------------------------------------------- progress
     def progress(self) -> dict:
@@ -482,7 +514,7 @@ class EvalBench:
                 self._note(f"turn {turn}: asking {model or 'the active model'}")
                 reply = self.chat(msgs, max_tokens) or ""
                 row["transcript"].append({"turn": turn, "reply": _tail(reply, 6000)})
-                if "GIVE_UP" in reply:
+                if GIVE_UP.search(reply) and not (FILE_BLOCK.search(reply) or EDIT_BLOCK.search(reply)):
                     self._note("model gave up")
                     break
                 reads = READ_DIRECTIVE.findall(reply)

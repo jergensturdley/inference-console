@@ -210,5 +210,69 @@ class SubdirTest(Base):
                 b._target(repo, task, rel)
 
 
+# ------------------------------------------------------------------ item 6: results file
+class ResultsFileTest(Base):
+    def test_corrupt_results_are_quarantined_not_overwritten(self):
+        self.results.write_text('[{"id": "old", "passed": true}, {"trunc')
+        b = self.bench(chat=lambda m, t: GOOD_FIX)
+        self.assertEqual(b.results(), [])
+        quarantined = list(self.tmp.glob("results.json.corrupt-*"))
+        self.assertEqual(len(quarantined), 1)
+        self.assertIn('"old"', quarantined[0].read_text())
+        b.run("calc-add")
+        self.assertEqual(len(b.results()), 1)
+
+    def test_save_is_atomic_via_replace(self):
+        b = self.bench()
+        calls = []
+        orig = os.replace
+
+        def spy(src, dst):
+            calls.append((str(src), str(dst)))
+            return orig(src, dst)
+
+        eval_bench.os.replace = spy
+        try:
+            b._save_result({"id": "x"})
+        finally:
+            eval_bench.os.replace = orig
+        self.assertEqual(calls[-1][1], str(self.results))
+        self.assertTrue(calls[-1][0].endswith(".tmp"))
+        self.assertEqual(json.loads(self.results.read_text())[0]["id"], "x")
+        self.assertEqual([p.name for p in self.tmp.glob("*.tmp")], [])
+
+    def test_failed_write_keeps_the_previous_file(self):
+        b = self.bench()
+        b._save_result({"id": "first"})
+        orig = eval_bench.json.dumps
+        eval_bench.json.dumps = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+        try:
+            with self.assertRaises(OSError):
+                b._save_result({"id": "second"})
+        finally:
+            eval_bench.json.dumps = orig
+        self.assertEqual([r["id"] for r in b.results()], ["first"])
+
+
+# ------------------------------------------------------------------ item 7: GIVE_UP
+class GiveUpTest(Base):
+    def test_give_up_alone_ends_the_run(self):
+        for reply in ("GIVE_UP", "  GIVE_UP  \n", "**GIVE_UP**", "I looked.\nGIVE_UP"):
+            row = self.bench(chat=lambda m, t, r=reply: r).run("calc-add")
+            self.assertEqual(row["turns"], 0, reply)
+            self.assertEqual(len(row["transcript"]), 1, reply)
+
+    def test_substring_does_not_end_the_run(self):
+        fix = ("I won't GIVE_UP on this one.\n"
+               "<<<FILE calc.py>>>\nGIVE_UP_CODE = 0\ndef add(a, b):\n    return a + b\n<<<END>>>")
+        row = self.bench(chat=lambda m, t: fix).run("calc-add")
+        self.assertTrue(row["passed"], row)
+
+    def test_sentinel_line_with_a_fix_still_applies_the_fix(self):
+        fix = "GIVE_UP\n" + GOOD_FIX
+        row = self.bench(chat=lambda m, t: fix).run("calc-add")
+        self.assertTrue(row["passed"], row)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
