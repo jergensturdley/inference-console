@@ -299,3 +299,131 @@ def test_no_bare_write_text_left_for_state_or_chats():
     src = Path(panel.__file__).read_text()
     for needle in ("STATE_PATH.write_text(", "f.write_text(json.dumps(c))", ".json\").write_text("):
         assert needle not in src, needle
+
+
+# ------------------------------------------------------------------ 5/6. sessions + login limiter
+class _Req:
+    def __init__(self, ip="10.0.0.5", cookies=None):
+        self.client = type("C", (), {"host": ip})()
+        self.cookies = cookies or {}
+
+
+@pytest.fixture
+def login_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(panel, "SESSIONS_PATH", tmp_path / "sessions.json")
+    monkeypatch.setattr(panel, "_fails", {})
+    monkeypatch.setattr(panel, "_global_fails", panel.deque())
+    monkeypatch.setattr(panel, "_sessions", {})
+    return tmp_path
+
+
+def test_save_sessions_prunes_expired_in_memory_and_is_0600(login_env):
+    panel._sessions.update(live=time.time() + 60, dead=time.time() - 1)
+    panel._save_sessions()
+    assert "dead" not in panel._sessions
+    assert json.loads((login_env / "sessions.json").read_text()).keys() == {"live"}
+    assert _mode(login_env / "sessions.json") == 0o600
+
+
+def test_save_sessions_never_raises(login_env, monkeypatch):
+    def boom(*a, **k):
+        raise ValueError("weird")
+    monkeypatch.setattr(panel, "_atomic_write", boom)
+    panel._sessions["x"] = time.time() + 60
+    panel._save_sessions()  # must swallow non-OSError too
+
+
+def test_save_sessions_concurrent_with_logins(login_env):
+    stop = threading.Event()
+    errs = []
+
+    def writer():
+        i = 0
+        while not stop.is_set():
+            with panel._sess_lock:
+                panel._sessions[f"t{i % 200}"] = time.time() + (60 if i % 3 else -1)
+            i += 1
+            time.sleep(0)
+
+    def saver():
+        try:
+            for _ in range(50):
+                panel._save_sessions()
+        except Exception as e:  # pragma: no cover
+            errs.append(e)
+    tw = threading.Thread(target=writer)
+    tw.start()
+    saver()
+    stop.set()
+    tw.join()
+    assert not errs
+
+
+def test_login_reserves_attempts_before_sudo(login_env, monkeypatch):
+    """Concurrent wrong passwords from one IP must not all reach sudo."""
+    calls = []
+    gate = threading.Event()
+
+    def slow_sudo(pw):
+        calls.append(pw)
+        gate.wait(0.05)
+        return False
+    monkeypatch.setattr(panel, "_sudo_ok", slow_sudo)
+    codes = []
+
+    def attempt():
+        try:
+            panel.api_login(panel.LoginBody(password="bad"), _Req())
+        except HTTPException as e:
+            codes.append(e.status_code)
+    ts = [threading.Thread(target=attempt) for _ in range(20)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(calls) == panel.LOGIN_MAX_PER_IP
+    assert codes.count(401) == panel.LOGIN_MAX_PER_IP
+    assert codes.count(429) == 20 - panel.LOGIN_MAX_PER_IP
+
+
+def test_login_global_cap_across_ips(login_env, monkeypatch):
+    monkeypatch.setattr(panel, "_sudo_ok", lambda pw: False)
+    codes = []
+    for i in range(12):
+        try:
+            panel.api_login(panel.LoginBody(password="bad"), _Req(ip=f"10.0.0.{i}"))
+        except HTTPException as e:
+            codes.append(e.status_code)
+    assert codes.count(401) == panel.LOGIN_MAX_GLOBAL < 10   # below PAM faillock deny=10
+    assert codes.count(429) == 12 - panel.LOGIN_MAX_GLOBAL
+
+
+def test_login_one_sudo_in_flight(login_env, monkeypatch):
+    active, peak = [0], [0]
+    lock = threading.Lock()
+
+    def sudo(pw):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.02)
+        with lock:
+            active[0] -= 1
+        return False
+    monkeypatch.setattr(panel, "_sudo_ok", sudo)
+    ts = [threading.Thread(target=lambda i=i: pytest.raises(HTTPException, panel.api_login,
+                                                              panel.LoginBody(password="x"), _Req(ip=f"1.1.1.{i}")))
+          for i in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert peak[0] == 1
+
+
+def test_login_success_releases_reservation(login_env, monkeypatch):
+    monkeypatch.setattr(panel, "_sudo_ok", lambda pw: pw == "good")
+    for _ in range(3):
+        with pytest.raises(HTTPException):
+            panel.api_login(panel.LoginBody(password="bad"), _Req())
+    r = panel.api_login(panel.LoginBody(password="good"), _Req())
+    assert r.status_code == 200
+    assert len(panel._fails["10.0.0.5"]) == 0
+    assert len(panel._global_fails) == 3     # earlier real failures still count globally
+    assert len(panel._sessions) == 1

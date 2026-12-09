@@ -2512,7 +2512,18 @@ app = FastAPI(title="Inference Console")
 SESSION_COOKIE = "ic_sid"
 SESSION_TTL = 7 * 24 * 3600
 _sessions: dict = {}   # token -> expiry (unix time)
-_fails: dict = {}      # ip -> deque(failure unix times)
+_fails: dict = {}      # ip -> deque(attempt unix times; reserved before sudo runs)
+_sess_lock = threading.Lock()
+# Login limiter. Attempts are reserved under _login_lock *before* sudo runs, so a burst of
+# concurrent requests cannot all pass the check. On top of the per-IP cap, a global cap
+# keeps every client together below PAM faillock's deny=10, and only one sudo check runs
+# at a time.
+_login_lock = threading.Lock()
+_sudo_sem = threading.BoundedSemaphore(1)
+_global_fails: deque = deque()
+LOGIN_WINDOW = 300
+LOGIN_MAX_PER_IP = 5
+LOGIN_MAX_GLOBAL = 8
 
 SESSIONS_PATH = APP_DIR / "sessions.json"
 
@@ -2534,12 +2545,15 @@ def _load_sessions():
 
 def _save_sessions():
     try:
-        tmp = SESSIONS_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({k: v for k, v in _sessions.items() if v > time.time()}))
-        os.chmod(tmp, 0o600)
-        tmp.replace(SESSIONS_PATH)
-    except OSError:
-        pass  # a session mirror that cannot be written must not break sign-in
+        with _sess_lock:
+            now = time.time()
+            for k in [k for k, v in _sessions.items() if v <= now]:
+                _sessions.pop(k, None)
+            snap = dict(_sessions)
+            _atomic_write(SESSIONS_PATH, json.dumps(snap), mode=0o600)
+    except Exception as e:
+        # a session mirror that cannot be written must not break sign-in
+        print(f"sessions: could not persist ({e!r})", flush=True)
 
 _sessions.update(_load_sessions())
 
@@ -2738,17 +2752,39 @@ def login_page(request: Request):
 def api_login(b: LoginBody, request: Request):
     ip = request.client.host if request.client else "?"
     now = time.time()
-    q = _fails.setdefault(ip, deque())
-    while q and now - q[0] > 300:
-        q.popleft()
-    if len(q) >= 5:
-        raise HTTPException(429, "too many attempts; wait 5 minutes")
-    if not _sudo_ok(b.password):
-        q.append(now)
-        raise HTTPException(401, "wrong password")
-    q.clear()
+    with _login_lock:
+        q = _fails.setdefault(ip, deque())
+        for dq in (q, _global_fails):
+            while dq and now - dq[0] > LOGIN_WINDOW:
+                dq.popleft()
+        if len(q) >= LOGIN_MAX_PER_IP or len(_global_fails) >= LOGIN_MAX_GLOBAL:
+            raise HTTPException(429, "too many attempts; wait 5 minutes")
+        q.append(now)              # reserve the slot before sudo can count a failure
+        _global_fails.append(now)
+
+    def release():
+        with _login_lock:
+            for dq in (q, _global_fails):
+                try:
+                    dq.remove(now)
+                except ValueError:
+                    pass
+
+    if not _sudo_sem.acquire(timeout=30):
+        release()
+        raise HTTPException(429, "another sign-in is being checked; try again")
+    try:
+        ok = _sudo_ok(b.password)
+    finally:
+        _sudo_sem.release()
+    if not ok:
+        raise HTTPException(401, "wrong password")  # reservation stays as the failure
+    release()
+    with _login_lock:
+        q.clear()
     tok = secrets.token_urlsafe(32)
-    _sessions[tok] = now + SESSION_TTL
+    with _sess_lock:
+        _sessions[tok] = now + SESSION_TTL
     _save_sessions()
     resp = JSONResponse({"ok": True})
     resp.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL, httponly=True,
@@ -2757,7 +2793,8 @@ def api_login(b: LoginBody, request: Request):
 
 @app.post("/api/logout")
 def api_logout(request: Request):
-    _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
+    with _sess_lock:
+        _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
     _save_sessions()
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(SESSION_COOKIE, path="/")
