@@ -182,7 +182,7 @@ def test_llm_commentary_is_labelled_with_its_source(tmp_path):
 
 def test_drawer_chat_sends_selection_and_tab():
     src = Path(panel.__file__).read_text()
-    m = re.search(r"async function sendAgentChat\(text\)\{.*?\n\}", src, re.S)
+    m = re.search(r"async function sendAgentChat\(text\)\{.*?\n\}", panel.HTML, re.S)
     assert m and "model:agentSelectedModel(eng),tab" in m.group(0)
     assert "tab: str = \"\"" in src
 
@@ -200,7 +200,7 @@ def test_failed_llm_answer_is_said_plainly_not_swapped_for_a_list(tmp_path):
 
 
 def test_free_gpu_chip_asks_first_and_bot_bubbles_render_markdown():
-    src = Path(panel.__file__).read_text()
+    src = panel.HTML
     m = re.search(r"function openAgentTemplate\(actionId\)\{.*?\n\}", src, re.S)
     assert m and "tpl.id==='stop_all_engines'" in m.group(0) and "confirmDlg(" in m.group(0)
     m = re.search(r"function appendAgentBubble\(role,text,actions\)\{.*?\n  box.appendChild", src, re.S)

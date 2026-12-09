@@ -1,0 +1,4304 @@
+/* ============================== helpers ============================== */
+const $=(s,r=document)=>r.querySelector(s);
+const $$=(s,r=document)=>Array.from(r.querySelectorAll(s));
+if(!('switch' in HTMLInputElement.prototype)){
+  document.documentElement.classList.add('no-native-switch');
+  $$('input[type="checkbox"][switch]').forEach(el=>el.setAttribute('role','switch'));
+}
+const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const n0=v=>Number(v||0).toLocaleString();
+const gib=b=>(Number(b||0)/1073741824).toFixed(2)+' GB';
+const ago=t=>{const s=Date.now()/1000-(t||0);if(s<60)return'just now';if(s<3600)return((s/60)|0)+'m ago';
+  if(s<86400)return((s/3600)|0)+'h ago';return((s/86400)|0)+'d ago'};
+const fmtUp=s=>{s=s|0;const h=(s/3600)|0,m=((s%3600)/60)|0;return h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s'};
+
+/* X-IC fetch wrapper */
+// Every same-origin request carries X-IC: the server rejects state-changing /api calls
+// without it (CSRF guard), so no call site can forget it.
+(()=>{
+  const _fetch=window.fetch.bind(window);
+  window.fetch=function(u,o){
+    const url=typeof u==='string'?u:(u&&u.url)||'';
+    const same=url.charAt(0)==='/'&&url.charAt(1)!=='/'||url.indexOf(location.origin+'/')===0;
+    if(!same)return _fetch(u,o);
+    o=Object.assign({},o||{});
+    const h=new Headers(o.headers||{});h.set('X-IC','1');o.headers=h;
+    return _fetch(u,o);
+  };
+})();
+/* end X-IC */
+function authRedirect(){
+  if(location.pathname==='/login')return;
+  location.href='/login?next='+encodeURIComponent(location.pathname+location.search+location.hash);
+}
+// FastAPI error bodies: 422 gives a list of {loc,msg}; some handlers return objects.
+function fmtDetail(j){
+  if(j==null)return '';
+  if(typeof j==='string')return j;
+  const d=(typeof j==='object'&&'detail' in j)?j.detail:j;
+  if(d==null)return '';
+  if(typeof d==='string')return d;
+  if(Array.isArray(d))return d.map(e=>{
+    if(e&&typeof e==='object'&&'msg' in e){
+      const loc=(Array.isArray(e.loc)?e.loc:[]).filter(x=>x!=='body'&&x!=='query'&&x!=='path');
+      return (loc.length?loc.join('.')+': ':'')+e.msg;
+    }
+    return typeof e==='string'?e:JSON.stringify(e);
+  }).join('; ');
+  return JSON.stringify(d);
+}
+async function errText(r){
+  let d=await r.text();
+  try{d=fmtDetail(JSON.parse(d))||d}catch(e){}
+  return String(d).slice(0,400);
+}
+async function api(url,opt){
+  const r=await fetch(url,opt);
+  if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+  if(!r.ok)throw new Error(await errText(r));
+  return r.json();
+}
+const post=(u,b)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
+// In-flight guard for interval pollers: a slow endpoint must not stack requests.
+const INFLIGHT={};
+function poll(name,fn){
+  if(INFLIGHT[name])return Promise.resolve();
+  INFLIGHT[name]=true;
+  let p;try{p=Promise.resolve(fn())}catch(e){p=Promise.resolve()}
+  return p.catch(()=>{}).finally(()=>{INFLIGHT[name]=false});
+}
+
+async function copy(text,label){
+  try{await navigator.clipboard.writeText(text)}
+  catch(e){
+    const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.select();
+    let ok=false;try{ok=document.execCommand('copy')}catch(_){}
+    ta.remove();if(!ok)return toast('Clipboard blocked by the browser — select and copy manually','err');
+  }
+  toast((label||'Copied')+' · '+String(text).slice(0,60),'ok',2400);
+}
+
+/* ============================== toasts & sound ============================== */
+const MOBILE_MQ=matchMedia('(max-width: 600px)');
+// opts: {sticky, actions:[{label,run}]}. Errors get role=alert and a Copy button, and on
+// phones they stay until tapped so a message that scrolled past can still be read.
+function toast(msg,kind,ms,opts){
+  kind=kind||'info';opts=opts||{};
+  const t=document.createElement('div');t.className='toast '+kind;
+  if(kind==='err')t.setAttribute('role','alert');
+  t.innerHTML='<span class="ti"></span><div class="tm"><div>'+esc(msg)+'</div></div>';
+  const kill=()=>{t.classList.add('out');setTimeout(()=>t.remove(),180)};
+  const acts=(opts.actions||[]).slice();
+  if(kind==='err')acts.push({label:'Copy',keep:true,run:()=>copy(String(msg),'Error')});
+  if(acts.length){
+    const bar=document.createElement('div');bar.className='tacts';
+    acts.forEach(a=>{
+      const b=document.createElement('button');b.type='button';b.className='btn xs';b.textContent=a.label;
+      b.addEventListener('click',ev=>{ev.stopPropagation();try{a.run()}catch(_){}if(!a.keep)kill()});
+      bar.appendChild(b);
+    });
+    t.querySelector('.tm').appendChild(bar);
+  }
+  $('#toasts').appendChild(t);
+  t.addEventListener('click',kill);
+  const sticky=opts.sticky||ms===0||(kind==='err'&&MOBILE_MQ.matches);
+  if(!sticky)setTimeout(kill,ms||(kind==='err'?9000:4000));
+  return t;
+}
+
+function playReadyChime(){
+  try{
+    const Ctx=window.AudioContext||window.webkitAudioContext;
+    if(!Ctx)return;
+    const ctx=new Ctx();
+    const notes=[523.25,659.25,783.99];
+    notes.forEach((f,i)=>{
+      const o=ctx.createOscillator(),g=ctx.createGain();
+      o.type='sine';o.frequency.value=f;
+      g.gain.setValueAtTime(0.0001,ctx.currentTime+i*0.09);
+      g.gain.exponentialRampToValueAtTime(0.08,ctx.currentTime+i*0.09+0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001,ctx.currentTime+i*0.09+0.28);
+      o.connect(g);g.connect(ctx.destination);
+      o.start(ctx.currentTime+i*0.09);o.stop(ctx.currentTime+i*0.09+0.3);
+    });
+  }catch(e){}
+}
+
+/* ============================== native dialogs & light-dismiss ============================== */
+$$('dialog').forEach(dlg=>{
+  dlg.addEventListener('close',()=>{dlg.returnValue='';});
+  if(!('closedBy' in HTMLDialogElement.prototype)&&dlg.getAttribute('closedby')==='any'){
+    dlg.addEventListener('click',e=>{
+      if(e.target!==dlg)return;
+      const r=dlg.getBoundingClientRect();
+      const inside=r.top<=e.clientY&&e.clientY<=r.top+r.height&&r.left<=e.clientX&&e.clientX<=r.left+r.width;
+      if(!inside)dlg.close();
+    });
+  }
+});
+// Tie each form label to its control (for=) so tapping the label focuses it and screen
+// readers announce it; labels that wrap their own control (switches) are left alone.
+$$('.field').forEach(f=>{
+  const l=f.querySelector(':scope > label');
+  if(!l||l.htmlFor||l.querySelector('input,select,textarea'))return;
+  const c=f.querySelector('input[id],select[id],textarea[id]');
+  if(c)l.htmlFor=c.id;
+});
+document.addEventListener('click',e=>{
+  const c=e.target.closest('[data-close]');
+  if(c){const d=document.getElementById(c.dataset.close);if(d&&d.open)d.close();}
+});
+
+let cfRes=null;
+const cfDlg=$('#confirmdlg');
+cfDlg.addEventListener('close',()=>{if(cfRes){const r=cfRes;cfRes=null;r(false);}});
+$('#cf-no').addEventListener('click',()=>{if(cfRes){const r=cfRes;cfRes=null;cfDlg.close();r(false);}});
+$('#cf-yes').addEventListener('click',()=>{if(cfRes){const r=cfRes;cfRes=null;cfDlg.close();r(true);}});
+function confirmDlg(title,msg,okLabel,danger){
+  return new Promise(res=>{
+    if(cfDlg.open)cfDlg.close();
+    $('#cf-title').textContent=title||'Confirm';
+    $('#cf-msg').innerHTML=msg||'';
+    const yes=$('#cf-yes');
+    yes.textContent=okLabel||'Confirm';
+    yes.className='btn '+(danger?'danger':'primary');
+    cfRes=res;
+    cfDlg.showModal();
+    $('#cf-no').focus();
+  });
+}
+
+/* ============================== theme ============================== */
+const SUN='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>';
+const MOON='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 14a8 8 0 01-9.5-9.5A8 8 0 1020 14z"/></svg>';
+const themeMeta=$('meta[name="color-scheme"]');
+const sysThemeMQ=matchMedia('(prefers-color-scheme: light)');
+function sysTheme(){return sysThemeMQ.matches?'light':'dark';}
+function syncTheme(){
+  const stored=(()=>{try{return localStorage.getItem('ic.theme')}catch(_){return null}})();
+  const eff=(stored==='light'||stored==='dark')?stored:sysTheme();
+  document.documentElement.dataset.theme=eff;
+  if(themeMeta)themeMeta.content=(stored==='light'||stored==='dark')?stored:'light dark';
+  $('#theme').innerHTML=eff==='dark'?SUN:MOON;
+  $('#theme').title=eff==='dark'?'Switch to light theme':'Switch to dark theme';
+}
+syncTheme();
+sysThemeMQ.addEventListener('change',syncTheme);
+window.addEventListener('storage',e=>{if(e.key==='ic.theme')syncTheme()});
+$('#theme').addEventListener('click',()=>{
+  const next=(document.documentElement.dataset.theme||sysTheme())==='dark'?'light':'dark';
+  try{
+    if(next===sysTheme())localStorage.removeItem('ic.theme');
+    else localStorage.setItem('ic.theme',next);
+  }catch(_){}
+  syncTheme();
+});
+$('#logout').addEventListener('click',async()=>{
+  if(!await confirmDlg('Sign out','End this panel session?','Sign out',true))return;
+  try{await post('/api/logout')}catch(e){}
+  location.href='/login';
+});
+
+/* ============================== tabs & workbench rail ============================== */
+// Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
+const TABS=['models','agent','chat','server','strata','avalon','maya','requests','remote','vitals','hf','settings'];
+// 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
+const tabKey=i=>TABS[i]==='settings'?'0':i<9?String(i+1):'';
+const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
+  avalon:'Avalon 125B MoE',maya:'Project Maya',requests:'Requests & Proxy',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Downloads',settings:'Settings & Setup'};
+let tab='models';
+function closeNav(){document.body.classList.remove('nav-open')}
+$('#mobmenu').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
+$('#railbackdrop').addEventListener('click',closeNav);
+$('#railvitals').addEventListener('click',()=>setTab('vitals'));
+function setTab(t){
+  if(TABS.indexOf(t)<0)t='models';
+  tab=t;localStorage.setItem('ic.tab',t);
+  closeNav();
+  $('#viewtitle').textContent=TAB_TITLES[t]||t;
+  $$('.nav button').forEach(b=>{const on=b.dataset.t===t;b.classList.toggle('on',on);
+    if(on)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
+  $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
+  if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
+  if(t==='strata'){loadStrata();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
+  if(t==='avalon'){loadAvalon(true);loadAvalonAccess();}
+  if(t==='maya'){loadMaya();refreshMayaLog();}
+  if(t==='agent'){loadAgentAll();}
+  if(t==='settings'){loadSettings();loadSetup();}
+  if(t==='vitals')refreshVitals();
+}
+$$('.nav button').forEach(b=>{
+  b.addEventListener('click',()=>setTab(b.dataset.t));
+  const i=TABS.indexOf(b.dataset.t);
+  if(i>=0&&tabKey(i)){const k=tabKey(i),nl=b.querySelector('.nl');
+    b.title=(nl?nl.textContent:b.dataset.t)+' (press '+k+')';b.setAttribute('aria-keyshortcuts',k);}
+});
+$('#hdrstatus').addEventListener('click',()=>{
+  const ct=chatTarget();
+  if(ct)setTab(ct.src==='avalon'?'avalon':ct.src==='strata'?'strata':ct.src==='maya'?'maya':'server');
+  else if(ACTIVE)setTab('server');
+  else if(AV&&AV.running)setTab('avalon');
+  else if(STRATA&&STRATA.running)setTab('strata');
+  else if(MAYA&&MAYA.running)setTab('maya');
+  else setTab('models');
+});
+
+/* ============================== models & launch modal ============================== */
+let MODELS=[],MMP=[],ACTIVE=null,AV=null,STRATA=null,MAYA=null,FILTER='all',SORT='smart',CAPS={},DEF_CTX=16384;
+const SHX=new Set(); // expanded multi-shard groups
+const STAR_ON='<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+const STAR_OFF='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+
+async function loadModels(){
+  const d=await api('/api/models');
+  MODELS=d.models||[];MMP=d.mmproj||[];CAPS=d.caps||{};DEF_CTX=d.default_ctx||16384;
+  renderModels();
+}
+function fitMeterHtml(fit){
+  if(!fit)return '<div class="fitbox"><span class="hint">no estimate</span></div>';
+  const tot=Math.max(1,fit.usable_mb||fit.budget_mb||1);
+  const wPct=Math.min(100,Math.round(100*(fit.weights_vram_mb||0)/tot));
+  const kvPct=Math.min(100-wPct,Math.round(100*(fit.kv_vram_mb||0)/tot));
+  const cPct=Math.min(100-wPct-kvPct,Math.round(100*(fit.compute_mb||0)/tot));
+  const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
+  const lbl=fit.status==='fit'?'Fits':fit.status==='tight'?'Tight':'Exceeds';
+  return '<div class="fitbox" title="Weights: '+n0(fit.weights_vram_mb)+' MB · KV: '+n0(fit.kv_vram_mb)+' MB · Compute: '+n0(fit.compute_mb)+' MB / Budget: '+n0(fit.budget_mb)+' MB ('+esc(fit.budget_source)+')">'
+    +'<div class="fit-top"><span>'+(fit.vram_used_mb/1024).toFixed(1)+' / '+((fit.usable_mb||fit.budget_mb)/1024).toFixed(1)+' GB</span>'
+    +'<span class="tag '+tone+'" style="padding:0 6px;font-size:10px">'+lbl+' '+fit.pct+'%</span></div>'
+    +'<div class="meter '+(tone==='ok'?'':tone)+'" style="margin:3px 0"><i style="width:'+wPct+'%"></i><i class="kv" style="width:'+kvPct+'%"></i><i class="cmp" style="width:'+cPct+'%"></i></div>'
+    +'<div class="fit-sub">W '+(fit.weights_vram_mb/1024).toFixed(1)+'G · KV '+n0(fit.kv_vram_mb)+'M'+(fit.ram_offload_mb>0?' · RAM '+(fit.ram_offload_mb/1024).toFixed(1)+'G':'')+'</div></div>';
+}
+function modelRow(m,i){
+  const running=ACTIVE&&ACTIVE.model===m.path;
+  const savedP=(m.saved_profile&&m.saved_profile.preset)||'auto';
+  const tags=[(m.arch&&m.arch!=='?'?'<span class="tag">'+esc(m.arch)+'</span>':'<span class="tag mut" title="Architecture not found in the GGUF header">unknown arch</span>'),'<span class="tag acc">'+esc(m.quant)+'</span>'];
+  if(m.params)tags.push('<span class="tag">'+esc(m.params)+'</span>');
+  if(m.ctx_len)tags.push('<span class="tag mut">'+n0(m.ctx_len)+' ctx</span>');
+  tags.push('<span class="tag mut">'+esc(m.size_h)+'</span>');
+  if(m.moe)tags.push('<span class="tag sec">MoE'+(m.experts?' '+m.experts+'x':'')+'</span>');
+  if(m.vl)tags.push('<span class="tag sec">VISION</span>');
+  if(m.imatrix)tags.push('<span class="tag mut">imatrix</span>');
+  if(m.bench&&m.bench.gen_tps)tags.push('<span class="tag ok" title="Last benchmark speed">'+m.bench.gen_tps+' tok/s</span>');
+  if(m.saved_profile)tags.push('<span class="tag mut" title="Custom launch profile saved">tuned</span>');
+  if(running)tags.push('<span class="tag ok">loaded</span>');
+  const sh=m.shards&&m.shards.length>1;
+  const chev=SHX.has(m.path)
+    ?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M6 9l6 6 6-6"/></svg>'
+    :'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M9 6l6 6-6 6"/></svg>';
+  if(sh)tags.push('<button class="btn xs" data-act="shards" title="Show individual shard files">'+chev+' '+m.shards.length+' shards</button>');
+  return '<div class="mrow'+(running?' run':'')+'" data-i="'+i+'" data-path="'+esc(m.path)+'" data-name="'+esc(m.name)+'" data-size="'+esc(m.size_h)+'"'+(sh?' data-shards="'+m.shards.length+'"':'')+'">'
+    +'<button class="pinbtn'+(m.pinned?' on':'')+'" data-act="pin" title="'+(m.pinned?'Unpin model':'Pin model to top')+'" aria-label="Pin '+esc(m.name)+'">'+(m.pinned?STAR_ON:STAR_OFF)+'</button>'
+    +'<div style="min-width:0"><div class="nm" title="'+esc(m.path)+'"><span>'+esc(m.name)+'</span></div>'
+    +'<div class="pth">'+esc(m.path.replace(/^\/[^/]*\//,'/…/'))+'</div>'
+    +'<div class="tags">'+tags.join('')+'</div></div>'
+    +fitMeterHtml(m.fit)
+    +'<div class="acts"><select data-preset aria-label="Preset for '+esc(m.name)+'">'
+    +['auto|auto preset','dense-gpu|dense · full offload','moe-split|MoE · split experts','vision|vision + mmproj',
+      'igpu-full|iGPU full (780M)','igpu-vision|iGPU vision (780M)']
+      .map(o=>{const p=o.split('|');return '<option value="'+p[0]+'"'+(p[0]===savedP?' selected':'')+'>'+p[1]+'</option>'}).join('')
+    +'</select>'
+    +'<button class="btn primary sm" data-act="start">'+(running?'Reload':'Load')+'</button>'
+    +'<button class="btn sm acc2" data-act="tune" title="Open Launch &amp; Config Optimizer">Tune &amp; Launch…</button>'
+    +'<button class="btn xs" data-act="copy" title="Copy file path">Path</button>'
+    +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Delete</button></div></div>';
+}
+function shardListHtml(m){
+  if(!(m.shards&&m.shards.length>1&&SHX.has(m.path)))return '';
+  return '<div class="shardlist">'+m.shards.map(s=>
+    '<div class="shrow" data-shardpath="'+esc(s.path)+'" title="Click to copy path"><code>'+esc(s.name)+'</code><span class="hint">'+gib(s.size)+'</span></div>'
+  ).join('')+'</div>';
+}
+function renderModels(){
+  const q=$('#msearch').value.trim().toLowerCase();
+  let list=MODELS.filter(m=>{
+    if(FILTER==='pin'&&!m.pinned)return false;
+    if(FILTER==='recent'&&!m.last_used)return false;
+    if(FILTER==='fit'&&(!m.fit||m.fit.status==='overflow'))return false;
+    if(FILTER==='moe'&&!m.moe)return false;
+    if(FILTER==='vl'&&!m.vl)return false;
+    if(FILTER==='run'&&!(ACTIVE&&ACTIVE.model===m.path))return false;
+    if(q&&!(m.name+' '+m.arch+' '+m.quant+' '+(m.params||'')).toLowerCase().includes(q))return false;
+    return true;
+  });
+  const by={
+    smart:(a,b)=>(Number(!!b.pinned)-Number(!!a.pinned))||((b.last_used||0)-(a.last_used||0))||a.name.localeCompare(b.name),
+    name:(a,b)=>a.name.localeCompare(b.name),
+    size:(a,b)=>b.size-a.size,
+    small:(a,b)=>a.size-b.size,
+    speed:(a,b)=>((b.bench&&b.bench.gen_tps)||0)-((a.bench&&a.bench.gen_tps)||0),
+    arch:(a,b)=>a.arch.localeCompare(b.arch)||a.name.localeCompare(b.name)
+  }[SORT]||((a,b)=>a.name.localeCompare(b.name));
+  list=list.slice().sort(by);
+  const bytes=MODELS.reduce((s,m)=>s+m.size,0);
+  $('#libinfo').textContent=MODELS.length+' models · '+gib(bytes)+(MMP.length?' · '+MMP.length+' mmproj':'');
+  if($('#nb-models'))$('#nb-models').textContent=String(MODELS.length);
+  if(MODELS[0]&&MODELS[0].fit){
+    const f=MODELS[0].fit;
+    $('#vramchip').textContent=f.budget_source+': '+((f.usable_mb||f.budget_mb)/1024).toFixed(1)+' GB usable';
+  }
+  if(!list.length){
+    $('#modellist').innerHTML='<div class="empty"><b>'+(MODELS.length?'No model matches this filter':'No GGUF models found')+'</b>'
+      +(MODELS.length?'Clear the filter or press Rescan.':'Add files under a configured model dir in Settings, or use the Downloads tab.')+'</div>';
+    return;
+  }
+  $('#modellist').innerHTML=list.map(m=>modelRow(m,MODELS.indexOf(m))+shardListHtml(m)).join('');
+}
+$('#msearch').addEventListener('input',renderModels);
+$('#msort').addEventListener('change',e=>{SORT=e.target.value;renderModels()});
+$$('#mfilter button').forEach(b=>b.addEventListener('click',()=>{
+  $$('#mfilter button').forEach(x=>x.classList.toggle('on',x===b));FILTER=b.dataset.f;renderModels()}));
+$('#rescan').addEventListener('click',async()=>{
+  const b=$('#rescan');b.disabled=true;
+  try{await loadModels();toast('Library rescanned — '+MODELS.length+' models','ok',2200)}
+  catch(e){toast('Scan failed: '+e.message,'err')}
+  b.disabled=false;
+});
+$('#modellist').addEventListener('click',async e=>{
+  const shr=e.target.closest('.shrow');
+  if(shr)return copy(shr.dataset.shardpath,'Shard path');
+  const b=e.target.closest('[data-act]');if(!b)return;
+  const row=b.closest('.mrow');const path=row.dataset.path;
+  const m=MODELS.find(x=>x.path===path);
+  if(b.dataset.act==='shards'){
+    SHX.has(path)?SHX.delete(path):SHX.add(path);
+    renderModels();return;
+  }
+  if(b.dataset.act==='pin'){
+    try{const r=await post('/api/models/pin',{path,pinned:!(m&&m.pinned)});
+      if(m)m.pinned=r.pinned;renderModels();}catch(err){toast('Pin failed: '+err.message,'err')}
+    return;
+  }
+  if(b.dataset.act==='copy')return copy(path,'Path');
+  if(b.dataset.act==='tune'){if(m)openLaunchModal(m);return;}
+  if(b.dataset.act==='del'){
+    const ns=row.dataset.shards;
+    const what=ns?('<b>'+ns+' shard files</b> of'):('the file');
+    if(!await confirmDlg('Delete model',what+' <b>'+esc(row.dataset.name)+'</b> ('+esc(row.dataset.size)+')<br><code>'
+      +esc(path)+(ns?'<br><span class="hint">…and '+(ns-1)+' more shards of this pack</span>':'')+'</code><br><br>This permanently removes '+(ns?'them all':'it')+' from disk.','Delete',true))return;
+    b.disabled=true;
+    try{const d=await post('/api/models/delete',{path});
+      toast('Deleted · '+d.freed_h+' freed','ok');await loadModels()}
+    catch(err){toast('Delete failed: '+err.message,'err');b.disabled=false}
+    return;
+  }
+  const sel=row.querySelector('[data-preset]');
+  const saved=(m&&m.saved_profile)||{};
+  const body=Object.assign({},saved,{model:path,preset:sel?sel.value:(saved.preset||'auto')});
+  b.disabled=true;const old=b.textContent;b.textContent='Starting…';
+  try{await launchWithConflictRetry(body,row.dataset.name);
+    toast('Loading '+row.dataset.name+'…','ok');await pollStatus(true);await loadModels()}
+  catch(err){if(!err.cancelled)toast('Start failed: '+err.message,'err',12000)}
+  b.disabled=false;b.textContent=old;
+});
+
+/* ---------- Launch & Config Optimizer Modal ---------- */
+let LD_MODEL=null,LD_TIMER=null;
+function getLaunchForm(){
+  return {
+    model:LD_MODEL?LD_MODEL.path:'',
+    preset:$('#ld-preset').value,
+    ctx:Number($('#ld-ctx').value)||16384,
+    ngl:Number($('#ld-ngl').value),
+    threads:Number($('#ld-threads').value)||0,
+    fa:$('#ld-fa').value,
+    ctk:$('#ld-ctk').value,
+    ctv:$('#ld-ctv').value,
+    parallel:Number($('#ld-parallel').value)||1,
+    batch:Number($('#ld-batch').value)||2048,
+    ubatch:Number($('#ld-ubatch').value)||512,
+    ncmoe:Number($('#ld-ncmoe').value)||0,
+    mlock:$('#ld-mlock').checked,
+    no_mmap:$('#ld-nommap').checked,
+    draft:$('#ld-draft').value.trim(),
+    draft_max:Number($('#ld-draftmax').value)||16,
+    draft_min:Number($('#ld-draftmin').value)||0,
+    ot:$('#ld-ot').value.trim(),
+    tensor_split:$('#ld-tsplit').value.trim(),
+    tbatch:Number($('#ld-tbatch').value)||null,
+    keep:Number($('#ld-keep').value)||null,
+    jinja:$('#ld-jinja').value,
+    extra_args:$('#ld-extra').value.trim(),
+    rpc:!$('#ld-rpc-field').classList.contains('hide')&&$('#ld-rpc').checked,
+    save_profile:true
+  };
+}
+function applyLaunchForm(p){
+  const maxBlocks=(LD_MODEL&&LD_MODEL.blocks)||99;
+  $('#ld-ngl').max=Math.max(99,maxBlocks);
+  $('#ld-preset').value=p.preset||'auto';
+  const ctx=p.ctx||DEF_CTX||16384;
+  $('#ld-ctx').value=ctx;$('#ld-ctx-val').textContent=n0(ctx);
+  const ngl=p.ngl!=null&&p.ngl>=0?p.ngl:99;
+  $('#ld-ngl').value=ngl;$('#ld-ngl-val').textContent=ngl>=99?'99 (all)':String(ngl);
+  $('#ld-threads').value=p.threads||0;
+  $('#ld-fa').value=p.fa||'auto';
+  $('#ld-ctk').value=p.ctk||'f16';
+  $('#ld-ctv').value=p.ctv||'f16';
+  $('#ld-parallel').value=String(p.parallel||1);
+  $('#ld-batch').value=p.batch||2048;
+  $('#ld-ubatch').value=p.ubatch||512;
+  $('#ld-ncmoe').value=p.ncmoe||0;
+  $('#ld-mlock').checked=!!p.mlock;
+  $('#ld-nommap').checked=!!p.no_mmap;
+  $('#ld-draft').value=p.draft||'';
+  $('#ld-draftmax').value=p.draft_max||16;
+  $('#ld-draftmin').value=p.draft_min||0;
+  $('#ld-ot').value=p.ot||'';
+  $('#ld-tsplit').value=p.tensor_split||'';
+  $('#ld-tbatch').value=p.tbatch||0;
+  $('#ld-keep').value=p.keep||0;
+  $('#ld-jinja').value=p.jinja||'on';
+  $('#ld-extra').value=p.extra_args||'';
+  $('#ld-ncmoe-wrap').classList.toggle('hide',!(LD_MODEL&&LD_MODEL.moe));
+  $('#ld-draft-wrap').classList.toggle('hide',!CAPS.draft);
+  $('#ld-draftmax-wrap').classList.toggle('hide',!CAPS.draft);
+}
+let LD_SEQ=0;
+async function updateLaunchPreview(){
+  if(!LD_MODEL)return;
+  const f=getLaunchForm();
+  $('#ld-ctx-val').textContent=n0(f.ctx);
+  $('#ld-ngl-val').textContent=f.ngl>=99?'99 (all)':String(f.ngl);
+  const seq=++LD_SEQ;  // slider drags fire many requests; only the newest may paint
+  try{
+    const r=await post('/api/models/fit',f);
+    if(seq!==LD_SEQ)return;
+    const fit=r.fit||{};
+    const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
+    const b=$('#ld-fit-badge');
+    b.className='tag '+tone;
+    b.textContent=fit.label+' · '+n0(fit.vram_used_mb)+' / '+n0(fit.usable_mb||fit.budget_mb)+' MB ('+fit.pct+'%)';
+    const tot=Math.max(1,fit.usable_mb||fit.budget_mb||1);
+    const wPct=Math.min(100,Math.round(100*(fit.weights_vram_mb||0)/tot));
+    const kvPct=Math.min(100-wPct,Math.round(100*(fit.kv_vram_mb||0)/tot));
+    const cPct=Math.min(100-wPct-kvPct,Math.round(100*(fit.compute_mb||0)/tot));
+    const m=$('#ld-fit-meter');
+    m.className='meter '+(tone==='ok'?'':tone);
+    m.innerHTML='<i style="width:'+wPct+'%"></i><i class="kv" style="width:'+kvPct+'%"></i><i class="cmp" style="width:'+cPct+'%"></i>';
+    $('#ld-fit-breakdown').innerHTML=[
+      '<span class="tag">Weights VRAM: <b>'+n0(fit.weights_vram_mb)+' MB</b></span>',
+      '<span class="tag warn">KV Cache ('+esc(f.ctk)+'/'+esc(f.ctv)+'): <b>'+n0(fit.kv_vram_mb)+' MB</b></span>',
+      '<span class="tag ok">Compute: <b>'+n0(fit.compute_mb)+' MB</b></span>',
+      fit.ram_offload_mb>0?'<span class="tag mut">CPU/RAM offload: <b>'+n0(fit.ram_offload_mb)+' MB</b></span>':''
+    ].filter(Boolean).join('');
+    $('#ld-cmd').textContent=r.cmd||'';
+  }catch(e){
+    if(seq!==LD_SEQ)return;
+    const b=$('#ld-fit-badge');
+    b.className='tag err';b.textContent='estimate failed: '+e.message;
+  }
+}
+// Per-model draft of the launch form, so closing the dialog (Esc, Cancel, a stray tap)
+// does not throw away edits; cleared once the launch is accepted.
+const ldDraftKey=p=>'ic.ld.'+p;
+function saveLaunchDraft(){
+  if(!LD_MODEL)return;
+  try{sessionStorage.setItem(ldDraftKey(LD_MODEL.path),JSON.stringify(getLaunchForm()))}catch(_){}
+}
+function loadLaunchDraft(p){
+  try{const v=sessionStorage.getItem(ldDraftKey(p));return v?JSON.parse(v):null}catch(_){return null}
+}
+function clearLaunchDraft(p){try{sessionStorage.removeItem(ldDraftKey(p))}catch(_){}}
+function schedLaunchPreview(){
+  saveLaunchDraft();
+  if(LD_TIMER)clearTimeout(LD_TIMER);
+  LD_TIMER=setTimeout(updateLaunchPreview,90);
+}
+function openLaunchModal(m){
+  LD_MODEL=m;
+  $('#ld-title').textContent='Tune & Launch — '+m.name;
+  $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+(m.arch&&m.arch!=='?'?esc(m.arch)+' ':'')+'('+esc(m.size_h)+') model.</span>';
+  $$('#ld-opt-btns button').forEach(b=>b.classList.remove('on'));
+  const draft=loadLaunchDraft(m.path);
+  const base=draft||m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
+  applyLaunchForm(base);
+  if(draft)$('#ld-opt-notes').innerHTML='<span class="tag acc">Restored your unsaved edits</span> <button type="button" class="btn xs" id="ld-discard">Discard edits</button>';
+  const dir=m.path.replace(/\/[^/]+$/,'/');
+  const cands=MODELS.filter(x=>x.path.startsWith(dir)&&x.path!==m.path
+              &&/mtp|draft/i.test(x.name)&&!/mmproj/i.test(x.name));
+  $('#draftlist').innerHTML=cands.map(x=>'<option value="'+esc(x.path)+'">'+esc(x.name)+'</option>').join('');
+  if(!$('#ld-draft').value&&CAPS.draft&&cands.length)$('#ld-draft').value=cands[0].path;
+  $('#launchdlg').showModal();
+  updateLaunchPreview();
+}
+$$('#launchdlg input, #launchdlg select').forEach(el=>el.addEventListener('input',schedLaunchPreview));
+$$('#launchdlg [data-ctx]').forEach(b=>b.addEventListener('click',()=>{
+  $('#ld-ctx').value=b.dataset.ctx;schedLaunchPreview();
+}));
+/* ---------- load guards: confirm replacing a running model, stop-and-retry on VRAM conflicts ---------- */
+const CONFLICT_STOPS=[
+  [/stop maya first/i,'Maya','/api/maya/stop'],
+  [/stop avalon( first)?/i,'Avalon','/api/avalon/stop'],
+  [/stop strata first/i,'Strata','/api/strata/stop'],
+  [/stop the llama\.cpp server first/i,'the llama.cpp server','/api/server/stop'],
+];
+function cancelled(){const e=new Error('cancelled');e.cancelled=true;return e}
+async function withConflictRetry(run){
+  try{return await run()}
+  catch(e){
+    const c=CONFLICT_STOPS.find(x=>x[0].test(e.message||''));
+    if(!c)throw e;
+    if(!await confirmDlg('GPU in use',esc(e.message)+'<br><br>Stop '+esc(c[1])+' and retry?','Stop '+c[1]+' & retry',true))throw cancelled();
+    USER_STOP_AT=Date.now();
+    try{await post(c[2],{})}catch(e2){throw new Error('could not stop '+c[1]+': '+e2.message)}
+    await new Promise(r=>setTimeout(r,1500));  // let the engine release VRAM before retrying
+    return await run();
+  }
+}
+async function launchWithConflictRetry(body,name){
+  if(ACTIVE&&ACTIVE.model&&ACTIVE.model!==body.model){
+    const up=ACTIVE.uptime?' (up '+fmtUp(ACTIVE.uptime)+')':'';
+    if(!await confirmDlg('Replace running model','Unload <b>'+esc(ACTIVE.alias||ACTIVE.model)+'</b>'+esc(up)
+      +' and load <b>'+esc(name||String(body.model).split('/').pop())+'</b>?<br><br>Requests in flight on the current model are interrupted.','Unload & load',true))throw cancelled();
+  }
+  return withConflictRetry(()=>post('/api/server/start',body));
+}
+$$('#ld-opt-btns button').forEach(b=>b.addEventListener('click',async()=>{
+  if(!LD_MODEL)return;
+  $$('#ld-opt-btns button').forEach(x=>x.classList.toggle('on',x===b));
+  try{
+    const r=await post('/api/models/optimize',{path:LD_MODEL.path,target:b.dataset.opt});
+    applyLaunchForm(r.recommended||{});saveLaunchDraft();
+    $('#ld-opt-notes').innerHTML=(r.notes||[]).map(n=>'<span class="tag acc">'+esc(n)+'</span>').join('');
+    $('#ld-cmd').textContent=r.cmd||'';
+    updateLaunchPreview();
+  }catch(e){toast('Optimize failed: '+e.message,'err')}
+}));
+$('#ld-copycmd').addEventListener('click',()=>copy($('#ld-cmd').textContent,'CLI command'));
+$('#ld-opt-notes').addEventListener('click',e=>{
+  if(!e.target.closest('#ld-discard')||!LD_MODEL)return;
+  const m=LD_MODEL;clearLaunchDraft(m.path);openLaunchModal(m);
+});
+$('#ld-launch').addEventListener('click',async()=>{
+  if(!LD_MODEL)return;
+  const btn=$('#ld-launch');btn.disabled=true;btn.textContent='Launching…';
+  try{
+    await launchWithConflictRetry(getLaunchForm(),LD_MODEL.name);
+    clearLaunchDraft(LD_MODEL.path);
+    $('#launchdlg').close();
+    toast('Launching '+LD_MODEL.name+'…','ok');
+    await pollStatus(true);await loadModels();
+  }catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',10000)}
+  btn.disabled=false;btn.textContent='Save & Launch';
+});
+$('#srvtune').addEventListener('click',()=>{
+  const m=ACTIVE&&MODELS.find(x=>x.path===ACTIVE.model);
+  if(m)openLaunchModal(m);
+  else if(MODELS[0])openLaunchModal(MODELS[0]);
+  else toast('No models in library','warn');
+});
+
+/* ============================== model server host (0.0.0.0 toggle) ============================== */
+let MODEL_HOST_STATE={host:'127.0.0.1',lan:false,ip:'127.0.0.1',needs_restart:[],running:{}};
+function drawModelHost(){
+  const on=!!MODEL_HOST_STATE.lan;
+  const host=MODEL_HOST_STATE.host||'127.0.0.1';
+  const ip=MODEL_HOST_STATE.ip||'127.0.0.1';
+  const tip=on
+    ?('llama.cpp, Avalon and Strata bind 0.0.0.0 (LAN: '+ip+'). Click to go back to 127.0.0.1 (this machine only).')
+    :'llama.cpp, Avalon and Strata bind 127.0.0.1 (this machine only). Click to bind 0.0.0.0 (LAN/tailnet).';
+  for(const [id,wrap] of [['#hdrhost','#hdrhostwrap'],['#srvhost','#srvhostwrap'],['#stratahost','#stratahostwrap']]){
+    const inp=$(id),w=$(wrap);
+    if(inp)inp.checked=on;
+    if(w){w.classList.toggle('on',on);w.title=tip;}
+  }
+  const setInp=$('#set-modelhost'),setWrap=$('#sethostwrap'),setHint=$('#set-modelhost-hint');
+  if(setInp){setInp.checked=on;}
+  if(setWrap){setWrap.classList.toggle('on',on);}
+  if(setHint){
+    setHint.textContent=on
+      ?('Binds 0.0.0.0 · reachable on LAN at '+ip)
+      :'Binds 127.0.0.1 (this machine only)';
+  }
+  const stDef=$('#st-access-def');
+  if(stDef)stDef.textContent=on?'default (0.0.0.0 / lan)':'default (127.0.0.1 / local)';
+  const note=$('#srvhostnote');
+  if(note){
+    const runningHost=ACTIVE&&ACTIVE.host?ACTIVE.host:null;
+    const mismatch=!!(ACTIVE&&ACTIVE.port!==((AV&&AV.port)||8086)&&runningHost&&runningHost!==host);
+    if(mismatch){
+      note.innerHTML='<span class="tag warn">running on '+esc(runningHost)+' · restart to bind '+esc(host)+'</span> '
+        +'<button type="button" class="btn xs primary" id="srvhostrestart">Restart now</button>';
+    }else if(on){
+      const port=(ACTIVE&&ACTIVE.port)||'port';
+      note.textContent=ip&&ip!=='127.0.0.1'
+        ?('Binds 0.0.0.0 · LAN http://'+ip+':'+port+'/v1')
+        :'Binds 0.0.0.0 (all interfaces)';
+    }else{
+      note.textContent='Binds 127.0.0.1 (this machine only)';
+    }
+  }
+  if(typeof stPreview==='function'&&$('#st-cmd'))stPreview();
+}
+async function loadModelHost(){
+  try{
+    MODEL_HOST_STATE=await api('/api/server/host');
+    drawModelHost();
+  }catch(e){}
+}
+async function restartMismatchedServers(){
+  const btn=$('#srvhostrestart');
+  if(btn){btn.disabled=true;btn.textContent='Restarting…';}
+  try{
+    const r=await post('/api/server/host',{host:MODEL_HOST_STATE.host,restart:true});
+    MODEL_HOST_STATE=r;
+    const errs=r.restart_errors||{};
+    const errKeys=Object.keys(errs);
+    if(r.restarted&&r.restarted.length){
+      toast('Restarted '+r.restarted.join(' & ')+' on '+r.host,'ok',4500);
+    }
+    if(errKeys.length){
+      toast('Restart error ('+errKeys.map(k=>k+': '+errs[k]).join('; ')+')','err',9000);
+    }
+    drawModelHost();
+    await Promise.all([pollStatus(true),loadAvalonAccess(),loadAvalon()]);
+  }catch(e){
+    toast('Restart failed: '+e.message,'err',8000);
+    if(btn){btn.disabled=false;btn.textContent='Restart now';}
+  }
+}
+async function toggleModelHost(on){
+  const inputs=['#hdrhost','#srvhost','#stratahost'].map(id=>$(id)).filter(Boolean);
+  inputs.forEach(i=>i.disabled=true);
+  try{
+    const r=await post('/api/server/host',{lan:!!on,restart:false});
+    MODEL_HOST_STATE=r;
+    drawModelHost();
+    await Promise.all([loadAvalonAccess(),loadAvalon(),pollStatus(true)]);
+    if($('#launchdlg')&&$('#launchdlg').open)updateLaunchPreview();
+    const need=r.needs_restart||[];
+    if(need.length){
+      const ok=await confirmDlg(
+        'Apply bind host to running server?',
+        'Saved: model servers will bind <b>'+esc(r.host)+'</b>'
+          +(r.lan&&r.ip&&r.ip!=='127.0.0.1'?' (LAN: <code>'+esc(r.ip)+'</code>)':'')
+          +'.<br><br>Restart running <b>'+esc(need.join(' & '))+'</b> now to apply immediately? (Cancel to apply on next launch.)',
+        'Restart now',false);
+      if(ok){await restartMismatchedServers();}
+      else{toast('Saved ('+r.host+'). Restart the running server to apply.','warn',5000);}
+    }else if(r.running&&r.running.strata&&r.running.strata.running){
+      toast('Model servers set to '+r.host+'. Relaunch Strata to apply.','ok',5000);
+    }else{
+      toast(r.lan
+        ?('Model servers set to 0.0.0.0'+(r.ip&&r.ip!=='127.0.0.1'?' (LAN: '+r.ip+')':''))
+        :'Model servers set to 127.0.0.1 (this machine only)','ok',3500);
+    }
+  }catch(e){
+    toast('Failed to update host: '+e.message,'err',8000);
+    drawModelHost();
+  }
+  inputs.forEach(i=>i.disabled=false);
+}
+for(const id of ['#hdrhost','#srvhost','#stratahost']){
+  const el=$(id);
+  if(el)el.addEventListener('change',e=>toggleModelHost(e.target.checked));
+}
+$('#srvhostnote').addEventListener('click',e=>{
+  if(e.target.closest('#srvhostrestart'))restartMismatchedServers();
+});
+
+/* ============================== server status, telemetry & bench ============================== */
+let lastRunModel=null,wasLoading=false,TELE=null;
+function chatTarget(){
+  if(window.RC_TARGET)return window.RC_TARGET;   // F4: a remote host picked in the Chat/Remote tab
+  const ap=(AV&&AV.port)||8086;
+  if(ACTIVE&&ACTIVE.ready&&ACTIVE.port!==ap)return{alias:ACTIVE.alias,port:ACTIVE.port,src:'panel'};
+  if(AV&&AV.running&&AV.state==='ready')return{alias:AV.model||'qwen3.8-flash-next',port:ap,src:'avalon'};
+  if(ACTIVE&&ACTIVE.ready&&ACTIVE.port===ap)return{alias:'qwen3.8-flash-next',port:ap,src:'avalon'};
+  if(STRATA&&STRATA.running&&STRATA.health==='ready'&&STRATA.port)return{alias:STRATA.model||'strata',port:STRATA.port,src:'strata'};
+  if(MAYA&&MAYA.running&&MAYA.state==='ready'&&MAYA.port)return{alias:MAYA.alias||MAYA.model_name||'maya',port:MAYA.port,src:'maya'};
+  return null;
+}
+let PANEL_FAILS=0;
+function panelReachable(ok){
+  if(ok){
+    if(PANEL_FAILS>=2)document.body.classList.remove('stale');
+    PANEL_FAILS=0;return;
+  }
+  PANEL_FAILS++;
+  if(PANEL_FAILS>=2){
+    document.body.classList.add('stale');
+    $('#hdrstatus').className='pill err';
+    $('#hdrtext').textContent='panel unreachable · retrying';
+    document.title='⚠ Panel unreachable — Inference Console';
+  }
+}
+function drawHeader(){
+  if(PANEL_FAILS>=2)return;   // keep the unreachable state until a status poll succeeds
+  const p=$('#hdrstatus'),t=$('#hdrtext');
+  const ct=chatTarget();
+  if(ct){
+    p.className='pill ok';
+    t.textContent=ct.alias+' · :'+ct.port+(ct.src==='avalon'?' · avalon':ct.src==='strata'?' · strata':ct.src==='maya'?' · maya':'');
+    document.title='● '+ct.alias+' — Inference Console';
+  }else if(ACTIVE){
+    p.className='pill warn';
+    t.textContent=ACTIVE.alias+' · loading…';
+    document.title='◌ Loading '+ACTIVE.alias+' — Inference Console';
+  }else if(AV&&AV.running){
+    p.className='pill warn';
+    t.textContent='avalon · loading…';
+    document.title='◌ Loading Avalon — Inference Console';
+  }else if(STRATA&&STRATA.running){
+    p.className='pill warn';
+    t.textContent='strata · loading…';
+    document.title='◌ Loading Strata — Inference Console';
+  }else if(MAYA&&MAYA.running){
+    p.className='pill warn';
+    t.textContent=(MAYA.model_name||'maya')+' · loading…';
+    document.title='◌ Loading Maya — Inference Console';
+  }else{
+    p.className='pill';
+    t.textContent='no server running';
+    document.title='Inference Console — Local Inference Manager';
+  }
+  const setDot=(id,st)=>{const d=$(id);if(d)d.className='ndot'+(st==='ok'?' ok':st==='warn'?' warn':'');};
+  const ap=(AV&&AV.port)||8086;
+  setDot('#nd-server',(ACTIVE&&ACTIVE.port!==ap)?(ACTIVE.ready?'ok':'warn'):'');
+  setDot('#nd-avalon',(AV&&AV.running)?(AV.state==='ready'?'ok':'warn'):(ACTIVE&&ACTIVE.port===ap?(ACTIVE.ready?'ok':'warn'):''));
+  setDot('#nd-strata',(STRATA&&STRATA.running)?(STRATA.health==='ready'?'ok':'warn'):'');
+  setDot('#nd-maya',(MAYA&&MAYA.running)?(MAYA.state==='ready'?'ok':'warn'):'');
+  const idleChip=$('#hdridle'),srvIdle=$('#srvidlechip');
+  if(ACTIVE&&ACTIVE.ready&&ACTIVE.idle_unload_min>0&&ACTIVE.idle_remaining_s!=null){
+    const txt='idle unload '+fmtUp(ACTIVE.idle_remaining_s);
+    idleChip.textContent=txt;idleChip.classList.remove('hide');
+    srvIdle.textContent=txt;srvIdle.classList.remove('hide');
+  }else{
+    idleChip.classList.add('hide');srvIdle.classList.add('hide');
+  }
+}
+let PREV_SRV=null,LAST_EXIT_TS=null,LAST_EXIT_SEEDED=false,USER_STOP_AT=0;
+function exitHeadline(le){
+  const tail=(le.tail||[]).map(String).filter(l=>l.trim());
+  return tail.find(l=>/error|fail|abort|out of memory|oom|invalid|cannot|unable/i.test(l))||tail[0]||'';
+}
+function noteLastExit(st,prevSrv){
+  const le=st.last_exit;
+  const ts=le&&typeof le==='object'?le.ts:null;
+  if(!LAST_EXIT_SEEDED){LAST_EXIT_SEEDED=true;LAST_EXIT_TS=ts;return;}  // old exits are not news
+  if(ts==null||ts===LAST_EXIT_TS)return;
+  LAST_EXIT_TS=ts;
+  if(st.running||!(prevSrv==='loading'||prevSrv==='ready'))return;
+  // A stop we asked for is not a crash: clean exit, SIGTERM from the panel, or a recent Stop click.
+  if(le.rc===0||le.rc===-15||le.rc===143||Date.now()-USER_STOP_AT<20000)return;
+  const name=String(le.model||'').split('/').pop();
+  const line=exitHeadline(le);
+  toast('llama-server '+(prevSrv==='loading'?'crashed while loading':'exited')+' (rc '+le.rc+')'
+    +(name?' · '+name:'')+(line?': '+line.slice(0,220):''),'err',0,
+    {sticky:true,actions:[{label:'Open log',run:()=>setTab('server')}].concat(typeof lgCrashActions==='function'?lgCrashActions(le.model):[])});
+}
+function lastExitHtml(le){
+  if(!le||typeof le!=='object'||le.ts==null)return '';
+  const tail=(le.tail||[]).map(String);
+  return '<details style="margin-top:8px;width:100%"><summary class="hint">Last exit · rc '+esc(le.rc)
+    +(le.model?' · '+esc(String(le.model).split('/').pop()):'')+' · '+esc(ago(le.ts))+'</summary>'
+    +(tail.length?'<pre class="log" style="max-height:200px">'+tail.map(esc).join('\n')+'</pre>':'')+'</details>';
+}
+function pollStatus(force){
+  return api('/api/server/status').then(st=>{
+    panelReachable(true);
+    const prevSrv=PREV_SRV;
+    PREV_SRV=st.running?(st.ready?'ready':'loading'):'stopped';
+    noteLastExit(st,prevSrv);
+    const nowLoading=!!(st.running&&!st.ready);
+    if(wasLoading&&st.running&&st.ready){
+      playReadyChime();
+      toast('Model ready: '+st.alias+' on :'+st.port,'ok',4500);
+    }
+    wasLoading=nowLoading;
+    ACTIVE=st.running?st:null;
+    const chip=$('#srvchip');
+    chip.textContent=st.running?(st.ready?'running · ready':'running · loading'):'stopped';
+    chip.className='tag '+(st.running?(st.ready?'ok':'warn'):'mut');
+    if(st.configured_host&&st.configured_host!==MODEL_HOST_STATE.host){
+      MODEL_HOST_STATE.host=st.configured_host;
+      MODEL_HOST_STATE.lan=st.configured_host==='0.0.0.0';
+    }
+    if(st.running){
+      const bindHost=st.host||'127.0.0.1';
+      const lanUrl=(bindHost==='0.0.0.0'&&MODEL_HOST_STATE.ip&&MODEL_HOST_STATE.ip!=='127.0.0.1')
+        ?('http://'+MODEL_HOST_STATE.ip+':'+st.port+'/v1'):'';
+      $('#srvdetail').innerHTML=[
+        ['alias',st.alias],['pid',st.pid],['host',bindHost],['port',':'+st.port],['preset',st.preset],
+        ['uptime',fmtUp(st.uptime)],st.adopted?['source','adopted']:null]
+        .filter(Boolean).map(kv=>'<span class="tag'+(kv[0]==='host'&&kv[1]==='0.0.0.0'?' ok':'')+'">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
+        +'<button class="btn xs" data-copy="http://127.0.0.1:'+st.port+'/v1">Copy base URL</button>'+proxyCopyBtn()
+        +(lanUrl?'<span class="tag ok">LAN · '+esc(lanUrl)+'</span><button class="btn xs" data-copy="'+esc(lanUrl)+'">Copy LAN URL</button>':'');
+      if(st.cmd){$('#srvcmdwrap').classList.remove('hide');$('#srvcmd').textContent=st.cmd;}
+      else $('#srvcmdwrap').classList.add('hide');
+      $('#srvstop').disabled=false;$('#agentsbtn').disabled=false;
+    }else{
+      $('#srvdetail').innerHTML='<button class="btn primary" data-goto="models">Pick a model to launch…</button> <span class="hint">or press ⌘K anywhere</span>'
+        +lastExitHtml(st.last_exit);
+      $('#srvcmdwrap').classList.add('hide');
+      $('#srvstop').disabled=true;$('#agentsbtn').disabled=true;
+    }
+    drawModelHost();
+    const now=ACTIVE?ACTIVE.model:null;
+    if(force||now!==lastRunModel){lastRunModel=now;renderModels()}
+    drawHeader();drawChatTarget();
+  },()=>panelReachable(false)).catch(()=>{});
+}
+$('#srvdetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)return copy(b.dataset.copy,'Base URL');
+  const g=e.target.closest('[data-goto]');if(g)setTab(g.dataset.goto)});
+$('#srvcopycmd').addEventListener('click',()=>copy($('#srvcmd').textContent,'Launch command'));
+$('#srvstop').addEventListener('click',async()=>{
+  if(!await confirmDlg('Stop server','Stop the loaded model? Running requests will be interrupted.','Stop',true))return;
+  $('#srvstop').disabled=true;USER_STOP_AT=Date.now();
+  try{await post('/api/server/stop');toast('Server stopped','ok')}catch(e){toast('Stop failed: '+e.message,'err')}
+  pollStatus(true);$('#srvstop').disabled=false;
+});
+
+async function pollTelemetry(){
+  try{
+    const t=await api('/api/server/telemetry');TELE=t;
+    const hdrTps=$('#hdrtps'),hdrKv=$('#hdrkv');
+    if(t.running){
+      if(t.gen_tps){hdrTps.textContent=t.gen_tps+' tok/s';hdrTps.classList.remove('hide');}
+      else hdrTps.classList.add('hide');
+      if(t.kv_max){hdrKv.textContent='KV '+t.kv_pct+'%';hdrKv.classList.remove('hide');}
+      else hdrKv.classList.add('hide');
+    }else{
+      hdrTps.classList.add('hide');hdrKv.classList.add('hide');
+    }
+    $('#t-gen-tps').textContent=t.gen_tps!=null?t.gen_tps:'—';
+    $('#t-gen-src').textContent=t.slots_busy>0?'generating':(t.running?'ready':'offline');
+    $('#t-gen-src').className='tag '+(t.slots_busy>0?'ok':(t.running?'acc':'mut'));
+    $('#t-gen-sub').textContent=t.tokens_predicted_total?n0(t.tokens_predicted_total)+' total generated tokens':'Waiting for requests';
+    $('#t-pp-tps').textContent=t.prompt_tps!=null?t.prompt_tps:'—';
+    $('#t-kv-pct').textContent=(t.kv_pct||0)+'%';
+    $('#t-kv-used').textContent=n0(t.kv_used||0);
+    $('#t-kv-max').textContent=n0(t.kv_max||0);
+    const kvm=$('#t-kv-meter');
+    kvm.className='meter '+lvlCls(t.kv_pct||0);
+    kvm.innerHTML='<i style="width:'+Math.min(100,t.kv_pct||0)+'%"></i>';
+    $('#t-slot-badge').textContent=(t.slots_busy||0)+' / '+(t.slots_total||0);
+    $('#t-slot-busy').textContent=t.slots_busy||0;
+    $('#t-slot-pills').innerHTML=(t.slots||[]).map(s=>
+      '<span class="tag '+(s.busy?'ok':'mut')+'">#'+s.id+' '+(s.busy?'busy':'idle')+(s.n_past?' ('+n0(s.n_past)+' tok)':'')+'</span>'
+    ).join('')||'<span class="hint">no active slots</span>';
+  }catch(e){}
+}
+
+async function loadBenchmarks(){
+  try{
+    const list=await api('/api/benchmarks');
+    if(!list.length){
+      $('#benchtable').innerHTML='<div class="empty"><b>No benchmark runs recorded yet</b>Start any model (or Avalon) and click <strong>Run benchmark</strong> above to measure prompt eval tok/s, generation tok/s, time to first token, and VRAM usage.</div>';
+      return;
+    }
+    const maxTps=Math.max(1,...list.map(b=>b.gen_tps||0));
+    $('#benchtable').innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr>'
+      +'<th>Model</th><th>Preset</th><th>Gen speed</th><th>Prompt eval</th><th>TTFT</th><th>Tokens</th><th>VRAM</th><th>When</th>'
+      +'</tr></thead><tbody>'+list.map(b=>{
+        const w=Math.max(4,Math.round(100*(b.gen_tps||0)/maxTps));
+        return '<tr>'
+          +'<td><b>'+esc(b.model)+'</b></td>'
+          +'<td><span class="tag mut">'+esc(b.preset||'—')+'</span></td>'
+          +'<td style="min-width:150px"><div style="display:flex;align-items:center;gap:8px"><b style="color:var(--ok)">'+b.gen_tps+' tok/s</b>'
+          +'<div class="meter" style="flex:1;margin:0;height:6px"><i style="width:'+w+'%"></i></div></div></td>'
+          +'<td>'+(b.prompt_tps!=null?b.prompt_tps+' tok/s':'—')+'</td>'
+          +'<td>'+n0(b.ttft_ms)+' ms</td>'
+          +'<td>'+n0(b.completion_tokens)+' tok ('+b.total_s+'s)</td>'
+          +'<td>'+(b.vram_mb?n0(b.vram_mb)+' MB':'—')+'</td>'
+          +'<td class="hint">'+esc(ago(b.ts))+'</td></tr>';
+      }).join('')+'</tbody></table></div>';
+  }catch(e){}
+}
+$('#benchrun').addEventListener('click',async()=>{
+  const b=$('#benchrun');b.disabled=true;const old=b.textContent;b.textContent='Benchmarking…';
+  const t0=Date.now();
+  const tm=setInterval(()=>{b.textContent='Benchmarking… '+Math.round((Date.now()-t0)/1000)+'s'},1000);
+  try{
+    const r=await post('/api/benchmarks/run',{prompt_key:$('#benchprompt').value,max_tokens:Number($('#benchmax').value)||160});
+    toast('Benchmark complete: '+r.gen_tps+' tok/s (TTFT '+r.ttft_ms+' ms)','ok',5000);
+    await loadBenchmarks();await loadModels();
+  }catch(e){toast('Benchmark failed: '+e.message,'err',9000)}
+  clearInterval(tm);b.disabled=false;b.textContent=old;
+});
+$('#benchclear').addEventListener('click',async()=>{
+  if(!await confirmDlg('Clear benchmarks','Remove all saved benchmark results?','Clear',true))return;
+  try{await api('/api/benchmarks',{method:'DELETE'});loadBenchmarks();loadModels();toast('Benchmark history cleared','ok')}
+  catch(e){toast('Failed: '+e.message,'err')}
+});
+
+/* ============================== private coding eval ============================== */
+let EVALPOLL=null;
+let EVAL_PROG=null,TUNE_ST=null,EVAL_CANCEL_OK=true,EVAL_STARTING=false;
+function paintEvalStatus(p){
+  if(!p)return;
+  EVAL_PROG=p;
+  // The run button stays disabled (with elapsed time) for as long as the server says a run is live.
+  const b=$('#evalrun'),c=$('#evalcancel');
+  if(p.running){
+    const el=p.started?fmtUp(Math.max(0,Date.now()/1000-p.started)):'';
+    b.disabled=true;b.textContent='Running…'+(el?' '+el:'');
+    c.classList.toggle('hide',!EVAL_CANCEL_OK);
+  }else if(!EVAL_STARTING){
+    b.disabled=false;b.textContent='Run task';c.classList.add('hide');c.disabled=false;
+  }
+  const lines=(p.lines||[]).slice(-4);
+  const head=p.running?('running <b>'+esc(p.task)+'</b> — '+esc(p.stage||'')+(p.turn?' (turn '+p.turn+')':'')):'idle';
+  $('#evalstatus').innerHTML=head+(lines.length?'<br><span style="opacity:.75">'+lines.map(esc).join('<br>')+'</span>':'');
+}
+function evalTable(list){
+  if(!list.length){
+    $('#evaltable').innerHTML='<div class="empty"><b>No eval runs recorded yet</b>Load a model, pick a task, and press <b>Run task</b>. Each run is graded by that task&rsquo;s own verifier command on this machine.</div>';
+    return;
+  }
+  $('#evaltable').innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr>'
+    +'<th>Task</th><th>Model</th><th>Result</th><th>Turns</th><th>Time</th><th>When</th>'
+    +'</tr></thead><tbody>'+list.map(r=>'<tr>'
+      +'<td><b>'+esc(r.task)+'</b>'+(r.error?'<br><span class="hint">'+esc(r.error)+'</span>':'')+'</td>'
+      +'<td>'+esc(r.model||'—')+'</td>'
+      +'<td>'+(r.passed?'<span class="tag ok">pass</span>':'<span class="tag err">fail</span>')+'</td>'
+      +'<td>'+(r.turns||0)+'</td>'
+      +'<td>'+(r.seconds||0)+'s</td>'
+      +'<td class="hint">'+esc(ago(r.ts))+'</td></tr>').join('')+'</tbody></table></div>';
+}
+async function loadEval(){
+  try{
+    const d=await api('/api/eval/tasks');
+    const sel=$('#evaltask');
+    if(!(d.tasks||[]).length){
+      sel.innerHTML='<option value="">no tasks manifest</option>';
+      evalTable([]);
+      $('#evaltable').innerHTML='<div class="empty"><b>No eval tasks found</b>Write a manifest to <code>'+esc(d.manifest||'')+'</code> or set <code>eval_tasks</code> in config.json. See eval_bench.py for the record shape.</div>';
+      return;
+    }
+    const cur=sel.value;
+    sel.innerHTML=d.tasks.map(t=>'<option value="'+esc(t.id)+'">'+esc(t.id)+(t.language?' · '+esc(t.language):'')+'</option>').join('');
+    if(cur&&d.tasks.some(t=>t.id===cur))sel.value=cur;
+    evalTable(d.results||[]);
+    paintEvalStatus(d.progress);
+    if(d.progress&&d.progress.running)startEvalPoll();
+  }catch(e){}
+}
+function startEvalPoll(){
+  if(EVALPOLL)return;
+  EVALPOLL=setInterval(async()=>{
+    if(document.hidden||INFLIGHT.evalpoll)return;
+    INFLIGHT.evalpoll=true;
+    try{
+      const p=await api('/api/eval/status');
+      paintEvalStatus(p);
+      if(!p.running){clearInterval(EVALPOLL);EVALPOLL=null;await loadEval();
+        const d=await api('/api/eval/results');
+        const last=(d||[])[0];
+        if(last)toast(last.passed?'Eval passed: '+last.task:'Eval failed: '+last.task,last.passed?'ok':'err',6000);
+      }
+    }catch(e){clearInterval(EVALPOLL);EVALPOLL=null}
+    finally{INFLIGHT.evalpoll=false}
+  },1500);
+}
+$('#evalrun').addEventListener('click',async()=>{
+  const b=$('#evalrun');const id=$('#evaltask').value;
+  if(!id){toast('No eval task selected','err');return}
+  b.disabled=true;b.textContent='Starting…';EVAL_STARTING=true;
+  try{
+    await post('/api/eval/run',{task_id:id});
+    toast('Eval started: '+id,'ok',4000);
+    paintEvalStatus({running:true,task:id,started:Date.now()/1000,lines:[]});
+    startEvalPoll();
+  }catch(e){toast('Eval failed to start: '+e.message,'err',9000);b.disabled=false;b.textContent='Run task'}
+  EVAL_STARTING=false;
+});
+$('#evalcancel').addEventListener('click',async()=>{
+  const c=$('#evalcancel');
+  if(!await confirmDlg('Cancel eval','Stop the running eval task? Its result is not recorded.','Cancel eval',true))return;
+  c.disabled=true;
+  try{
+    const r=await fetch('/api/eval/cancel',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},body:'{}'});
+    if(r.status===401)return authRedirect();
+    if(r.status===404||r.status===405){EVAL_CANCEL_OK=false;c.classList.add('hide');
+      return toast('This panel version cannot cancel an eval; it stops after its current turn','warn',6000);}
+    if(!r.ok)throw new Error(await errText(r));
+    toast('Cancelling eval…','ok');
+  }catch(e){toast('Cancel failed: '+e.message,'err');c.disabled=false}
+});
+$('#evalclear').addEventListener('click',async()=>{
+  if(!await confirmDlg('Clear eval results','Remove all saved eval results?','Clear',true))return;
+  try{await api('/api/eval/results',{method:'DELETE'});loadEval();toast('Eval history cleared','ok')}
+  catch(e){toast('Failed: '+e.message,'err')}
+});
+
+/* ============================== log viewer ============================== */
+// Follow only while the reader is already at the bottom; scrolling up to read pauses it.
+function nearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<48}
+let LOGTEXT='';
+function paintLog(){
+  const f=$('#logfilter').value.trim().toLowerCase();
+  const lines=LOGTEXT?LOGTEXT.split('\n'):[];
+  const shown=lines.filter(l=>!f||l.toLowerCase().includes(f));
+  const html=shown.map(l=>{
+    const e=esc(l);
+    if(/error|failed|exception|abort|refused/i.test(l))return '<span class="e">'+e+'</span>';
+    if(/warn|deprecat/i.test(l))return '<span class="w">'+e+'</span>';
+    if(/^\s*$/.test(l))return '<span class="g">·</span>';
+    return e;
+  }).join('\n');
+  const p=$('#log');
+  if(p.innerHTML!==html){const nb=nearBottom(p);p.innerHTML=html;if($('#logauto').checked&&nb)p.scrollTop=1e9}
+  $('#logn').textContent=lines.length?shown.length+' / '+lines.length+' lines':'';
+}
+async function refreshLog(){
+  try{const d=await api('/api/server/log');
+    if(d.log!==LOGTEXT){LOGTEXT=d.log;paintLog()}}catch(e){}
+}
+$('#logfilter').addEventListener('input',paintLog);
+$('#logauto').addEventListener('change',()=>{if($('#logauto').checked){const p=$('#log');p.scrollTop=1e9}});
+$('#logwrap').addEventListener('change',e=>$('#log').classList.toggle('wrapoff',!e.target.checked));
+$('#logcopy').addEventListener('click',()=>copy(LOGTEXT,'Log'));
+$('#logsave').addEventListener('click',()=>{
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([LOGTEXT],{type:'text/plain'}));
+  a.download='inference-console-'+new Date().toISOString().slice(0,16).replace(/[:T]/g,'-')+'.log';
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000)});
+
+/* ============================== vitals ============================== */
+const VH={gpu:[],cpu:[],mem:[]};let VIT=null,VT=0;
+function pushHist(){
+  if(!VIT)return;
+  const add=(k,v)=>{if(v==null)return;const a=VH[k];a.push(v);if(a.length>70)a.shift()};
+  add('gpu',VIT.gpu?Math.round(100*(VIT.gpu.used_mb||0)/(VIT.gpu.total_mb||1)):null);
+  add('cpu',VIT.cpu?VIT.cpu.percent:null);
+  add('mem',VIT.mem?Math.round(100*VIT.mem.used_gb/VIT.mem.total_gb):null);
+}
+function spark(arr){
+  if(!arr||arr.length<3)return '<div style="height:26px"></div>';
+  const w=100,ht=26,mx=Math.max.apply(null,arr.concat([1]));
+  const pts=arr.map((v,i)=>((i/(arr.length-1))*w).toFixed(1)+','+(ht-1.5-(v/mx)*(ht-4)).toFixed(1)).join(' ');
+  return '<svg class="spark" viewBox="0 0 '+w+' '+ht+'" preserveAspectRatio="none" aria-hidden="true">'
+    +'<polyline points="'+pts+'" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>';
+}
+const lvlCls=p=>p>=90?'err':p>=75?'warn':'';
+function card(o){
+  const mCls=lvlCls(o.pct||0)||(o.meter||'');
+  return '<div class="card" style="margin:0;color:var(--'+(o.tone||'acc')+');'+(o.raw||'')+'">'
+    +'<div class="hd" style="margin-bottom:8px"><h2 style="color:var(--on-surface-variant);font-size:13px">'+o.title+'</h2>'
+    +'<span class="tag" style="color:inherit">'+o.badge+'</span></div>'
+    +'<div class="stat" style="color:var(--on-surface)">'+o.big+'</div>'
+    +'<div class="meter '+mCls+'"><i style="width:'+Math.min(100,o.pct||0)+'%"></i></div>'+spark(o.hist)+'</div>';
+}
+function drawVitals(){
+  if(!VIT){$('#vitals').innerHTML='<div class="empty"><b>No vitals yet</b>Sensors unreadable on this host.</div>';return}
+  const v=VIT;let out='';
+  if(v.gpu){
+    const g=v.gpu,pct=Math.round(100*(g.used_mb||0)/(g.total_mb||1)),idle=g.util===0;
+    const bits=[g.power_w!=null?g.power_w+' W':null,idle?null:(g.fan_rpm?g.fan_rpm+' RPM':null),
+      idle?null:(g.sclk_mhz?g.sclk_mhz+' MHz':null),g.mclk_mhz?g.mclk_mhz+' MHz mem':null].filter(Boolean);
+    out+=card({title:'dGPU VRAM'+(g.stale?' · cached':''),tone:idle?'mut':'primary',pct:pct,
+      badge:(idle?'idle':(g.temp!=null?g.temp+'°C jct':'')+(g.temp_mem!=null?' · '+g.temp_mem+'°C mem':''))+(g.stale?' · stale':'')+' · '+(g.util||0)+'% util',
+      big:n0(g.used_mb)+' <small>/ '+n0(g.total_mb)+' MB</small>',hist:VH.gpu});
+    if(bits.length)out+='<div class="card" style="margin:0"><div class="hd" style="margin-bottom:8px"><h2 style="color:var(--on-surface-variant);font-size:13px">GPU clocks &amp; power</h2></div>'
+      +'<div class="kvs">'+bits.map(b=>'<span class="tag">'+esc(b)+'</span>').join('')+'</div>'
+      +'<p class="hint" style="margin:8px 0 0">Sensors sleep with the card; readings are held until it wakes.</p></div>';
+  }
+  if(v.mem){const p=Math.round(100*v.mem.used_gb/v.mem.total_gb);
+    out+=card({title:'System RAM',tone:'secondary',meter:'sec',pct:p,badge:p+'%',big:v.mem.used_gb+' <small>/ '+v.mem.total_gb+' GB</small>',hist:VH.mem})}
+  if(v.cpu){out+=card({title:'CPU Load',tone:'success',meter:'ok',pct:v.cpu.percent,badge:(v.cpu.cores||'?')+' threads',
+      big:v.cpu.percent+'%',hist:VH.cpu})}
+  Object.keys(v.disk||{}).forEach(k=>{const d=v.disk[k],p=Math.round(100*d.used_gb/d.total_gb);
+    out+=card({title:'Disk '+k,tone:'primary',pct:p,badge:(d.free_gb!=null?d.free_gb+' GB free':p+'%'),big:d.used_gb+' <small>/ '+d.total_gb+' GB</small>'})});
+  if(!out)out='<div class="empty"><b>No vitals yet</b>Sensors unreadable on this host.</div>';
+  $('#vitals').innerHTML=out;
+  $('#vupdatetime').textContent='updated '+Math.max(0,Math.round((Date.now()-VT)/1000))+'s ago';
+  if(v.gpu&&v.gpu.total_mb){
+    const gp=Math.round(100*(v.gpu.used_mb||0)/v.gpu.total_mb);
+    $('#rv-mem-lbl').textContent='VRAM';
+    $('#rv-mem-val').textContent=(v.gpu.used_mb/1024).toFixed(1)+'/'+(v.gpu.total_mb/1024).toFixed(0)+'G';
+    $('#rv-mem-bar').className='meter '+lvlCls(gp);
+    $('#rv-mem-bar').innerHTML='<i style="width:'+Math.min(100,gp)+'%"></i>';
+  }else if(v.mem&&v.mem.total_gb){
+    const mp=Math.round(100*v.mem.used_gb/v.mem.total_gb);
+    $('#rv-mem-lbl').textContent='RAM';
+    $('#rv-mem-val').textContent=v.mem.used_gb+'/'+v.mem.total_gb+'G';
+    $('#rv-mem-bar').className='meter '+lvlCls(mp);
+    $('#rv-mem-bar').innerHTML='<i style="width:'+Math.min(100,mp)+'%"></i>';
+  }
+  if(v.cpu)$('#rv-cpu-val').textContent=v.cpu.percent+'%';
+}
+async function refreshVitals(){
+  try{VIT=await api('/api/vitals');VT=Date.now();pushHist();drawVitals()}catch(e){drawVitals()}
+}
+$('#vrefresh').addEventListener('click',refreshVitals);
+
+/* ============================== chat ============================== */
+let HIST=[],CHATS_CACHE=[],CID=null,BUSY=false,AC=null,PENDING_TRUNC=null,STREAM=null;
+const DEF_SYS='You are a helpful local assistant. Be concise.';
+$('#sysprompt').value=localStorage.getItem('ic.sys')||DEF_SYS;
+function syncSamplingLabels(){
+  $('#sp-temp-v').textContent=Number($('#sp-temp').value).toFixed(2);
+  $('#sp-topp-v').textContent=Number($('#sp-topp').value).toFixed(2);
+  $('#sp-minp-v').textContent=Number($('#sp-minp').value).toFixed(2);
+  $('#sp-rep-v').textContent=Number($('#sp-rep').value).toFixed(2);
+  const mx=Number($('#sp-max').value)||0;
+  $('#sp-max-v').textContent=mx>0?n0(mx)+' tok':'default';
+}
+['sp-temp','sp-topp','sp-minp','sp-rep','sp-max'].forEach(id=>{
+  const saved=localStorage.getItem('ic.'+id);
+  if(saved!=null)$('#'+id).value=saved;
+  $('#'+id).addEventListener('input',()=>{syncSamplingLabels();localStorage.setItem('ic.'+id,$('#'+id).value)});
+});
+syncSamplingLabels();
+$('#sp-reset').addEventListener('click',()=>{
+  $('#sysprompt').value=DEF_SYS;localStorage.setItem('ic.sys',DEF_SYS);
+  const defs={'sp-temp':'0.7','sp-topp':'0.95','sp-minp':'0.05','sp-rep':'1.05','sp-max':'0'};
+  Object.keys(defs).forEach(k=>{$('#'+k).value=defs[k];localStorage.removeItem('ic.'+k);});
+  syncSamplingLabels();toast('Sampling defaults restored','ok',1800);
+});
+$('#sysbtn').addEventListener('click',()=>{
+  const box=$('#sysbox');box.classList.toggle('hide');
+  if(box.classList.contains('hide'))localStorage.setItem('ic.sys',$('#sysprompt').value||DEF_SYS);
+  else $('#sysprompt').focus();
+});
+$('#sysprompt').addEventListener('change',()=>localStorage.setItem('ic.sys',$('#sysprompt').value||DEF_SYS));
+
+function drawChatTarget(){
+  const ct=chatTarget(),t=$('#chatmodel');
+  if(ct){t.className='tag ok';t.textContent=ct.alias+' · :'+ct.port}
+  else{t.className='tag warn';t.textContent='no model loaded'}
+  $('#sendbtn').disabled=BUSY||!ct;
+  $('#chatnote').textContent=ct?'':'Start a model in the Models, Strata, Avalon, or Maya tab to chat.';
+}
+function md(src){
+  const blocks=[];
+  let s=String(src||'').replace(/```(\w*)\n?([\s\S]*?)```/g,(m,lang,code)=>{
+    const clean=String(code).replace(/\n+$/,'');
+    blocks.push('<div class="codewrap"><div class="codebar"><span>'+esc(lang||'code')+'</span>'
+      +'<button type="button" class="btn xs" data-copy="'+esc(clean)+'">Copy code</button></div>'
+      +'<pre><code>'+esc(clean)+'</code></pre></div>');
+    return '\u0000'+(blocks.length-1)+'\u0000';
+  });
+  s=esc(s);
+  s=s.replace(/`([^`\n]+)`/g,'<code>$1</code>');
+  s=s.replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>');
+  s=s.replace(/(^|[\s(])\*([^*\n]+)\*/g,'$1<em>$2</em>');
+  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  s=s.replace(/^#{1,4}\s+(.+)$/gm,'<div class="md-h">$1</div>');
+  s=s.replace(/^(?:[-*]\s+.+(?:\n|$))+/gm,b=>'<ul>'+b.trim().split('\n')
+    .map(l=>'<li>'+l.replace(/^[-*]\s+/,'')+'</li>').join('')+'</ul>');
+  s=s.replace(/^(?:\d+[.)]\s+.+(?:\n|$))+/gm,b=>'<ol>'+b.trim().split('\n')
+    .map(l=>'<li>'+l.replace(/^\d+[.)]\s+/,'')+'</li>').join('')+'</ol>');
+  s=s.replace(/\n{2,}/g,'<br><br>').replace(/\n/g,'<br>');
+  return s.replace(/\u0000(\d+)\u0000/g,(m,i)=>blocks[+i]);
+}
+function addMsg(m,idx){
+  const d=document.createElement('div');
+  d.className='msg '+(m.role==='user'?'u':'a');
+  if(idx!=null)d.dataset.idx=idx;
+  const body=md(m.content||'');
+  const actions=m.role==='user'
+    ?'<div class="bar"><button class="btn xs" data-edit="'+(idx!=null?idx:'')+'">Edit &amp; Resubmit</button><button class="btn xs" data-copy="'+esc(m.content)+'">Copy</button></div>'
+    :(m.content?'<div class="bar"><button class="btn xs" data-regen="'+(idx!=null?idx:'')+'">Regenerate</button><button class="btn xs" data-copy="'+esc(m.content)+'">Copy</button></div>':'');
+  d.innerHTML='<div class="who"><span>'+esc(m.role==='user'?'You':'Assistant')+'</span></div>'
+    +(m.reasoning?'<details><summary>Reasoning trace</summary><div class="think">'+esc(m.reasoning)+'</div></details>':'')
+    +'<div class="ans">'+(body||'<span class="typing">generating response…</span>')+'</div>'
+    +actions;
+  $('#chat').appendChild(d);
+  $('#chat').scrollTop=1e9;
+  return d;
+}
+function redrawThread(){
+  $('#chat').innerHTML='';
+  if(!HIST.length){emptyThread();return;}
+  HIST.forEach((m,i)=>addMsg(m,i));
+}
+$('#chat').addEventListener('click',async e=>{
+  const cp=e.target.closest('[data-copy]');
+  if(cp)return copy(cp.dataset.copy,'Copied');
+  const ed=e.target.closest('[data-edit]');
+  if(ed&&!BUSY){
+    const idx=Number(ed.dataset.edit);
+    const msg=HIST[idx];if(!msg)return;
+    $('#prompt').value=msg.content;autosize();saveDraft();$('#prompt').focus();
+    // Only the local view is cut here; the saved chat is truncated when the edit is sent.
+    HIST=HIST.slice(0,idx);
+    PENDING_TRUNC=CID?{cid:CID,keep:idx}:null;
+    redrawThread();
+    $('#chatnote').textContent='Editing: sending replaces the rest of this chat. Reopen the chat to cancel.';
+    return;
+  }
+  const rg=e.target.closest('[data-regen]');
+  if(rg&&!BUSY){
+    let idx=Number(rg.dataset.regen);
+    if(isNaN(idx)||idx<0)idx=HIST.length-1;
+    let userIdx=idx-1;
+    while(userIdx>=0&&HIST[userIdx].role!=='user')userIdx--;
+    if(userIdx<0)return;
+    const promptText=HIST[userIdx].content;
+    HIST=HIST.slice(0,userIdx);
+    PENDING_TRUNC=CID?{cid:CID,keep:userIdx}:null;
+    redrawThread();
+    $('#prompt').value=promptText;
+    send();
+  }
+});
+function renderChatList(){
+  const q=($('#csearch').value||'').trim().toLowerCase();
+  const cs=CHATS_CACHE.filter(c=>!q||(c.title||'').toLowerCase().includes(q));
+  const delSvg='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+  const renSvg='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 013 3L7 19l-4 1 1-4z"/></svg>';
+  $('#chatlist').innerHTML=cs.length?cs.map(c=>'<div class="citem'+(c.id===CID?' on':'')+'" data-id="'+c.id+'">'
+    +'<span class="t" title="'+esc(c.title)+'">'+esc(c.title||'(untitled)')+'</span>'
+    +'<span class="s">'+(c.msgs||0)+' · '+esc(ago(c.updated||c.created))+'</span>'
+    +'<button class="btn xs" data-ren="'+c.id+'" data-title="'+esc(c.title||'')+'" title="Rename chat" aria-label="Rename chat">'+renSvg+'</button>'
+    +'<button class="btn xs danger" data-del="'+c.id+'" title="Delete chat" aria-label="Delete chat">'+delSvg+'</button></div>').join('')
+    :'<span class="hint">'+(CHATS_CACHE.length?'No matching chats.':'No chats yet — start one below.')+'</span>';
+}
+async function loadChatList(){
+  try{CHATS_CACHE=await api('/api/chats');renderChatList();}catch(e){}
+}
+$('#csearch').addEventListener('input',renderChatList);
+let REN_CID=null;
+$('#ren-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const next=$('#ren-input').value.trim();
+  if(!next||!REN_CID)return;
+  try{
+    await post('/api/chats/'+REN_CID+'/rename',{title:next});
+    if(CID===REN_CID)$('#chattitle').textContent=next;
+    $('#renamedlg').close();loadChatList();toast('Conversation renamed','ok',2000);
+  }catch(err){toast('Rename failed: '+err.message,'err')}
+});
+$('#chatlist').addEventListener('click',async e=>{
+  const ren=e.target.closest('[data-ren]');
+  if(ren){
+    e.stopPropagation();
+    REN_CID=ren.dataset.ren;
+    $('#ren-input').value=ren.dataset.title||'';
+    $('#renamedlg').showModal();
+    $('#ren-input').focus();$('#ren-input').select();
+    return;
+  }
+  const del=e.target.closest('[data-del]');
+  if(del){
+    e.stopPropagation();
+    if(!await confirmDlg('Delete chat','This conversation will be removed from disk.','Delete',true))return;
+    try{await api('/api/chats/'+del.dataset.del,{method:'DELETE'});
+      if(CID===del.dataset.del)newChat();loadChatList()}catch(err){toast('Delete failed: '+err.message,'err')}
+    return;
+  }
+  const it=e.target.closest('[data-id]');if(it)openChat(it.dataset.id);
+});
+async function openChat(id,quiet){
+  try{
+    const c=await api('/api/chats/'+id);CID=id;localStorage.setItem('ic.cid',id);PENDING_TRUNC=null;
+    $('#chattitle').textContent=c.title||'Conversation';
+    HIST=(c.messages||[]).filter(m=>m.role!=='system');
+    redrawThread();loadChatList();return true;
+  }catch(e){if(!quiet)toast('Could not open chat: '+e.message,'err');return false}
+}
+function emptyThread(){
+  $('#chattitle').textContent='Conversation';
+  $('#chat').innerHTML='<div class="empty"><b>New conversation</b>Pick a saved chat on the left, or type a message below.</div>';
+}
+function newChat(){CID=null;HIST=[];PENDING_TRUNC=null;localStorage.removeItem('ic.cid');emptyThread();loadChatList();$('#prompt').focus()}
+$('#newchat').addEventListener('click',newChat);
+
+$('#chatexportmd').addEventListener('click',()=>{
+  if(!HIST.length)return toast('Nothing to export','warn');
+  const mdOut=HIST.map(m=>'### '+(m.role==='user'?'User':'Assistant')+'\n\n'+(m.reasoning?'<think>\n'+m.reasoning+'\n</think>\n\n':'')+m.content).join('\n\n---\n\n');
+  const url=URL.createObjectURL(new Blob([mdOut],{type:'text/markdown'}));
+  const a=document.createElement('a');a.href=url;a.download='chat-'+(CID||'export')+'.md';a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),4000);
+});
+$('#chatexportjson').addEventListener('click',()=>{
+  if(!HIST.length)return toast('Nothing to export','warn');
+  const url=URL.createObjectURL(new Blob([JSON.stringify(HIST,null,2)],{type:'application/json'}));
+  const a=document.createElement('a');a.href=url;a.download='chat-'+(CID||'export')+'.json';a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),4000);
+});
+
+const ta=$('#prompt');
+// Unsent draft survives reloads; cleared when the message is sent.
+function saveDraft(){try{if(ta.value)localStorage.setItem('ic.draft',ta.value);else localStorage.removeItem('ic.draft')}catch(_){}}
+try{const dr=localStorage.getItem('ic.draft');if(dr&&!ta.value)ta.value=dr;}catch(_){}
+ta.addEventListener('input',saveDraft);
+// A reload or tab close mid-stream keeps what has arrived so far (keepalive outlives the page).
+window.addEventListener('pagehide',()=>{
+  saveDraft();
+  const st=STREAM;
+  if(!st||st.saved||!CID)return;
+  const text=st.text();
+  if(!text)return;
+  st.saved=true;
+  try{fetch('/api/chats/append',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-IC':'1'},
+    body:JSON.stringify({id:CID,model:st.alias,role:'assistant',content:text.slice(-18000)+'\n\n(interrupted: page closed mid-reply)',
+      reasoning:st.reasoning().slice(-2000)})})}catch(_){}
+});
+function autosize(){
+  ta.style.height='auto';ta.style.height=Math.min(220,ta.scrollHeight)+'px';
+  const len=ta.value.length;
+  $('#chatcount').textContent=len?(n0(len)+' chars · ~'+n0(Math.ceil(len/4))+' tok'):'';
+}
+ta.addEventListener('input',autosize);
+ta.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
+$('#sendbtn').addEventListener('click',send);
+$('#stopbtn').addEventListener('click',()=>{if(AC)AC.abort()});
+
+async function send(){
+  const q=ta.value.trim();
+  if(!q||BUSY)return;
+  const ct=chatTarget();
+  if(!ct)return toast('Start a model first (Models, Strata, Avalon or Maya tab), or pick a remote host','warn');
+  ta.value='';autosize();saveDraft();
+  const th=$('#chat');if(th.querySelector('.empty'))th.innerHTML='';
+  const um={role:'user',content:q};HIST.push(um);addMsg(um,HIST.length-1);
+  BUSY=true;$('#sendbtn').disabled=true;$('#stopbtn').style.display='';
+  if(PENDING_TRUNC){
+    const pt=PENDING_TRUNC;PENDING_TRUNC=null;
+    if(pt.cid===CID){try{await post('/api/chats/'+CID+'/truncate',{keep:pt.keep})}catch(err){}}
+  }
+  try{
+    const r0=await post('/api/chats/append',{id:CID,model:ct.alias,role:'user',content:q});
+    if(r0&&r0.id){CID=r0.id;localStorage.setItem('ic.cid',CID);loadChatList();}
+  }catch(e){}
+  const asstIdx=HIST.length;
+  const box=addMsg({role:'assistant',content:''},asstIdx);
+  const ans=box.querySelector('.ans'),who=box.querySelector('.who');
+  AC=new AbortController();
+  let buff='',bufa='',t0=0,toks=0,stopped=false,hadErr=false;
+  const stream={alias:ct.alias,saved:false,text:()=>bufa||'',reasoning:()=>buff||''};STREAM=stream;
+  const payload={
+    messages:[{role:'system',content:$('#sysprompt').value||DEF_SYS}].concat(HIST.map(m=>({role:m.role,content:m.content}))),
+    temperature:Number($('#sp-temp').value),
+    top_p:Number($('#sp-topp').value),
+    min_p:Number($('#sp-minp').value),
+    repeat_penalty:Number($('#sp-rep').value)
+  };
+  const mx=Number($('#sp-max').value)||0;
+  if(mx>0)payload.max_tokens=mx;
+  try{
+    const r=await fetch('/api/chat'+(ct.target?'?target='+encodeURIComponent(ct.target):''),{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},signal:AC.signal,
+      body:JSON.stringify(payload)});
+    if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+    if(!r.ok){hadErr=true;const d=await errText(r);ans.innerHTML='<span style="color:var(--err)">'+esc(/no model/i.test(d)?'No model running. Load one first.':'error: '+d)+'</span>'}
+    else{
+      const rd=r.body.getReader(),dec=new TextDecoder();let sbuf='';
+      for(;;){
+        const it=await rd.read();if(it.done)break;
+        sbuf+=dec.decode(it.value,{stream:true});
+        const lines=sbuf.split('\n');sbuf=lines.pop();
+        for(const ln of lines){
+          if(ln.indexOf('data: ')!==0)continue;
+          const d=ln.slice(6);if(d==='[DONE]')continue;
+          try{
+            const j=JSON.parse(d);
+            if(t0===0)t0=performance.now();
+            const dl=(j.choices&&j.choices[0]&&j.choices[0].delta)||{};
+            if(dl.reasoning_content){buff+=dl.reasoning_content;
+              let de=box.querySelector('details');
+              if(!de){de=document.createElement('details');de.open=true;de.innerHTML='<summary>Reasoning trace</summary><div class="think"></div>';
+                box.insertBefore(de,ans)}
+              de.querySelector('.think').textContent=buff}
+            if(dl.content){bufa+=dl.content;ans.innerHTML=md(bufa)}
+            if(j.usage&&j.usage.completion_tokens)toks=j.usage.completion_tokens;
+          }catch(e){}
+        }
+        $('#chat').scrollTop=1e9;
+      }
+    }
+  }catch(e){
+    if(e.name==='AbortError'){stopped=true;ans.innerHTML=md(bufa||buff||'(stopped)')}
+    else{hadErr=true;ans.innerHTML='<span style="color:var(--err)">'+esc('error: '+e.message)+'</span>'}
+  }
+  const finalText=bufa||buff||'';
+  const secs=Math.max(.001,(performance.now()-(t0||performance.now()))/1000);
+  const tps=toks?(toks/secs).toFixed(1):Math.round((finalText.length/4)/secs);
+  who.innerHTML='<span>Assistant</span><span class="tag mut">'+(stopped?'stopped · ':hadErr?'error · ':'')+tps+' tok/s · '+esc(ct.alias)+'</span>';
+  STREAM=null;
+  if(finalText&&!hadErr){
+    box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs" data-regen="'+asstIdx+'">Regenerate</button><button class="btn xs" data-copy="'+esc(finalText)+'">Copy</button></div>');
+    HIST.push({role:'assistant',content:finalText,reasoning:buff});
+    // pagehide already stored a partial copy (page came back from bfcache): replace it.
+    const fix=stream.saved&&CID?post('/api/chats/'+CID+'/truncate',{keep:asstIdx}).catch(()=>{}):Promise.resolve();
+    fix.then(()=>post('/api/chats/append',{id:CID,model:ct.alias,role:'assistant',content:finalText,reasoning:buff}))
+      .then(r=>{if(r&&r.id){CID=r.id;loadChatList()}}).catch(()=>{});
+  }else if(hadErr){
+    // Retry reuses Regenerate: it re-sends the user message right above this reply.
+    box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs primary" data-regen="'+asstIdx+'">Retry</button></div>');
+  }
+  BUSY=false;AC=null;$('#stopbtn').style.display='none';drawChatTarget();ta.focus();
+}
+
+/* ============================== agents registry ============================== */
+let AGSRC=null; // null = auto (panel first); 'panel' | 'avalon' | 'strata' | 'maya' pins the source
+let AGRES='';  // last Apply's per-agent result rows, kept across post-Apply re-render
+async function openAgentsDlg(source,keepResults){
+  AGSRC=source||null;
+  if(!keepResults)AGRES='';
+  let d;try{d=await api('/api/agents')}catch(e){return toast('Failed: '+e.message,'err')}
+  const reg=(d.registry&&d.registry.agents)||{};
+  const srcs=d.sources||{};
+  const tgts=d.targets||{};
+  const selSrc=AGSRC||'auto';
+  const targetFor=s=>{
+    if(s==='auto')return d.running?{alias:d.running[0],port:d.running[1],source:d.running[3]||''}:null;
+    return tgts[s]||null;
+  };
+  const fmtTarget=t=>t?(esc(t.alias)+' @ :'+t.port+(t.source?' ('+esc(t.source)+')':'')):'nothing running';
+  const srcOpts=['auto','panel','avalon','strata','maya'].map(s=>{
+    const t=targetFor(s);
+    const up=Boolean(t||(s!=='auto'&&srcs[s]));
+    return '<option value="'+s+'"'+(s===selSrc?' selected':'')+'>'+s
+      +(s==='auto'?' (first running)':(up?(t?' · '+t.alias+' @ :'+t.port:' · running'):' · stopped'))+'</option>';
+  }).join('');
+  const curT=targetFor(selSrc);
+  const srcOk=selSrc==='auto'?Boolean(d.running):Boolean(srcs[selSrc]);
+  const rows=d.agents.map(a=>{
+    const r=reg[a.id];
+    return '<label class="frow"><input type="checkbox" class="agchk" value="'+esc(a.id)+'"'+(r?' checked':'')+'>'
+      +'<span style="flex:1;min-width:0"><b>'+esc(a.label)+'</b>'
+      +(r?' <span class="tag ok">'+esc(r.alias)+'@'+r.port+' · '+esc(ago(r.synced_at))+'</span>':'')
+      +'<br><span class="hint mono">'+esc(a.hint||'')+'</span></span></label>';
+  }).join('');
+  const dlg=$('#agentsdlg');
+  $('#ag-body').innerHTML='<p style="margin:0 0 8px;color:var(--fg-2)">Writes each selected agent config to point at <b id="ag-target">'+fmtTarget(curT)+'</b>.</p>'
+    +'<div style="display:flex;gap:8px;align-items:center;margin:0 0 8px"><label class="hint" for="ag-src">Source</label>'
+    +'<select id="ag-src" style="flex:1">'+srcOpts+'</select>'
+    +'<button type="button" class="btn xs" id="ag-all">All</button>'
+    +'<button type="button" class="btn xs" id="ag-none">None</button></div>'
+    +'<p class="hint'+(srcOk?' hide':'')+'" id="ag-src-warn" style="margin:0 0 8px;color:var(--warn,#c80)">'
+    +(srcOk?'':(selSrc==='auto'?'No server is running — start an engine first.':'The '+esc(selSrc)+' server isn’t running — start it on its tab, or pick another source.'))+'</p>'
+    +agProxyRow(d.proxy)
+    +'<div style="max-height:42vh;overflow:auto">'+rows+'</div>'
+    +'<div id="agres" style="margin-top:10px">'+AGRES+'</div>';
+  $('#ag-src').addEventListener('change',e=>{
+    const v=e.target.value;
+    AGSRC=v==='auto'?null:v;
+    const t=targetFor(v);
+    $('#ag-target').innerHTML=fmtTarget(t);
+    const w=$('#ag-src-warn');
+    const ok=v==='auto'?Boolean(d.running):Boolean(srcs[v]);
+    if(!ok){
+      w.textContent=v==='auto'?'No server is running — start an engine first.':'The '+v+' server isn’t running — start it on its tab, or pick another source.';
+      w.classList.remove('hide');
+    }else w.classList.add('hide');
+  });
+  $('#ag-all').addEventListener('click',()=>$$('.agchk',$('#agentsdlg')).forEach(x=>x.checked=true));
+  $('#ag-none').addEventListener('click',()=>$$('.agchk',$('#agentsdlg')).forEach(x=>x.checked=false));
+  if(!dlg.open)dlg.showModal();
+  if(keepResults&&AGRES){const ar=$('#agres');if(ar)ar.scrollIntoView({block:'nearest'});}
+}
+$('#agentsbtn').addEventListener('click',()=>openAgentsDlg(null,false));
+$('#avalonagentsbtn').addEventListener('click',()=>openAgentsDlg('avalon',false));
+$('#strataagentsbtn').addEventListener('click',()=>openAgentsDlg('strata',false));
+$('#mayaagentsbtn').addEventListener('click',()=>openAgentsDlg('maya',false));
+$('#ag-apply').addEventListener('click',async()=>{
+  const apply=$('#ag-apply');
+  const picks=$$('.agchk',$('#agentsdlg')).filter(x=>x.checked).map(x=>x.value);
+  if(!picks.length){
+    const ar=$('#agres');
+    if(ar){ar.innerHTML='<div class="frow" style="cursor:default"><span class="tag warn">select</span><span class="p">Pick at least one agent checkbox above, then click Apply.</span></div>';ar.scrollIntoView({block:'nearest'});}
+    return toast('Pick at least one agent','warn');
+  }
+  apply.disabled=true;apply.textContent='Applying…';
+  let r;try{r=await post('/api/agents/sync',{agents:picks,source:AGSRC||'auto',proxy:Boolean($('#ag-proxy')&&$('#ag-proxy').checked)})}
+  catch(e){
+    apply.disabled=false;apply.textContent='Apply';
+    const ar=$('#agres');
+    if(ar){ar.innerHTML='<div class="frow" style="cursor:default"><span class="tag err">error</span><span class="p">'+esc(e.message)+'</span></div>';ar.scrollIntoView({block:'nearest'});}
+    return toast('Sync failed: '+e.message,'err',12000);
+  }
+  const rs=Object.keys(r.results).map(k=>r.results[k]);
+  const okN=rs.filter(v=>v.ok).length;
+  AGRES='<div class="hint" style="margin-bottom:4px">Registered <b>'+okN+' of '+picks.length+'</b> for <b>'+esc(r.alias)+' @ :'+r.port+'</b></div>'
+    +Object.keys(r.results).map(k=>{const v=r.results[k];
+    return '<div class="frow" style="cursor:default"><span class="tag '+(v.ok?'ok':'err')+'">'+(v.ok?'ok':'fail')+'</span>'
+      +'<span class="p" title="'+esc(v.detail)+'">'+esc(k)+' — '+esc(v.detail)+'</span></div>'}).join('');
+  apply.disabled=false;apply.textContent='Apply';
+  toast('Registered '+okN+' of '+picks.length+' agent'+(picks.length>1?'s':''), okN===picks.length?'ok':(okN===0?'err':'warn'), 8000);
+  openAgentsDlg(AGSRC,true);  // re-render so the registry tags show the new alias/port
+  pollStatus();
+});
+
+/* ============================== strata ============================== */
+let STLOGTEXT='',STPRESETS=[];
+async function loadStrata(){
+  try{
+    const s=await api('/api/strata/status');STRATA=s;drawStrata(s);drawHeader();drawChatTarget();
+    if(s.running)loadStrataKey();
+    else $('#stratakeychip').classList.add('hide');
+  }catch(e){}
+}
+function drawStrata(s){
+  const chip=$('#stratchip');
+  chip.textContent=!s.installed?'not installed':s.running?(s.health==='ready'?'serving · ready':'starting…'):'stopped';
+  chip.className='tag '+(s.running?(s.health==='ready'?'ok':'warn'):(s.installed?'mut':'err'));
+  $('#stratainstall').classList.toggle('hide',!!s.installed);
+  if(!s.installed)$('#stratainstcmd').textContent=s.install_cmd||'';
+  $('#stratadetail').innerHTML=s.installed?
+    [['bin',s.bin||''],['health',s.health||''],['port',s.port?':'+s.port:'—']]
+      .concat(s.model?[['model',s.model]]:[],s.preset?[['preset',s.preset]]:[],s.version?[['version',s.version]]:[])
+      .map(kv=>'<span class="tag">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
+    +(s.raw?'<details style="margin-top:6px"><summary class="hint">raw strata launch --status output</summary><pre class="log" style="max-height:200px">'+esc(s.raw)+'</pre></details>':'')
+    :'<span class="hint">'+esc(s.note||'')+'</span>';
+  $('#stratastopbtn').disabled=!(s.running);
+  const p=stLastPreset(),sb=$('#st-start');
+  sb.classList.toggle('hide',!(s.installed&&!s.running&&p));
+  if(p)sb.textContent='Start '+p.name;
+}
+function stLastPreset(){
+  return STPRESETS.length?[...STPRESETS].sort((a,b)=>String(b.last_used||'').localeCompare(String(a.last_used||'')))[0]:null;
+}
+
+async function pollStrataTelemetry(){
+  const card=$('#stratametricscard');
+  if(!(STRATA&&STRATA.running)){card.classList.add('hide');return;}
+  try{
+    const d=await api('/api/strata/telemetry');
+    if(!d.ready||!d.metric_keys||!d.metric_keys.length){card.classList.add('hide');return;}
+    card.classList.remove('hide');
+    $('#st-metrics-chip').textContent=':'+d.port+' · '+d.metric_keys.length+' metrics';
+    const keys=d.metric_keys.slice(0,18);
+    $('#st-metrics').innerHTML=keys.map(k=>{
+      const v=d.metrics[k];
+      const fmt=Number.isInteger(v)?n0(v):Number(v).toFixed(2);
+      return '<span class="tag">'+esc(k)+' <b>'+esc(fmt)+'</b></span>';
+    }).join('');
+  }catch(e){card.classList.add('hide')}
+}
+function stForm(){
+  const sets=$('#st-set').value.trim().split(/\s+/).filter(x=>x.includes('='));
+  return {
+    preset:$('#st-preset').value||null,family:$('#st-family').value||null,
+    model:$('#st-model').value.trim()||null,model_path:$('#st-modelpath').value.trim()||null,
+    context:$('#st-context').value||null,kv:$('#st-kv').value||null,
+    parallel:Number($('#st-parallel').value)||null,vision:$('#st-vision').value||null,
+    mtp:$('#st-mtp').value||null,drafting:$('#st-drafting').value||null,
+    gpu:$('#st-gpu').value.trim()||null,tune:$('#st-tune').value||null,
+    retune:$('#st-retune').checked,access:$('#st-access').value||null,
+    port:Number($('#st-port').value)||null,no_api_key:$('#st-nokey').checked,
+    new_key:$('#st-newkey').checked,save_preset:$('#st-savepreset').value.trim()||null,
+    restart:$('#st-restart').checked,set_:sets.length?sets:null
+  };
+}
+// POSIX shell quoting for the copyable preview (model paths often contain spaces).
+function shq(v){
+  v=String(v);
+  if(v==='')return "''";
+  if(/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(v))return v;
+  return "'"+v.replace(/'/g,"'\\''")+"'";
+}
+function stPreview(){
+  const f=stForm();let c='strata launch';
+  if(!f.access&&MODEL_HOST_STATE.lan)f.access='lan';
+  const map={preset:'--preset',family:'--family',model:'--model',model_path:'--model-path',
+             context:'--context',kv:'--kv',vision:'--vision',mtp:'--mtp',drafting:'--drafting',
+             gpu:'--gpu',tune:'--tune',access:'--access',save_preset:'--save-preset'};
+  for(const k in map)if(f[k])c+=' '+map[k]+' '+shq(f[k]);
+  if(f.parallel)c+=' --parallel '+f.parallel;
+  if(f.port)c+=' --port '+f.port;
+  (f.set_||[]).forEach(kv=>c+=' --set '+shq(kv));
+  if(f.retune)c+=' --retune';
+  if(f.no_api_key)c+=' --no-api-key';
+  if(f.new_key)c+=' --new-key';
+  if(f.restart)c+=' --restart';
+  c+=' --yes --no-tui';
+  $('#st-cmd').textContent=c;
+}
+$$('#strataformcard input,#strataformcard select').forEach(el=>el.addEventListener('input',stPreview));
+function ctxWord(n){n=Number(n);if(!n||n<=0)return '';
+  if(n%(1024*1024)===0)return (n/(1024*1024))+'m';
+  if(n%1024===0)return (n/1024)+'k';
+  return String(n)}
+function stApplyPreset(p){
+  // Fill the form from a preset's own saved fields so "Launch options…" reflects the setup
+  // that exists, instead of starting blank and letting strata pick a model to download.
+  if(!p||!p.name)return;
+  const setV=(id,v)=>{if(v!==undefined&&v!==null&&v!=='')$(id).value=String(v)};
+  const setSel=(id,v)=>{const el=$(id);if(v===undefined||v===null||v==='')return;
+    if([...el.options].some(o=>o.value===String(v)))el.value=String(v)};
+  $('#st-preset').value=p.name;
+  setSel('#st-family',p.family);
+  setV('#st-model',p.model);
+  setV('#st-modelpath',p.model_path);
+  setSel('#st-context',ctxWord(p.context));
+  setSel('#st-kv',p.kv);
+  setSel('#st-parallel',p.parallel);
+  setSel('#st-vision',p.vision);
+  setSel('#st-mtp',p.mtp);
+  setSel('#st-drafting',p.drafting);
+  setV('#st-gpu',typeof p.gpus==='string'||typeof p.gpus==='number'?p.gpus:(p.gpus&&p.gpus.join?p.gpus.join(','):''));
+  setSel('#st-tune',p.tune);
+  setSel('#st-access',p.access);
+  setV('#st-port',p.port);
+  stPreview();
+}
+const stApplyPresetByName=n=>stApplyPreset(STPRESETS.find(p=>p.name===n));
+$('#st-preset').addEventListener('change',()=>stApplyPresetByName($('#st-preset').value));
+$('#st-toggleform').addEventListener('click',()=>{
+  $('#strataformcard').classList.toggle('hide');
+  if(!$('#strataformcard').classList.contains('hide')&&!$('#st-preset').value)
+    stApplyPreset(stLastPreset());
+  else stPreview();
+});
+$('#st-copycmd').addEventListener('click',()=>copy($('#st-cmd').textContent,'Strata command'));
+$('#stratacopyinst').addEventListener('click',()=>copy($('#stratainstcmd').textContent,'Install command'));
+async function loadStrataPresets(){
+  if(!$('#st-presets'))return;
+  try{
+    const d=await api('/api/strata/presets');
+    const ps=(d.presets||[]).map(p=>typeof p==='string'?{name:p}:(p&&p.name?p:null)).filter(Boolean);
+    STPRESETS=ps;
+    const xSvg='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:11px;height:11px"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+    $('#st-presets').innerHTML=ps.length?ps.map(p=>'<span class="tag">'+esc(p.name)
+      +(p.context?' · '+esc(p.context):'')+(p.model?' · '+esc(p.model):'')
+      +' <button class="btn xs" data-stp="'+esc(p.name)+'" data-act="use">Use</button>'
+      +' <button class="btn xs danger" data-stp="'+esc(p.name)+'" data-act="del" title="Delete preset" aria-label="Delete preset">'+xSvg+'</button></span>').join('')
+      :'<span class="hint">'+(d.error?(/not found/i.test(d.error)?'Install Strata to see its presets here.':'Could not list Strata presets: '+esc(d.error)):'No saved presets yet. Name one in the launch form to save this exact configuration.')+'</span>';
+    const sel=$('#st-preset'),cur=sel.value;
+    sel.value=cur;
+    if(STRATA)drawStrata(STRATA);
+  }catch(e){}
+}
+$('#st-refreshpresets').addEventListener('click',loadStrataPresets);
+$('#st-presets').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-stp]');if(!b)return;
+  if(b.dataset.act==='use'){stApplyPresetByName(b.dataset.stp);toast('Preset '+b.dataset.stp+' loaded','ok')}
+  else{
+    if(!await confirmDlg('Delete preset','Delete Strata preset <b>'+esc(b.dataset.stp)+'</b>?','Delete',true))return;
+    try{await post('/api/strata/presets/delete',{name:b.dataset.stp});loadStrataPresets();toast('Preset deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err',8000)}
+  }
+});
+function stOut(txt){const o=$('#st-out');o.classList.remove('hide');o.textContent=txt}
+$('#st-plan').addEventListener('click',async()=>{
+  const b=$('#st-plan');b.disabled=true;b.textContent='Planning…';
+  try{
+    const r=await post('/api/strata/launch',Object.assign(stForm(),{plan:true}));
+    stOut(r.json?JSON.stringify(r.json,null,1):(r.raw||r.error||'(empty plan)'));
+  }catch(e){stOut('Plan failed: '+e.message)}
+  b.disabled=false;b.textContent='Preview plan (read-only)';
+});
+async function stLaunchConfirm(form,btn){
+  const old=btn.textContent;
+  // Read-only plan first, so the confirm states what strata will actually do with the
+  // files on this machine instead of warning about a download that is not coming.
+  btn.disabled=true;btn.textContent='Checking plan…';
+  let msg='Strata may download model files (tens of GB) and load a server into memory. Continue?';
+  let local=false;
+  try{
+    const r=await post('/api/strata/launch',Object.assign({},form,{plan:true}));
+    const m=r.json&&r.json.plan&&r.json.plan.model;
+    if(m&&m.own_files)local=true;   // nothing to fetch: no download warning, just launch
+    else if(m)msg=esc(m.title||'The model')+' is not on this machine, so Strata will download '
+      +(m.model_gb!=null?m.model_gb+' GB':'it')+'. Load the server into memory?';
+  }catch(e){}
+  btn.disabled=false;btn.textContent=old;
+  if(!local&&!await confirmDlg('Launch Strata',msg,'Launch',true))return;
+  btn.disabled=true;btn.textContent='Launching…';
+  try{
+    const r=await post('/api/strata/launch',form);
+    toast('Strata launch accepted — loading…','ok',4000);
+    if(r.state){STRATA=r.state;drawStrata(STRATA)}
+    pollStatus(true);loadStrataPresets();
+  }catch(e){toast('Strata launch failed: '+e.message,'err',15000)}
+  btn.disabled=false;btn.textContent=old;
+}
+$('#st-launch').addEventListener('click',()=>stLaunchConfirm(stForm(),$('#st-launch')));
+$('#st-start').addEventListener('click',()=>{
+  const p=stLastPreset();
+  if(p)stLaunchConfirm({preset:p.name},$('#st-start'));
+});
+$('#stratastopbtn').addEventListener('click',async()=>{
+  if(!await confirmDlg('Stop Strata','Unload the Strata model?','Stop',true))return;
+  try{const r=await post('/api/strata/stop');STRATA=r.state;drawStrata(STRATA);pollStatus(true);toast('Strata stopped','ok')}
+  catch(e){toast('Stop failed: '+e.message,'err',8000)}
+});
+$('#stratadoctor').addEventListener('click',async()=>{
+  const b=$('#stratadoctor');b.disabled=true;b.textContent='Doctor running…';
+  try{const d=await api('/api/strata/doctor');$('#strataformcard').classList.remove('hide');stOut(d.raw||d.error||'(no output)')}
+  catch(e){toast('Doctor failed: '+e.message,'err')}
+  b.disabled=false;b.textContent='Run doctor';
+});
+$('#strataupdate').addEventListener('click',async()=>{
+  const b=$('#strataupdate');b.disabled=true;b.textContent='Checking…';
+  try{
+    const d=await api('/api/strata/update');
+    $('#strataformcard').classList.remove('hide');
+    stOut(d.json?JSON.stringify(d.json,null,1):(d.raw||d.error||'(no output)'));
+  }catch(e){toast('Update check failed: '+e.message,'err')}
+  b.disabled=false;b.textContent='Check update';
+});
+$('#stratakeychip').addEventListener('click',async()=>{
+  const c=$('#stratakeychip');
+  if(c.dataset.revealed==='1'){c.textContent='key '+(c.dataset.masked||'');c.dataset.revealed='0';return}
+  try{const k=await api('/api/strata/key?reveal=1');if(k.key){c.textContent='key '+k.key;c.dataset.revealed='1'}}
+  catch(e){toast('Could not read key: '+e.message,'err')}
+});
+async function loadStrataKey(){
+  try{
+    const k=await api('/api/strata/key');
+    const c=$('#stratakeychip');
+    if(k.key_set){
+      c.dataset.masked=k.masked;
+      if(c.dataset.revealed!=='1')c.textContent='key '+k.masked+' (click to reveal)';
+      c.classList.remove('hide');
+    }else c.classList.add('hide');
+  }catch(e){}
+}
+function paintFilteredLog(el,text,filterId,autoId,countId){
+  const f=($(filterId)&&$(filterId).value||'').trim().toLowerCase();
+  const lines=text?text.split('\n'):[];
+  const shown=lines.filter(l=>!f||l.toLowerCase().includes(f));
+  const html=shown.map(l=>{
+    const e=esc(l);
+    if(/error|failed|exception|abort|refused/i.test(l))return '<span class="e">'+e+'</span>';
+    if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
+    return e;
+  }).join('\n');
+  if(el.innerHTML!==html){const nb=nearBottom(el);el.innerHTML=html;if((!autoId||$(autoId).checked)&&nb)el.scrollTop=1e9;}
+  if(countId&&$(countId))$(countId).textContent=lines.length?shown.length+' / '+lines.length+' lines':'';
+}
+async function refreshStrataLog(){
+  try{const d=await api('/api/strata/log');STLOGTEXT=d.log||'';paintFilteredLog($('#stratalog'),STLOGTEXT,'#stlogfilter','#stlogauto','#stlogn')}catch(e){}
+}
+$('#stlogfilter').addEventListener('input',()=>paintFilteredLog($('#stratalog'),STLOGTEXT,'#stlogfilter','#stlogauto','#stlogn'));
+$('#stlogauto').addEventListener('change',()=>{if($('#stlogauto').checked)$('#stratalog').scrollTop=1e9});
+$('#stlogcopy').addEventListener('click',()=>copy(STLOGTEXT,'Strata log'));
+
+/* ============================== avalon & optimizer ============================== */
+let ASEL=null,ALIST=[],AVSNAPS=[],AVLOGTEXT='',AV_PROF_SIG='',AV_TGT_SIG='',AV_SNAP_SIG='';
+async function loadAvalon(forceAux){
+  try{
+    ALIST=await api('/api/avalon/profiles');AV=await api('/api/avalon/status');
+    if(!ASEL||!ALIST.some(p=>p.key===ASEL))ASEL=(AV&&AV.running&&AV.profile)||'';
+    if(!ASEL&&ALIST.length)ASEL=(ALIST.find(p=>p.available)||ALIST[0]).key;
+    const pSig=JSON.stringify({s:ASEL,r:AV.running,p:AV.profile,a:ALIST.map(x=>[x.key,x.available,x.label])});
+    if(pSig!==AV_PROF_SIG){
+      AV_PROF_SIG=pSig;
+      $('#avalonprofiles').innerHTML=ALIST.map(p=>'<label class="frow" style="align-items:flex-start;padding:10px 11px">'
+        +'<input type="radio" name="sprof" value="'+esc(p.key)+'"'+(p.key===ASEL?' checked':'')+(p.available?'':' disabled')+'>'
+        +'<span style="flex:1;min-width:0"><b>'+esc(p.label)+'</b>'
+        +(AV.running&&AV.profile===p.key?' <span class="tag ok">running</span>':'')
+        +(p.available?'':' <span class="tag err">config missing</span>')
+        +'<br><span class="hint">'+esc(p.desc)+'</span><br><span class="tag ok" style="margin-top:4px">'+esc(p.speed)+'</span></span></label>').join('');
+      $$('#avalonprofiles input[name=sprof]').forEach(r=>r.addEventListener('change',()=>{ASEL=r.value;loadAvalon();previewAvalonTune()}));
+    }
+    const c=$('#avalonchip');
+    c.textContent=AV.running?(AV.state==='ready'?'avalon · ready':'avalon · loading'):'avalon · stopped';
+    c.className='tag '+(AV.running?(AV.state==='ready'?'ok':'warn'):'mut');
+    $('#avalondetail').innerHTML=AV.running
+      ?[['pid',AV.pid||'?'],AV.adopted?['source','adopted']:null,['up',fmtUp(AV.uptime||0)],
+        ['ctx',AV.max_context?n0(AV.max_context):'…'],['port',':'+(AV.port||8086)]]
+        .filter(Boolean).map(kv=>'<span class="tag">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
+        +(AV.model?'<span class="tag mut">'+esc(AV.model)+'</span>':'')
+      :'<span class="hint">Avalon is stopped. Choose a profile below or open Config Optimizer &amp; Tuning.</span>';
+    $('#avalonstart').disabled=!ASEL||!ALIST.some(p=>p.key===ASEL&&p.available);
+    $('#avalonstop').disabled=!AV.running;
+    const tp=ALIST.find(p=>p.key===ASEL);
+    if(tp&&tp.saved&&!$('#avalontunebox').dataset.loaded){
+      $('#avalontunebox').dataset.loaded='1';
+      setAvalonTuneForm(tp.saved);
+    }
+    const selProf=ALIST.find(p=>p.key===ASEL);
+    if(selProf&&selProf.cmd_preview&&!$('#avcmdpreview').textContent)$('#avcmdpreview').textContent=selProf.cmd_preview;
+    drawHeader();drawChatTarget();
+    if(forceAux||!AV_SNAP_SIG)loadAvalonSnaps();
+    if(forceAux||!AV_TGT_SIG)loadAvalonTargets();
+  }catch(e){}
+}
+function syncAvCtxLabel(){
+  const v=Number($('#av-ctx').value)||0;
+  $('#av-ctx-lbl').textContent=v?n0(v)+' tok':'default';
+}
+function getAvalonTuneForm(){
+  const num=v=>{const s=String(v).trim();if(s==='')return null;const n=Number(s);return isNaN(n)?null:n};
+  return {
+    profile:ASEL||'flagship',
+    ctx:Number($('#av-ctx').value)||0,
+    batch:num($('#av-batch').value),
+    ubatch:num($('#av-ubatch').value),
+    ctk:$('#av-ctk').value,
+    ctv:$('#av-ctv').value,
+    draft_n:num($('#av-draft').value),
+    ubd:num($('#av-ubd').value),
+    parallel:Number($('#av-np').value)||0,
+    device:$('#av-device').value||null,
+    ngl:num($('#av-ngl').value),
+    n_cmoe:num($('#av-cmoe').value),
+    fa:$('#av-fa').value||null,
+    threads:num($('#av-threads').value),
+    mlock:$('#av-mlock').value==='on'?true:null
+  };
+}
+function setAvalonTuneForm(t){
+  const v=x=>(x==null||x==='')?'':String(x);
+  $('#av-ctx').value=String(t.ctx||0);
+  syncAvCtxLabel();
+  $('#av-batch').value=v(t.batch);
+  $('#av-ubatch').value=v(t.ubatch);
+  $('#av-ctk').value=t.ctk||'';
+  $('#av-ctv').value=t.ctv||'';
+  $('#av-draft').value=v(t.draft_n);
+  $('#av-ubd').value=v(t.ubd);
+  $('#av-np').value=String(t.parallel||0);
+  $('#av-device').value=t.device||'ROCm0';
+  $('#av-ngl').value=v(t.ngl);
+  $('#av-cmoe').value=v(t.n_cmoe);
+  $('#av-fa').value=t.fa||'';
+  $('#av-threads').value=v(t.threads);
+  $('#av-mlock').value=t.mlock?'on':'';
+}
+async function previewAvalonTune(){
+  syncAvCtxLabel();
+  try{
+    const r=await post('/api/avalon/tune',Object.assign(getAvalonTuneForm(),{preview:true}));
+    $('#avcmdpreview').textContent=r.cmd_preview||'';
+  }catch(e){}
+}
+$('#avalontunebtn').addEventListener('click',()=>{
+  const box=$('#avalontunebox');box.classList.toggle('hide');
+  if(!box.classList.contains('hide'))previewAvalonTune();
+});
+$$('#avalontunebox input, #avalontunebox select').forEach(el=>el.addEventListener('change',previewAvalonTune));
+$$('#avalontunebox [data-avopt]').forEach(b=>b.addEventListener('click',()=>{
+  const k=b.dataset.avopt;
+  if(k==='speed'){ASEL='prefast';setAvalonTuneForm({ctx:65536,batch:2048,ubatch:512,ctk:'q8_0',ctv:'q8_0',draft_n:4,ubd:512,parallel:1});}
+  else if(k==='balanced'){ASEL='compact';setAvalonTuneForm({ctx:65536,batch:2048,ubatch:512,ctk:'q8_0',ctv:'q8_0',draft_n:3,ubd:512,parallel:1});}
+  else if(k==='max_ctx'){ASEL='flagship';setAvalonTuneForm({ctx:131072,batch:2048,ubatch:512,ctk:'q8_0',ctv:'q8_0',draft_n:0,ubd:0,parallel:1});}
+  else{setAvalonTuneForm({});}
+  previewAvalonTune();loadAvalon();
+}));
+$('#avcopycmd').addEventListener('click',()=>copy($('#avcmdpreview').textContent,'Avalon command'));
+$('#avsavetune').addEventListener('click',async()=>{
+  try{await post('/api/avalon/tune',getAvalonTuneForm());toast('Avalon tuning saved','ok');loadAvalon();}
+  catch(e){toast('Failed: '+e.message,'err')}
+});
+$('#avapplystart').addEventListener('click',async()=>{
+  try{await post('/api/avalon/tune',getAvalonTuneForm());$('#avalonstart').click();}
+  catch(e){toast('Failed: '+e.message,'err')}
+});
+/* ---- avalon target picker ---- */
+async function loadAvalonTargets(){
+  try{
+    const d=await api('/api/avalon/targets');
+    const sig=JSON.stringify(d);
+    if(sig===AV_TGT_SIG||document.activeElement===$('#avtargetsel'))return;
+    AV_TGT_SIG=sig;
+    const sel=$('#avtargetsel');
+    sel.innerHTML=(d.targets||[]).map(t=>'<option value="'+esc(t.path)+'"'+(t.current?' selected':'')+'>'
+      +esc(t.base)+(t.size_h?' · '+esc(t.size_h):'')+(t.shards>1?' · '+t.shards+' shards':'')+(t.draft?' · MTP':'')+'</option>').join('');
+    $('#avtargetdraft').textContent=d.has_draft?'MTP draft available':'no MTP draft for this pack';
+  }catch(e){}
+}
+$('#avtargetsel').addEventListener('change',async()=>{
+  const v=$('#avtargetsel').value;
+  try{
+    const r=await post('/api/avalon/target',{model:v});
+    toast('Avalon target: '+(r.base||'auto'),'ok');
+    AV_TGT_SIG='';loadAvalon(true);
+  }catch(e){toast('Target change failed: '+e.message,'err');AV_TGT_SIG='';loadAvalonTargets();}
+});
+/* ---- one-click snapshots ---- */
+async function loadAvalonSnaps(){
+  try{
+    const d=await api('/api/avalon/snapshots');
+    AVSNAPS=d.snapshots||[];
+    const sig=JSON.stringify(AVSNAPS);
+    if(sig===AV_SNAP_SIG)return;
+    AV_SNAP_SIG=sig;
+    const el=$('#avsnaps');
+    if(!AVSNAPS.length){el.innerHTML='<span class="hint">No saved launches yet. Tune the server above, then “Save current”.</span>';return;}
+    const xSvg='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+    el.innerHTML=AVSNAPS.map(s=>'<div class="frow" style="padding:8px 10px;align-items:center;gap:10px">'
+      +'<span style="flex:1;min-width:0"><b>'+esc(s.name)+'</b> <span class="tag mut">'+esc(s.profile)+'</span><br>'
+      +'<span class="hint mono">'+esc(s.cmd||'')+'</span></span>'
+      +'<button class="btn sm primary" data-snaplaunch="'+esc(s.id)+'">Launch</button>'
+      +'<button class="btn xs danger" data-snapdel="'+esc(s.id)+'" title="Delete snapshot" aria-label="Delete snapshot">'+xSvg+'</button></div>').join('');
+    $$('[data-snaplaunch]').forEach(b=>b.addEventListener('click',async()=>{
+      b.disabled=true;
+      try{await post('/api/avalon/snapshots/launch',{id:b.dataset.snaplaunch});toast('Avalon starting (125B load takes a while)','ok');loadAvalon();}
+      catch(e){toast('Launch failed: '+e.message,'err',12000);b.disabled=false;}
+    }));
+    $$('[data-snapdel]').forEach(b=>b.addEventListener('click',async()=>{
+      const sn=AVSNAPS.find(x=>x.id===b.dataset.snapdel);
+      if(!await confirmDlg('Delete launch','Delete saved launch <b>'+esc(sn?sn.name:b.dataset.snapdel)+'</b>?','Delete',true))return;
+      try{await api('/api/avalon/snapshots/'+b.dataset.snapdel,{method:'DELETE'});AV_SNAP_SIG='';loadAvalonSnaps();}
+      catch(e){toast('Delete failed: '+e.message,'err')}
+    }));
+  }catch(e){}
+}
+$('#avsnapsave').addEventListener('click',async()=>{
+  const name=$('#avsnapname').value.trim();
+  const f=getAvalonTuneForm();
+  const prof=f.profile||ASEL||'flagship';
+  delete f.profile;
+  try{
+    const r=await post('/api/avalon/snapshots',{name:name,profile:prof,tune:f});
+    $('#avsnapname').value='';
+    toast('Saved launch “'+(r.name||name)+'”','ok');
+    AV_SNAP_SIG='';loadAvalonSnaps();
+  }catch(e){toast('Save failed: '+e.message,'err')}
+});
+function paintInto(el,text){
+  if(el.dataset.raw===text)return;el.dataset.raw=text;
+  const nb=nearBottom(el);
+  el.innerHTML=text.split('\n').map(l=>{
+    const e=esc(l);
+    if(/error|failed|exception|abort/i.test(l))return '<span class="e">'+e+'</span>';
+    if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
+    return e}).join('\n');
+  if(nb)el.scrollTop=1e9;
+}
+$('#avlogfilter').addEventListener('input',()=>paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn'));
+$('#avlogauto').addEventListener('change',()=>{if($('#avlogauto').checked)$('#avalonlog').scrollTop=1e9});
+$('#avlogcopy').addEventListener('click',()=>copy(AVLOGTEXT,'Avalon log'));
+$('#avalonstart').addEventListener('click',async()=>{
+  $('#avalonstart').disabled=true;
+  try{await post('/api/avalon/start',{profile:ASEL,tune:getAvalonTuneForm()});toast('Avalon starting — a 125B load takes a while','ok')}
+  catch(e){
+    const t=e.message;
+    if(t.indexOf('Stop the llama.cpp server')>=0){
+      if(await confirmDlg('VRAM conflict','This profile needs the VRAM the llama.cpp server is holding.<br><br>Stop the llama.cpp server and start Avalon?','Stop llama.cpp & start Avalon',true)){
+        try{await post('/api/server/stop');pollStatus(true);$('#avalonstart').click()}
+        catch(e2){toast('Could not stop the llama.cpp server: '+e2.message,'err')}}
+    }else toast('Start failed: '+t,'err',12000);
+  }
+  loadAvalon();
+});
+$('#avalonstop').addEventListener('click',async()=>{
+  if(!await confirmDlg('Stop Avalon','Stop the Avalon server? Running requests will be interrupted.','Stop',true))return;
+  $('#avalonstop').disabled=true;
+  try{const r=await post('/api/avalon/stop');toast(r.stopped?'Avalon stopped':'Stop requested — port still busy, check the log',r.stopped?'ok':'warn')}
+  catch(e){toast('Stop failed: '+e.message,'err')}
+  loadAvalon();
+});
+async function loadAvalonAccess(){
+  try{
+    const a=await api('/api/avalon/access');
+    $('#avalonlan').checked=!!a.lan;
+    const port=a.port||8086;
+    const lanUrl='http://'+a.ip+':'+port+'/v1';
+    const hasKey=!!a.api_key;
+    $('#avalonaccess').innerHTML=a.lan
+      ?'<span class="tag ok">LAN (0.0.0.0) · '+esc(lanUrl)+'</span>'
+        +'<button class="btn sm" data-copy="'+esc(lanUrl)+'" data-copylabel="LAN URL">Copy LAN URL</button>'
+        +(hasKey
+          ?'<button class="btn sm" data-copy="'+esc(a.api_key)+'" data-copylabel="API key">Copy key</button>'
+            +'<span class="tag mut mono" title="API key">'+esc(a.api_key.slice(0,6))+'…'+esc(a.api_key.slice(-4))+'</span>'
+            +'<button class="btn sm" id="regen">New key</button>'
+            +'<span class="hint">send as <code>Authorization: Bearer &lt;key&gt;</code></span>'
+          :'<button class="btn sm" id="regen">Add API key</button>'
+            +'<span class="hint">no API key required · click to protect LAN access with a bearer token</span>')
+      :'<span class="tag mut">this machine only · http://127.0.0.1:'+port+'/v1</span>'
+        +'<span class="hint">Turn on the switch above to expose it on the LAN.</span>';
+    const rg=$('#regen');
+    if(rg)rg.addEventListener('click',async()=>{
+      if(hasKey&&!await confirmDlg('Rotate API key','Every LAN client must be updated with the new key.','Rotate',true))return;
+      try{await post('/api/avalon/access/regenerate');loadAvalonAccess();toast(hasKey?'New key issued':'API key generated','ok')}
+      catch(e){toast('Failed: '+e.message,'err')}});
+  }catch(e){}
+}
+$('#avalonaccess').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)copy(b.dataset.copy,b.dataset.copylabel||'API key')});
+$('#avalonlan').addEventListener('change',async e=>{
+  const on=e.target.checked;e.target.disabled=true;
+  try{await post('/api/avalon/access',{lan:on});
+    toast(on?'Avalon exposed on 0.0.0.0 (LAN) with an API key':'Avalon back to this machine only (127.0.0.1)','ok')}
+  catch(err){toast('Failed: '+err.message,'err');e.target.checked=!on}
+  e.target.disabled=false;loadAvalonAccess();loadAvalon();loadModelHost();
+});
+
+/* ============================== maya ============================== */
+let MLIST=[],MSEL='';
+function drawMaya(s,list){
+  const chip=$('#mayachip');
+  chip.textContent=s.running?(s.state==='ready'?'maya · ready':'maya · loading'):'maya · stopped';
+  chip.className='tag '+(s.running?(s.state==='ready'?'ok':'warn'):'mut');
+  const tel=s.telemetry||{};
+  $('#m-state-tag').textContent=tel.active?'answering':(s.running?(s.state==='ready'?'ready':'loading'):'idle');
+  $('#m-state-tag').className='tag '+(tel.active?'ok':(s.running&&s.state==='ready'?'acc':'mut'));
+  $('#m-dec-tps').textContent=tel.decode_tps!=null?tel.decode_tps:'—';
+  $('#m-dec-sub').textContent=tel.last_tokens?n0(tel.last_tokens)+' tokens last turn':'Waiting for log telemetry';
+  $('#m-pre-tps').textContent=tel.prefill_tps!=null?tel.prefill_tps:'—';
+  $('#m-vram').textContent=tel.vram_gb!=null?tel.vram_gb:'—';
+  $('#m-exp-sub').textContent=tel.experts_vram!=null&&tel.experts_total
+    ?'Experts in VRAM: '+n0(tel.experts_vram)+' / '+n0(tel.experts_total)+' ('+tel.experts_vram_pct+'%)'
+    :'Experts in VRAM: —';
+  const ctxVal=tel.context||s.ctx;
+  $('#m-ctx').textContent=ctxVal?n0(ctxVal):'—';
+  const loadParts=[];
+  if(tel.load_s!=null)loadParts.push('loaded '+tel.load_s+'s');
+  if(tel.warmup_s!=null)loadParts.push('warmup '+tel.warmup_s+'s');
+  $('#m-load-sub').textContent=loadParts.length?loadParts.join(' · '):'Load / warmup: —';
+
+  if(s.running){
+    const mHost=s.host||'127.0.0.1';
+    const mLanUrl=(mHost==='0.0.0.0'&&MODEL_HOST_STATE.ip&&MODEL_HOST_STATE.ip!=='127.0.0.1')
+      ?('http://'+MODEL_HOST_STATE.ip+':'+s.port+'/v1'):'';
+    const kvs=[
+      ['alias',s.alias||s.model_name],
+      ['engine',s.engine||'maya'],
+      ['host',mHost],
+      ['port',':'+s.port],
+      s.pid?['pid',s.pid]:null,
+      s.ctx?['ctx',n0(s.ctx)]:null,
+      s.adopted?['source','adopted']:['up',fmtUp(s.uptime||0)],
+      s.key_set?['key',s.key_masked]:null,
+    ].filter(Boolean);
+    $('#mayadetail').innerHTML=kvs.map(kv=>'<span class="tag'+(kv[0]==='host'&&kv[1]==='0.0.0.0'?' ok':'')+'">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
+      +(s.engine==='hy4'?'<span class="tag warn" title="Hy4 serves one request at a time">1 req/time</span>':'')
+      +'<button class="btn xs" data-copy="http://127.0.0.1:'+s.port+'/v1">Copy base URL</button>'+proxyCopyBtn()
+      +(mLanUrl?'<span class="tag ok">LAN · '+esc(mLanUrl)+'</span><button class="btn xs" data-copy="'+esc(mLanUrl)+'">Copy LAN URL</button>':'');
+  }else{
+    $('#mayadetail').innerHTML='<span class="hint">Maya is stopped. Choose a config below to start serving.</span>';
+  }
+
+  if(list){
+    if(!MSEL||!list.some(c=>c.path===MSEL))MSEL=(s.running&&s.config_path)||'';
+    if(!MSEL&&list.length)MSEL=(list.find(c=>c.available)||list[0]).path;
+    if(!list.length){
+      $('#mayaconfigs').innerHTML='<div class="empty"><b>No Project Maya configs found</b>Expected JSON configs in <code>~/project-maya/</code> (e.g. <code>maya-hy4-flash-maya-xs.json</code>).</div>';
+    }else{
+      $('#mayaconfigs').innerHTML=list.map(c=>{
+        const isRun=s.running&&(s.config_path===c.path||s.config_id===c.id);
+        const tags=[
+          '<span class="tag">'+esc(c.engine.toUpperCase())+'</span>',
+          c.quant?'<span class="tag acc">'+esc(c.quant)+'</span>':'',
+          '<span class="tag mut">'+n0(c.ctx)+' ctx</span>',
+          '<span class="tag mut">:'+esc(c.port)+'</span>',
+          c.dir_size_h?'<span class="tag mut">'+esc(c.dir_size_h)+'</span>':'',
+          c.mtp?'<span class="tag ok">MTP</span>':'',
+          c.reasoning_effort?'<span class="tag mut">think:'+esc(c.reasoning_effort)+'</span>':'',
+          c.key_set?'<span class="tag mut mono" title="API key set (server-side)">key '+esc(c.key_masked)+'</span>':'',
+          c.concurrency_note?'<span class="tag warn">'+esc(c.concurrency_note)+'</span>':'',
+          isRun?'<span class="tag ok">running</span>':'',
+          !c.available?'<span class="tag err">binary missing</span>':'',
+        ].filter(Boolean).join(' ');
+        return '<label class="frow" style="align-items:flex-start;padding:10px 11px">'
+          +'<input type="radio" name="mcfg" value="'+esc(c.path)+'"'+(c.path===MSEL?' checked':'')+'>'
+          +'<span style="flex:1;min-width:0"><b>'+esc(c.model_name)+'</b> <span class="hint mono">'+esc(c.filename)+'</span>'
+          +'<div class="kvs" style="margin-top:4px">'+tags+'</div></span></label>';
+      }).join('');
+      $$('#mayaconfigs input[name=mcfg]').forEach(r=>r.addEventListener('change',()=>{MSEL=r.value;drawMaya(MAYA||s,MLIST)}));
+    }
+  }
+  const selObj=(MLIST||[]).find(c=>c.path===MSEL);
+  const selRunning=!!(s.running&&selObj&&(s.config_path===selObj.path||s.config_id===selObj.id));
+  $('#mayastart').disabled=!MSEL||!!s.running;
+  $('#mayaswitch').disabled=!MSEL||!s.running||selRunning;
+  $('#mayastop').disabled=!s.running;
+  $('#mayakeybtn').disabled=!s.key_set&&!(selObj&&selObj.key_set);
+}
+async function loadMaya(){
+  try{
+    const [cfgs,st]=await Promise.all([api('/api/maya/configs'),api('/api/maya/status')]);
+    MLIST=(cfgs&&cfgs.configs)||[];
+    MAYA=st;
+    drawMaya(st,MLIST);
+    drawHeader();drawChatTarget();
+  }catch(e){}
+}
+async function refreshMayaLog(){
+  try{
+    const d=await api('/api/maya/log');
+    if(d.path)$('#mayalogpath').textContent=d.path;
+    MAYALOGTEXT=d.log||'';
+    paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn');
+  }catch(e){}
+}
+$('#mayadetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)copy(b.dataset.copy,'Base URL')});
+$('#mayalogref').addEventListener('click',refreshMayaLog);
+let MAYALOGTEXT='';
+$('#mayalogfilter').addEventListener('input',()=>paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn'));
+$('#mayalogauto').addEventListener('change',()=>{if($('#mayalogauto').checked)$('#mayalog').scrollTop=1e9});
+$('#mayalogcopy').addEventListener('click',()=>copy(MAYALOGTEXT,'Maya log'));
+$('#mayastart').addEventListener('click',async()=>{
+  if(!MSEL)return;
+  $('#mayastart').disabled=true;
+  try{
+    await post('/api/maya/start',{config:MSEL,switch:false});
+    toast('Maya starting — cold start takes 30–60 s','ok');
+  }catch(e){toast('Start failed: '+e.message,'err',12000)}
+  loadMaya();refreshMayaLog();
+});
+$('#mayaswitch').addEventListener('click',async()=>{
+  if(!MSEL)return;
+  if(!await confirmDlg('Switch Maya config','Stop the running Maya server and start the selected config?','Switch',true))return;
+  $('#mayaswitch').disabled=true;
+  try{
+    await post('/api/maya/switch',{config:MSEL,switch:true});
+    toast('Switching Maya config — cold start takes 30–60 s','ok');
+  }catch(e){toast('Switch failed: '+e.message,'err',12000)}
+  loadMaya();refreshMayaLog();
+});
+$('#mayastop').addEventListener('click',async()=>{
+  if(!await confirmDlg('Stop Maya','Stop the running Project Maya server and release VRAM?','Stop',true))return;
+  $('#mayastop').disabled=true;
+  try{
+    const r=await post('/api/maya/stop');
+    toast(r.stopped?'Maya stopped & VRAM released':'Stop requested — check log',r.stopped?'ok':'warn');
+  }catch(e){toast('Stop failed: '+e.message,'err')}
+  loadMaya();refreshMayaLog();
+});
+$('#mayakeybtn').addEventListener('click',async()=>{
+  try{
+    const q=MSEL?('&config='+encodeURIComponent(MSEL)):'';
+    const d=await api('/api/maya/key?reveal=1'+q);
+    if(!d.key_set||!d.key)return toast('No API key configured','warn');
+    await copy(d.key,'Maya API key');
+  }catch(e){toast('Failed: '+e.message,'err')}
+});
+
+/* ============================== HF pull (resumable) ============================== */
+let HFREPO='',DLPREV={},DLTIMER=null;
+async function hfSearch(){
+  const q=$('#hfq').value.trim();if(!q)return;
+  $('#hfinfo').textContent='searching…';
+  let res;try{res=await api('/api/hf/search?q='+encodeURIComponent(q))}
+  catch(e){$('#hfinfo').textContent='';return toast('Search failed: '+e.message,'err')}
+  $('#hfinfo').textContent=res.length+' repos';
+  $('#hfresults').innerHTML=res.length?res.map(m=>'<div class="frow" data-repo="'+esc(m.id)+'">'
+    +'<span style="flex:1;min-width:0"><b>'+esc(m.id)+'</b><br><span class="hint">downloads '
+    +n0(m.downloads)+' · likes '+n0(m.likes)+'</span></span><span class="tag">Inspect files</span></div>').join('')
+    :'<div class="empty"><b>No repos found</b>Try a broader search term.</div>';
+}
+$('#hfsearch').addEventListener('click',hfSearch);
+$('#hfq').addEventListener('keydown',e=>{if(e.key==='Enter')hfSearch()});
+$('#hfresults').addEventListener('click',e=>{const r=e.target.closest('[data-repo]');if(r)hfFiles(r.dataset.repo)});
+async function hfFiles(repo){
+  HFREPO=repo;
+  let files;try{files=await api('/api/hf/files?repo='+encodeURIComponent(repo))}
+  catch(e){return toast('Repo lookup failed: '+e.message,'err')}
+  $('#hfrepo').textContent=repo;
+  const budgetBytes=((MODELS[0]&&MODELS[0].fit&&MODELS[0].fit.budget_mb)||24000)*1048576;
+  $('#hffiles').innerHTML=files.length?files.map(f=>{
+    const fits=f.size&&f.size*1.12<=budgetBytes;
+    return '<label class="frow"><input type="checkbox" value="'+esc(f.path)+'" data-size="'+(f.size||0)+'">'
+      +'<span class="p" title="'+esc(f.path)+'">'+esc(f.path)+'</span>'
+      +(f.size?'<span class="tag '+(fits?'ok':'warn')+'">'+(fits?'fits VRAM':'large')+'</span>':'')
+      +'<span class="tag mut">'+esc(f.size_h)+'</span></label>';
+  }).join(''):'<div class="empty"><b>No GGUF files</b>This repo has no .gguf in its root tree.</div>';
+  $('#hffilesbox').classList.remove('hide');
+  totsize();
+}
+function totsize(){
+  const s=$$('#hffiles input:checked').reduce((a,i)=>a+(+i.dataset.size||0),0);
+  const n=$$('#hffiles input:checked').length;
+  $('#hftotal').textContent=n?n+' files · '+gib(s):'nothing selected';
+}
+$('#hffiles').addEventListener('change',totsize);
+$('#hfnone').addEventListener('click',()=>{$$('#hffiles input').forEach(i=>i.checked=false);totsize()});
+$('#hfpull').addEventListener('click',async()=>{
+  const checked=$$('#hffiles input:checked');
+  const sel=checked.map(i=>i.value);
+  const sizes={};checked.forEach(i=>{sizes[i.value]=Number(i.dataset.size)||0;});
+  if(!sel.length)return toast('Select at least one file','warn');
+  try{await post('/api/hf/pull',{repo:HFREPO,files:sel,sizes});
+    toast('Queued '+sel.length+' file'+(sel.length>1?'s':''),'ok');ensureDl(true);pollDownloads()}
+  catch(e){toast('Pull failed: '+e.message,'err',10000)}
+});
+function ensureDl(on){
+  if(on&&!DLTIMER)DLTIMER=setInterval(()=>{if(!document.hidden)poll('downloads',pollDownloads)},1200);
+  if(!on&&DLTIMER){clearInterval(DLTIMER);DLTIMER=null}
+}
+let DL_DONE_IDS=new Set(),DL_SEEDED=false,DL_ACTIVE=0;
+async function pollDownloads(){
+  let ds;try{ds=await api('/api/downloads')}catch(e){return}
+  if(!DL_SEEDED){DL_SEEDED=true;ds.forEach(d=>{if(d.status==='done')DL_DONE_IDS.add(d.id)});}  // finished before this page load
+  const activeCount=ds.filter(d=>d.status==='downloading'||d.status==='queued').length;
+  DL_ACTIVE=activeCount;DL_LAST=ds;drawJobs();
+  const nb=$('#nb-dl');
+  if(nb){nb.textContent=String(activeCount);nb.classList.toggle('hide',activeCount===0);}
+  let newlyDone=false;
+  ds.forEach(d=>{if(d.status==='done'&&!DL_DONE_IDS.has(d.id)){DL_DONE_IDS.add(d.id);newlyDone=true;}});
+  if(newlyDone){loadModels();toast('Download finished · model library updated','ok',3200);}
+  if(!ds.length){$('#downloads').innerHTML='<span class="hint">No downloads queued.</span>';$('#dlinfo').textContent='';ensureDl(false);return}
+  const live=activeCount>0;
+  $('#dlinfo').textContent=ds.length+' job'+(ds.length>1?'s':'')+(live?' · active':'');
+  $('#downloads').innerHTML=ds.map(d=>{
+    const pct=d.total?Math.round(100*d.done/d.total):0;
+    const now=Date.now(),p=DLPREV[d.id]||{d:d.done,t:now};
+    const dt=(now-p.t)/1000,spd=dt>0.4?(d.done-p.d)/dt:null;
+    if(d.status==='downloading'&&dt>0.4)DLPREV[d.id]={d:d.done,t:now};
+    const eta=(spd>0&&d.total&&d.done<d.total)?fmtUp((d.total-d.done)/spd):null;
+    const kind=d.status==='done'?'ok':d.status==='error'?'err':(d.status==='paused'||d.status==='cancelled')?'warn':'acc';
+    const canResume=d.status==='paused'||d.status==='error'||d.status==='cancelled';
+    const dis=DL_BUSY.has(d.id)?' disabled':'';
+    return '<div class="dl"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+      +'<span style="flex:1;min-width:0;font-family:var(--mono);font-size:12px" title="'+esc(d.dest)+'">'+esc(d.file)+'</span>'
+      +'<span class="tag '+kind+'">'+esc(d.status)+'</span>'
+      +(d.total?'<span class="tag mut">'+pct+'% · '+gib(d.done)+' / '+gib(d.total)+'</span>':'')
+      +(d.status==='downloading'&&spd!=null?'<span class="tag mut">'+(spd/1048576).toFixed(1)+' MB/s</span>':'')
+      +(d.status==='downloading'&&eta?'<span class="tag mut">ETA '+eta+'</span>':'')
+      +(d.status==='downloading'?'<button class="btn xs" data-pause="'+esc(d.id)+'"'+dis+'>Pause</button>':'')
+      +(canResume?'<button class="btn xs primary" data-resume="'+esc(d.id)+'"'+dis+'>Resume</button>':'')
+      +(d.status!=='done'?'<button class="btn xs danger" data-cancel="'+esc(d.id)+'"'+dis+'>Cancel</button>':'')
+      +'</div>'+(d.total?'<div class="meter"><i style="width:'+pct+'%"></i></div>':'')
+      +(d.error?'<p class="hint" style="color:var(--err);margin:5px 0 0">'+esc(d.error)+'</p>':'')+'</div>';
+  }).join('');
+  ensureDl(live);
+}
+let DL_LAST=[];
+const DL_BUSY=new Set();  // ids with a pause/resume/cancel in flight (survives the 1.2 s re-render)
+async function dlAction(btn,verb,url,body,after){
+  if(DL_BUSY.has(body.id))return;
+  DL_BUSY.add(body.id);btn.disabled=true;
+  try{await post(url,body);if(after)after();}
+  catch(err){toast(verb+' failed: '+err.message,'err');}
+  finally{DL_BUSY.delete(body.id);btn.disabled=false;pollDownloads();}
+}
+$('#downloads').addEventListener('click',async e=>{
+  const p=e.target.closest('[data-pause]');
+  if(p)return dlAction(p,'Pause','/api/downloads/cancel',{id:p.dataset.pause,delete_part:false});
+  const r=e.target.closest('[data-resume]');
+  if(r)return dlAction(r,'Resume','/api/downloads/resume',{id:r.dataset.resume},()=>ensureDl(true));
+  const c=e.target.closest('[data-cancel]');
+  if(c){
+    const d=DL_LAST.find(x=>x.id===c.dataset.cancel)||{};
+    const part=d.done?gib(d.done):'the';
+    if(!await confirmDlg('Cancel download','Cancel <b>'+esc(d.file||'this download')+'</b> and delete '+esc(part)
+      +' partial <code>.part</code> file? It cannot be resumed afterwards.<br><br>Use <b>Pause</b> to keep it.','Delete partial',true))return;
+    return dlAction(c,'Cancel','/api/downloads/cancel',{id:c.dataset.cancel,delete_part:true});
+  }
+});
+
+/* ============================== settings ============================== */
+/* ============================== engine setup ============================== */
+let SETUP=null,SETUPTIMER=null,SETUP_SEEN=null;
+async function loadSetup(){
+  try{SETUP=await api('/api/setup/status');drawSetup()}catch(e){}
+}
+function drawSetup(){
+  if(!SETUP)return;
+  const L=SETUP.llama||{},S=SETUP.strata||{},A=SETUP.avalon||{},J=SETUP.job||{};
+  const chip=(id,ok,txt)=>{const c=$(id);c.textContent=txt;c.className='tag '+(ok?'ok':'err')};
+  chip('#setup-llama-chip',L.installed,L.installed?(L.update_available?'update available':'installed'):'not installed');
+  $('#setup-llama-detail').innerHTML=[L.version?('version '+L.version):null,L.binary?('bin '+L.binary):null,
+    L.update_available?('latest release '+(L.latest||'')):null,L.platform?('target '+L.platform):null]
+    .filter(Boolean).map(x=>'<span class="tag">'+esc(x)+'</span>').join('');
+  $('#setup-llama-btn').textContent=L.installed?(L.update_available?'Update to '+(L.latest||'latest'):'Reinstall latest'):'Install latest';
+  chip('#setup-strata-chip',S.installed,S.installed?'installed':'not installed');
+  $('#setup-strata-detail').innerHTML=S.binary?'<span class="tag">bin '+esc(S.binary)+'</span>':'<span class="hint">official one-line installer</span>';
+  chip('#setup-avalon-chip',A.installed,A.installed?'built':(A.source_exists?'source present':'no source'));
+  $('#setup-avalon-detail').innerHTML=[A.source?('src '+A.source):null,A.installed?('bin '+A.binary):null]
+    .filter(Boolean).map(x=>'<span class="tag">'+esc(x)+'</span>').join('')||'<span class="hint">clone Avalon into ~/avalon first</span>';
+  $('#setup-avalon-btn').disabled=!A.source_exists;
+  const jc=$('#setupjobchip');
+  jc.textContent=J.state==='running'?(J.name||'job')+'…':J.state;
+  jc.className='tag '+(J.state==='running'?'warn':J.state==='failed'?'err':J.state==='done'?'ok':'mut');
+  const box=$('#setuplog');
+  if(J.log&&J.log.length){box.classList.remove('hide');paintInto(box,J.log.join('\n'))}
+  const running=J.state==='running';
+  $$('#t-settings button[id^="setup-"][id$="-btn"]').forEach(b=>b.disabled=running);
+  if(!A.source_exists)$('#setup-avalon-btn').disabled=true;
+  if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{if(!document.hidden)poll('setup',loadSetup);if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
+  if(!running&&SETUPTIMER){clearInterval(SETUPTIMER);SETUPTIMER=null}
+  // SETUP is replaced on every load, so remember which job outcome was already announced;
+  // the first load only records it (a job that finished before this page load is not news).
+  const jk=(J.name||'')+':'+(J.started||0)+':'+(J.state||'');
+  if(SETUP_SEEN===null)SETUP_SEEN=jk;
+  else if(jk!==SETUP_SEEN){
+    SETUP_SEEN=jk;
+    if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
+    if(J.state==='failed')toast('Engine setup failed. See the log in Settings.','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
+  }
+  drawJobs();
+}
+async function setupInstall(engine,variant,msg){
+  if(!await confirmDlg('Engine setup',msg,'Install',false))return;
+  try{await post('/api/setup/install',{engine,variant,confirm:true});toast('Setup started: '+engine,'ok');loadSetup()}
+  catch(e){toast('Setup failed: '+e.message,'err',8000)}
+}
+$('#setup-llama-btn').addEventListener('click',()=>{
+  const v=$('#setup-llama-variant').value;
+  setupInstall('llama',v,'Download the latest official llama.cpp release build for this machine ('+(SETUP&&SETUP.llama.platform||'')+'), unpack it under the panel data dir, and point server_binary at it?');
+});
+$('#setup-strata-btn').addEventListener('click',()=>{
+  setupInstall('strata','auto','Run the official Strata installer script on this machine? It downloads the engine for your GPU.');
+});
+$('#setup-avalon-btn').addEventListener('click',()=>{
+  setupInstall('avalon','auto','Configure and build llama-server from ~/avalon (cmake, full target)? This can take a while.');
+});
+
+async function loadSettings(){
+  try{
+    const s=await api('/api/settings');
+    $('#set-dirs').value=(s.model_dirs||[]).join('\n');
+    $('#set-bin').value=s.server_binary||'';
+    $('#set-ctx').value=s.ctx||16384;
+    $('#set-port').value=s.port_base||8081;
+    const mLan=!!s.model_server_lan;
+    $('#set-modelhost').checked=mLan;
+    $('#sethostwrap').classList.toggle('on',mLan);
+    $('#set-modelhost-hint').textContent=mLan
+      ?('Binds 0.0.0.0 · reachable on LAN at '+(s.lan_ip||'127.0.0.1'))
+      :'Binds 127.0.0.1 (this machine only)';
+    $('#set-idle').value=s.idle_unload_min||0;
+    $('#set-reserve').value=s.vram_reserve_mb!=null?s.vram_reserve_mb:512;
+    $('#set-hftok').value='';
+    $('#set-hf-status').textContent=s.hf_token_set?'configured ('+s.hf_token_preview+')':'not set';
+    $('#set-stratabin').value=s.strata_bin||'';
+    $('#set-strata-status').textContent=s.strata_installed?'found: '+(s.strata_bin_resolved||''):'not found';
+    $('#set-strataalias').value=s.strata_alias||'';
+    $('#set-stratakey').value='';
+    $('#set-stratakey-status').textContent=s.strata_api_key_set?'overridden ('+s.strata_api_key_masked+')':'not set (Strata owns its key)';
+    if($('#set-agenturl')){$('#set-agenturl').value=s.agent_llm_url||'';}
+    if($('#set-agentmodel')){$('#set-agentmodel').value=s.agent_llm_model||'';}
+    if($('#set-agentkey')){$('#set-agentkey').value='';}
+    if($('#set-agentkey-status')){$('#set-agentkey-status').textContent=s.agent_llm_key_set?'saved ('+s.agent_llm_key_masked+')':'not set';}
+    if($('#set-agentfallback')){$('#set-agentfallback').checked=s.agent_llm_fallback_local!==false;}
+    const c=s.caps||{};
+    $('#set-caps-badge').textContent=c.exists?'binary verified':'binary missing';
+    $('#set-caps-badge').className='tag '+(c.exists?'ok':'err');
+    $('#set-bin-ver').textContent=c.version||'';
+    const FLAGS={fa_value:'-fa on|off',ncmoe:'--n-cpu-moe',metrics:'--metrics',fit:'--fit',ctk:'-ctk / -ctv',mlock:'--mlock',no_mmap:'--no-mmap',
+      parallel:'--parallel',draft:'--model-draft',draft_max:'--draft-max',ot:'-ot',tensor_split:'--tensor-split',tbatch:'--threads-batch',keep:'--keep',jinja:'--jinja'};
+    $('#set-bin-flags').innerHTML=c.exists
+      ?'<span class="hint">Supported flags:</span>'+Object.keys(FLAGS)
+        .map(k=>'<span class="tag '+(c[k]?'ok':'mut')+'" title="'+(c[k]?'Supported by this build':'Not supported by this build')+'">'+esc(FLAGS[k])+(c[k]?' ✓':' –')+'</span>').join('')
+      :'<span class="hint">Flag support is checked once the llama-server binary is found (install it under Engine setup above).</span>';
+    $('#set-disks').innerHTML=(s.disks||[]).map(d=>d.exists?d.path+': '+d.free_gb+' GB free':d.path+': missing').join(' · ');
+    loadPanelProc();
+  }catch(e){toast('Failed to load settings: '+e.message,'err')}
+}
+$('#set-modelhost').addEventListener('change',e=>{
+  const on=e.target.checked;
+  $('#sethostwrap').classList.toggle('on',on);
+  $('#set-modelhost-hint').textContent=on
+    ?('Will bind 0.0.0.0 (LAN: '+(MODEL_HOST_STATE.ip||'127.0.0.1')+'). Click Save settings to apply.')
+    :'Will bind 127.0.0.1 (this machine only). Click Save settings to apply.';
+});
+$('#set-reload').addEventListener('click',loadSettings);
+$('#set-save').addEventListener('click',async()=>{
+  const btn=$('#set-save');btn.disabled=true;
+  try{
+    const dirs=$('#set-dirs').value.split('\n').map(x=>x.trim()).filter(Boolean);
+    await post('/api/settings',{
+      model_dirs:dirs,
+      server_binary:$('#set-bin').value.trim(),
+      ctx:Number($('#set-ctx').value)||16384,
+      port_base:Number($('#set-port').value)||8081,
+      model_server_host:$('#set-modelhost').checked?'0.0.0.0':'127.0.0.1',
+      idle_unload_min:Number($('#set-idle').value)||0,
+      vram_reserve_mb:Number($('#set-reserve').value)||0,
+      hf_token:$('#set-hftok').value.trim(),
+      strata_bin:$('#set-stratabin').value.trim(),
+      strata_alias:$('#set-strataalias').value.trim(),
+      strata_api_key:$('#set-stratakey').value.trim(),
+      agent_llm_url:$('#set-agenturl')?$('#set-agenturl').value.trim():undefined,
+      agent_llm_model:$('#set-agentmodel')?$('#set-agentmodel').value.trim():undefined,
+      agent_llm_key:$('#set-agentkey')?$('#set-agentkey').value.trim():undefined,
+      agent_llm_fallback_local:$('#set-agentfallback')?$('#set-agentfallback').checked:undefined
+    });
+    toast('Settings saved','ok');
+    await Promise.all([loadSettings(),loadModels(),loadModelHost(),loadAvalonAccess(),loadAvalon(),pollStatus(true),loadAgentProvider(),loadAgentStatus()]);
+  }catch(e){toast('Save failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+
+/* ============================== panel process ============================== */
+const panelPing=()=>api('/api/panel/ping');
+async function loadPanelProc(){
+  try{
+    const p=await panelPing();
+    $('#panel-proc-chip').textContent='pid '+p.pid;
+    $('#panel-proc-chip').className='tag ok';
+    $('#panel-proc-detail').textContent='up '+fmtUp(p.uptime_s)+' · port '+p.port+(p.restartable?'':' · restart unavailable');
+    $('#panelrestart').disabled=!p.restartable;
+  }catch(e){
+    $('#panel-proc-chip').textContent='unreachable';
+    $('#panel-proc-chip').className='tag err';
+  }
+}
+async function waitForPanelRestart(before){
+  // execv keeps the PID, so watch started_at instead; every poll during the swap fails.
+  for(let i=0;i<120;i++){
+    await new Promise(r=>setTimeout(r,500));
+    try{
+      const p=await panelPing();
+      if(p.ok&&p.started_at!==before){location.reload();return}
+    }catch(e){}
+  }
+  toast('Panel never answered after restart. Check the service log.','err',15000);
+}
+$('#panelrestart').addEventListener('click',async()=>{
+  if(!await confirmDlg('Restart panel','Re-exec the panel process now? Running models are not stopped, and this tab reconnects automatically.','Restart',true))return;
+  const btn=$('#panelrestart');
+  let before=null;
+  try{before=(await panelPing()).started_at}catch(e){}
+  btn.disabled=true;btn.textContent='Restarting…';
+  try{await post('/api/panel/restart',{delay_ms:600})}
+  catch(e){btn.disabled=false;btn.textContent='Restart panel';return toast('Restart failed: '+e.message,'err')}
+  toast('Panel restarting…','warn',4000);
+  waitForPanelRestart(before);
+});
+
+/* ============================== command palette (Ctrl/Cmd+K) ============================== */
+let PAL_ITEMS=[],PAL_IDX=0;
+function buildPaletteItems(){
+  const items=[];
+  TABS.forEach((t,i)=>items.push({label:'Go to '+(TAB_TITLES[t]||t),sub:tabKey(i)?'Shortcut '+tabKey(i):'',run:()=>setTab(t)}));
+  items.push({label:'Run one-click benchmark on active server',sub:'llama.cpp',run:()=>{setTab('server');$('#benchrun').click()}});
+  if(ACTIVE&&ACTIVE.running){
+    items.push({label:'Stop active llama-server ('+ACTIVE.alias+')',sub:':'+ACTIVE.port,run:()=>$('#srvstop').click()});
+  }
+  if(AV&&AV.running){
+    items.push({label:'Stop Avalon ('+(AV.profile||'running')+')',sub:':'+(AV.port||8086),run:()=>$('#avalonstop').click()});
+  }else if(ALIST&&ALIST.some(p=>p.available)){
+    items.push({label:'Start Avalon ('+(ASEL||'flagship')+')',sub:'Avalon',run:()=>{setTab('avalon');$('#avalonstart').click()}});
+  }
+  (AVSNAPS||[]).forEach(s=>{
+    items.push({label:'Launch Avalon snapshot: '+s.name,sub:s.profile||'snapshot',run:async()=>{
+      try{await post('/api/avalon/snapshots/launch',{id:s.id});toast('Avalon starting: '+s.name,'ok');setTab('avalon');loadAvalon();}
+      catch(e){toast('Launch failed: '+e.message,'err',10000)}
+    }});
+  });
+  if(STRATA&&STRATA.running){
+    items.push({label:'Stop Strata ('+(STRATA.model||'model')+')',sub:':'+(STRATA.port||''),run:()=>$('#stratastopbtn').click()});
+  }
+  if(MAYA&&MAYA.running){
+    items.push({label:'Stop Maya ('+(MAYA.alias||MAYA.model_name||'maya')+')',sub:':'+(MAYA.port||''),run:()=>$('#mayastop').click()});
+  }
+  items.push({label:'Strata launch options…',sub:'Strata',run:()=>{setTab('strata');if($('#strataformcard').classList.contains('hide'))$('#st-toggleform').click()}});
+  items.push({label:'Engine setup (llama.cpp / Strata / Avalon)',sub:'Settings',run:()=>{setTab('settings');loadSetup()}});
+  items.push({label:'Restart the panel process',sub:'Panel',run:()=>{setTab('settings');loadPanelProc();$('#panelrestart').click()}});
+  items.push({
+    label:MODEL_HOST_STATE.lan?'Switch model servers to 127.0.0.1 (this machine only)':'Host model servers on 0.0.0.0 (LAN)',
+    sub:'currently '+(MODEL_HOST_STATE.host||'127.0.0.1'),
+    run:()=>toggleModelHost(!MODEL_HOST_STATE.lan)
+  });
+  items.push({label:'Toggle light / dark theme',sub:'Appearance',run:()=>$('#theme').click()});
+  items.push({label:'Rescan model directories',sub:'Models',run:()=>$('#rescan').click()});
+  MODELS.forEach(m=>{
+    items.push({
+      label:'Load model: '+m.name,
+      sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+m.fit.label:''),
+      run:async()=>{
+        try{await launchWithConflictRetry(Object.assign({},m.saved_profile||{},{model:m.path}),m.name);
+          toast('Loading '+m.name+'…','ok');pollStatus(true)}
+        catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err')}
+      }
+    });
+    items.push({
+      label:'Tune & Optimize: '+m.name,
+      sub:'Open Launch & Config Optimizer',
+      run:()=>openLaunchModal(m)
+    });
+  });
+  return items;
+}
+function renderPalette(){
+  const q=($('#pal-q').value||'').trim().toLowerCase();
+  const matched=PAL_ITEMS.filter(it=>!q||(it.label+' '+it.sub).toLowerCase().includes(q)).slice(0,24);
+  if(PAL_IDX>=matched.length)PAL_IDX=0;
+  $('#pal-list').innerHTML=matched.length?matched.map((it,i)=>
+    '<button type="button" class="pal-item'+(i===PAL_IDX?' sel':'')+'" data-pi="'+i+'">'
+    +'<span class="pi-main">'+esc(it.label)+'</span><span class="pi-sub">'+esc(it.sub)+'</span></button>'
+  ).join(''):'<div class="empty">No matching commands or models</div>';
+  $('#pal-list')._matched=matched;
+  const selEl=$('#pal-list .pal-item.sel');
+  if(selEl)selEl.scrollIntoView({block:'nearest'});
+}
+function openPalette(){
+  PAL_ITEMS=buildPaletteItems();PAL_IDX=0;
+  $('#pal-q').value='';
+  renderPalette();
+  $('#cmdpal').showModal();
+  $('#pal-q').focus();
+}
+$('#cmdbtn').addEventListener('click',openPalette);
+$('#pal-q').addEventListener('input',()=>{PAL_IDX=0;renderPalette()});
+$('#pal-q').addEventListener('keydown',e=>{
+  const m=$('#pal-list')._matched||[];
+  if(e.key==='ArrowDown'){e.preventDefault();PAL_IDX=(PAL_IDX+1)%Math.max(1,m.length);renderPalette();}
+  else if(e.key==='ArrowUp'){e.preventDefault();PAL_IDX=(PAL_IDX-1+Math.max(1,m.length))%Math.max(1,m.length);renderPalette();}
+  else if(e.key==='Enter'&&m[PAL_IDX]){e.preventDefault();$('#cmdpal').close();m[PAL_IDX].run();}
+});
+$('#pal-list').addEventListener('click',e=>{
+  const b=e.target.closest('[data-pi]');if(!b)return;
+  const m=($('#pal-list')._matched||[])[Number(b.dataset.pi)];
+  if(m){$('#cmdpal').close();m.run();}
+});
+
+/* ============================== optimization agent & sidebar ============================== */
+let AG_LAST_RESULT=null,AG_PROV_PRESETS={},AG_MAYA_CFGS=[];
+async function syncAgentModelOptions(){
+  const sel=$('#ag-model');if(!sel)return;
+  const eng=$('#ag-engine').value;
+  if(eng==='llama'){
+    sel.innerHTML='<option value="">(auto-select active / pinned)</option>'
+      +MODELS.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+' ('+esc(m.quant)+(m.moe?' · MoE':'')+')</option>').join('');
+  }else if(eng==='avalon'){
+    sel.innerHTML='<option value="flagship">flagship</option><option value="prefast">prefast</option><option value="compact">compact</option>';
+  }else if(eng==='maya'){
+    try{const d=await api('/api/maya/configs');AG_MAYA_CFGS=d.configs||[];}catch(e){}
+    sel.innerHTML='<option value="">(auto-select best Maya config)</option>'
+      +AG_MAYA_CFGS.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.model_name)+' ('+esc(c.engine)+(c.quant?' · '+esc(c.quant):'')+(c.mtp?' · MTP':'')+')</option>').join('');
+  }else{
+    sel.innerHTML='<option value="">(Strata default / active)</option>'
+      +MODELS.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+'</option>').join('');
+  }
+}
+$('#ag-engine')?.addEventListener('change',syncAgentModelOptions);
+
+/* Agent LLM Provider (Hermes-style presets + Custom + Always-On Model Polling) */
+async function loadAgentProvider(){
+  try{
+    const d=await api('/api/agent/provider');
+    AG_PROV_PRESETS=d.presets||{};
+    const sel=$('#ag-prov-select');
+    if(sel&&!sel.options.length){
+      sel.innerHTML=Object.entries(AG_PROV_PRESETS).map(([k,v])=>'<option value="'+esc(k)+'">'+esc(v.label)+'</option>').join('');
+    }
+    if(sel)sel.value=d.provider||'custom';
+    if($('#ag-prov-url'))$('#ag-prov-url').value=d.url||(AG_PROV_PRESETS[d.provider]?.url||'');
+    if($('#ag-prov-model'))$('#ag-prov-model').value=d.model||'';
+    if($('#ag-prov-headers'))$('#ag-prov-headers').value=d.headers||'';
+    if($('#ag-prov-key'))$('#ag-prov-key').value='';
+    if($('#ag-prov-key-status'))$('#ag-prov-key-status').textContent=d.key_set?'saved ('+d.key_masked+')':'not set';
+    if($('#ag-prov-fallback'))$('#ag-prov-fallback').checked=d.fallback_local!==false;
+    pollAgentProviderModels(true);
+  }catch(e){}
+}
+async function pollAgentProviderModels(silent){
+  const chip=$('#ag-prov-models-chip'),msg=$('#ag-prov-msg');
+  if(chip)chip.textContent='polling models…';
+  try{
+    const prov=$('#ag-prov-select')?.value||'custom';
+    const url=($('#ag-prov-url')?.value||'').trim();
+    const api_key=($('#ag-prov-key')?.value||'').trim();
+    const r=await post('/api/agent/provider/models',{provider:prov,url,api_key});
+    const list=r.models||[];
+    if(chip){chip.textContent='models: '+list.length;chip.className='tag '+(list.length?'ok':'mut');}
+    const dl=$('#ag-prov-models-dl'),pk=$('#ag-prov-model-pick');
+    if(dl)dl.innerHTML=list.map(m=>'<option value="'+esc(m)+'"></option>').join('');
+    if(pk){
+      const cur=$('#ag-prov-model')?.value||'';
+      pk.innerHTML='<option value="">— '+(list.length?list.length+' polled models':'no models polled')+' —</option>'
+        +list.map(m=>'<option value="'+esc(m)+'"'+(m===cur?' selected':'')+'>'+esc(m)+'</option>').join('');
+    }
+    if(msg)msg.textContent=r.error?r.error:(list.length?'Polled '+list.length+' model(s) from '+r.url:'');
+  }catch(e){
+    if(chip){chip.textContent='models: err';chip.className='tag warn';}
+    if(!silent)toast('Model poll failed: '+e.message,'warn');
+  }
+}
+$('#ag-prov-select')?.addEventListener('change',()=>{
+  const p=AG_PROV_PRESETS[$('#ag-prov-select').value];
+  if(p&&typeof p.url==='string')$('#ag-prov-url').value=p.url;
+  pollAgentProviderModels(true);
+});
+$('#ag-prov-url')?.addEventListener('blur',()=>pollAgentProviderModels(true));
+$('#ag-prov-key')?.addEventListener('blur',()=>pollAgentProviderModels(true));
+$('#ag-prov-model-pick')?.addEventListener('change',()=>{
+  const v=$('#ag-prov-model-pick').value;if(v)$('#ag-prov-model').value=v;
+});
+$('#ag-prov-poll')?.addEventListener('click',()=>pollAgentProviderModels(false));
+$('#ag-prov-save')?.addEventListener('click',async()=>{
+  const btn=$('#ag-prov-save');btn.disabled=true;
+  try{
+    const prov=$('#ag-prov-select').value;
+    const url=$('#ag-prov-url').value.trim();
+    const model=$('#ag-prov-model').value.trim();
+    const fallback=$('#ag-prov-fallback').checked;
+    const res=await post('/api/agent/provider',{
+      provider:prov,
+      url:url,
+      model:model,
+      api_key:$('#ag-prov-key').value.trim(),
+      headers:$('#ag-prov-headers').value.trim(),
+      fallback_local:fallback
+    });
+    if($('#set-agenturl'))$('#set-agenturl').value=res.url||'';
+    if($('#set-agentmodel'))$('#set-agentmodel').value=res.model||'';
+    if($('#set-agentfallback'))$('#set-agentfallback').checked=res.fallback_local!==false;
+    if(res.status)renderAgentLlmChip(res.status);
+    if(prov!=='local_fallback'&&!model){
+      toast('Saved, but Model ID is empty — pick or enter a model to enable LLM mode','warn',8000);
+    }else{
+      toast('Agent LLM provider saved','ok');
+    }
+    await Promise.all([loadAgentProvider(),loadAgentStatus()]);
+  }catch(e){toast('Save provider failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+$('#ag-prov-test')?.addEventListener('click',async()=>{
+  const btn=$('#ag-prov-test');btn.disabled=true;
+  try{
+    const r=await post('/api/agent/provider/test',{});
+    if(r.ok){toast('Provider OK ('+r.latency_ms+'ms): '+r.reply,'ok');if($('#ag-prov-msg'))$('#ag-prov-msg').textContent='Connected ('+r.latency_ms+' ms): '+r.reply;}
+    else{toast('Provider test failed: '+(r.error||'check config'),'err');if($('#ag-prov-msg'))$('#ag-prov-msg').textContent=r.error||'Test failed';}
+  }catch(e){toast('Test failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+
+function buildAgentPayload(){
+  const eng=$('#ag-engine').value;
+  const constraints={};
+  const mc=Number($('#ag-minctx').value)||0;if(mc>0)constraints.min_ctx=mc;
+  const hr=Number($('#ag-headroom').value)||0;if(hr>0)constraints.vram_headroom_mb=hr;
+  return {
+    engine:eng,
+    goal:$('#ag-goal').value,
+    model:eng==='avalon'?'':$('#ag-model').value,
+    profile:eng==='avalon'?($('#ag-model').value||'flagship'):'flagship',
+    constraints,
+    user_prompt:$('#ag-prompt').value.trim(),
+    max_trials:Number($('#ag-trials').value)||5
+  };
+}
+
+function renderAgentResult(title,data){
+  AG_LAST_RESULT=data;
+  $('#ag-result-card').classList.remove('hide');
+  $('#ag-result-title').textContent=title;
+  const moe=data.moe;
+  $('#ag-result-moe').innerHTML=moe
+    ?('<span class="tag '+(moe.feasible?'ok':'err')+'">'+(moe.is_moe?'MoE · '+esc(moe.strategy):esc(moe.strategy))+'</span>'
+      +(moe.gpu_hot_path_mb?'<span class="tag mut">GPU hot: '+moe.gpu_hot_path_mb+' MB</span>':'')
+      +(moe.cpu_cold_experts_mb?'<span class="tag mut">CPU experts: '+moe.cpu_cold_experts_mb+' MB</span>':'')
+      +(data.fit?'<span class="tag '+(data.fit.status==='fit'?'ok':data.fit.status==='tight'?'warn':'err')+'">'+esc(data.fit.badge)+' ('+data.fit.pct+'%)</span>':''))
+    :'';
+  const notes=data.notes||data.remediation_steps||[];
+  const extra=data.llm_analysis||data.llm_diagnosis||'';
+  $('#ag-result-notes').innerHTML=(notes.map(n=>'<div>• '+esc(n)+'</div>').join(''))
+    +(extra?'<div style="margin-top:8px;padding:8px;border-left:2px solid var(--acc);background:var(--bg-2)">'+esc(extra)+'</div>':'');
+  const cfg=data.config||data.fix_config;
+  $('#ag-result-cfg').textContent=cfg?JSON.stringify(cfg,null,2):(data.cause||'No config changes proposed.');
+  $('#ag-apply-btn').classList.toggle('hide',!cfg);
+  $('#ag-save-preset-btn').classList.toggle('hide',!cfg);
+}
+
+function renderAgentLlmChip(lm){
+  lm=lm||{};
+  const ltxt=lm.mode==='external'?'LLM: '+lm.model:(lm.mode==='local_fallback'?'LLM: local fallback':'rules only');
+  if($('#ag-llm-chip')){$('#ag-llm-chip').textContent=ltxt;$('#ag-llm-chip').className='tag '+(lm.available?'ok':'mut');}
+  if($('#ag-sb-llm')){$('#ag-sb-llm').textContent=ltxt;$('#ag-sb-llm').className='tag '+(lm.available?'ok':'mut');}
+}
+
+async function loadAgentStatus(){
+  try{
+    const d=await api('/api/agent/status');
+    renderAgentLlmChip(d.llm);
+    renderTuneStatus(d.tune);
+  }catch(e){}
+}
+
+function renderTuneStatus(t){
+  TUNE_ST=t||null;drawJobs();
+  const running=!!(t&&t.running);
+  if($('#ag-tune-chip')){$('#ag-tune-chip').textContent=running?'tuning…':(t&&t.session?t.session.state:'idle');$('#ag-tune-chip').className='tag '+(running?'acc':'mut');}
+  if(!t||!t.session){$('#ag-tune-card')?.classList.add('hide');return;}
+  const s=t.session;
+  $('#ag-tune-card').classList.remove('hide');
+  $('#ag-tune-state').textContent=s.state+' · '+s.completed_trials+'/'+s.max_trials+' trials';
+  $('#ag-tune-trials').innerHTML=(s.trials||[]).map(tr=>
+    '<div class="kvs" style="margin-bottom:4px">'
+    +'<span class="tag '+(tr.ok?'ok':'err')+'">#'+tr.index+' '+esc(tr.label)+'</span>'
+    +(tr.ok?'<span class="tag acc">'+tr.metrics.tok_s+' tok/s</span><span class="tag mut">TTFT '+tr.metrics.ttft_ms+'ms</span><span class="tag mut">VRAM '+tr.metrics.vram_mb+' MB</span><span class="tag mut">score '+tr.score+'</span>'
+      :'<span class="hint">'+esc(tr.error||'failed')+'</span>')
+    +'</div>'
+  ).join('')||'<span class="hint">Starting first trial…</span>';
+  $('#ag-tune-log').textContent=(s.log||[]).join('\n');
+}
+
+async function loadAgentCheckpoints(){
+  try{
+    const d=await api('/api/agent/checkpoints');
+    const cps=d.checkpoints||[];
+    $('#ag-checkpoints').innerHTML=cps.length?cps.map(c=>
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--bd)">'
+      +'<div><div style="font-weight:600;font-size:12.5px">'+esc(c.label)+'</div><div class="hint">'+esc(c.id)+' · '+esc(c.engine)+' · '+new Date(c.ts*1000).toLocaleString()+'</div></div>'
+      +'<div style="display:flex;gap:4px">'
+      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'" data-cp-engine="'+esc(c.engine)+'">Restore</button>'
+      +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'" aria-label="Delete checkpoint">×</button>'
+      +'</div></div>'
+    ).join(''):'<span class="hint">No checkpoints yet. One is auto-created before any Apply or Auto-Tune.</span>';
+  }catch(e){}
+}
+
+async function loadAgentPresets(){
+  try{
+    const d=await api('/api/agent/presets');
+    const ps=d.presets||[];
+    $('#ag-presets').innerHTML=ps.length?ps.map(p=>
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--bd)">'
+      +'<div><div style="font-weight:600;font-size:12.5px">'+esc(p.name)+' <span class="tag mut">'+esc(p.engine)+'</span></div>'
+      +'<div class="hint">'+esc(p.notes||p.goal)+'</div></div>'
+      +'<div style="display:flex;gap:4px">'
+      +'<button class="btn xs primary" data-pre-apply="'+esc(p.id)+'">Apply</button>'
+      +(p.builtin?'':'<button class="btn xs danger" data-pre-del="'+esc(p.id)+'" aria-label="Delete preset">×</button>')
+      +'</div></div>'
+    ).join(''):'<span class="hint">No presets.</span>';
+    $('#ag-presets')._items=ps;
+  }catch(e){}
+}
+
+async function loadAgentMemory(){
+  try{
+    const m=await api('/api/agent/memory');
+    const cal=m.vram_calibration||{};
+    const best=m.best||[];
+    $('#ag-memory').innerHTML=
+      '<div class="kvs" style="margin-bottom:8px">'
+      +'<span class="tag mut">Trials: '+m.trial_count+'</span>'
+      +'<span class="tag ok">Winners: '+m.best_count+'</span>'
+      +'<span class="tag mut">Failure signatures: '+m.failure_count+'</span>'
+      +'<span class="tag acc">VRAM calibration samples: '+(cal.total_samples||0)+'</span>'
+      +'</div>'
+      +(best.length?best.slice(0,8).map(b=>
+        '<div class="hint" style="padding:3px 0">• <b>'+esc(b.engine)+'</b> / '+esc(b.model_key)+' ('+esc(b.goal)+'): '
+        +((b.metrics&&b.metrics.tok_s)?b.metrics.tok_s+' tok/s, '+b.metrics.vram_mb+' MB VRAM':'recorded')+'</div>'
+      ).join(''):'<span class="hint">Run Active Auto-Tune to record empirically verified winners & calibrate VRAM estimates.</span>');
+  }catch(e){}
+}
+
+async function loadAgentAll(){
+  syncAgentModelOptions();
+  const sm=$('#ag-spec-model');
+  if(sm)sm.innerHTML='<option value="">(auto-select active / pinned)</option>'+MODELS.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+'</option>').join('');
+  await Promise.all([loadAgentStatus(),loadAgentProvider(),loadAgentCheckpoints(),loadAgentPresets(),loadAgentMemory(),loadThermalGuard()]);
+}
+
+/* Phase 2 UI: Thermal Guard */
+async function loadThermalGuard(){
+  try{
+    const d=await api('/api/agent/thermal');
+    const c=d.config||{};
+    if($('#tg-warn'))$('#tg-warn').value=c.warn_temp_c||80;
+    if($('#tg-throttle'))$('#tg-throttle').value=c.throttle_temp_c||88;
+    if($('#tg-kill'))$('#tg-kill').value=c.kill_temp_c||95;
+    if($('#tg-cool'))$('#tg-cool').value=c.cool_temp_c||70;
+    if($('#tg-pwrpct'))$('#tg-pwrpct').value=c.power_throttle_pct||15;
+    if($('#tg-vrampct'))$('#tg-vrampct').value=c.vram_pressure_pct||92;
+    if($('#tg-enabled'))$('#tg-enabled').checked=!!c.enabled;
+    if($('#tg-autoact'))$('#tg-autoact').checked=!!c.auto_act;
+    const ch=$('#tg-state-chip');
+    if(ch){
+      ch.textContent=d.state+(d.hw_override_active?' · hw override':'');
+      ch.className='tag '+(d.level===0?'ok':d.level===1?'warn':'err');
+    }
+    const hc=d.hw_caps||{};
+    if($('#tg-hw-hint')&&hc.setup_hint){
+      $('#tg-hw-hint').textContent=(hc.vendor&&hc.vendor!=='none'
+        ?'GPU: '+hc.vendor+' · fan control '+(hc.fan_writable?'available':'unavailable')+' · power limit '+(hc.power_writable?'available':'unavailable')+'. '
+        :'')+(hc.setup_hint||'');
+    }
+    const evs=d.events||[];
+    if($('#tg-events')){
+      $('#tg-events').innerHTML=evs.length?evs.slice(0,6).map(e=>'<div>• ['+new Date(e.ts*1000).toLocaleTimeString()+'] <b>'+esc(e.action)+'</b>: '+esc(e.detail)+'</div>').join(''):'No thermal events recorded.';
+    }
+  }catch(e){}
+}
+$('#tg-save')?.addEventListener('click',async()=>{
+  try{
+    await post('/api/agent/thermal/config',{
+      enabled:$('#tg-enabled').checked,auto_act:$('#tg-autoact').checked,
+      warn_temp_c:Number($('#tg-warn').value),throttle_temp_c:Number($('#tg-throttle').value),
+      kill_temp_c:Number($('#tg-kill').value),cool_temp_c:Number($('#tg-cool').value),
+      power_throttle_pct:Number($('#tg-pwrpct').value),vram_pressure_pct:Number($('#tg-vrampct').value)
+    });
+    toast('Thermal guard policy saved','ok');loadThermalGuard();
+  }catch(e){toast('Save failed: '+e.message,'err')}
+});
+$('#tg-eval-now')?.addEventListener('click',async()=>{
+  try{const r=await post('/api/agent/thermal/evaluate',{});toast('Thermal eval: '+r.state+' ('+(r.eff_temp_c||0)+'°C)','ok');loadThermalGuard();}
+  catch(e){toast('Eval failed: '+e.message,'err')}
+});
+$$('[data-tg-act]').forEach(b=>b.addEventListener('click',async()=>{
+  try{const r=await post('/api/agent/thermal/action',{action:b.dataset.tgAct});toast(r.ok?(r.detail||'Action executed'):(r.error||'Action failed'),r.ok?'ok':'warn');loadThermalGuard();}
+  catch(e){toast('Action failed: '+e.message,'err')}
+}));
+
+/* Phase 2 UI: Workload Router */
+async function runWorkloadRoute(apply){
+  const out=$('#ag-route-out');
+  try{
+    if(apply){
+      // Preview first so the confirm can name the engine that is about to restart.
+      const pv=await post('/api/agent/route',{task:$('#ag-route-task').value,apply:false,sync_agents:false});
+      const eng=pv&&pv.selected&&pv.selected.engine;
+      if(!await confirmRelaunch('Launch '+((pv&&pv.selected&&pv.selected.model_key)||'the selected model'),eng))return;
+    }
+    const r=await post('/api/agent/route',{task:$('#ag-route-task').value,apply,sync_agents:$('#ag-route-sync').checked});
+    const s=r.selected;
+    out.innerHTML='<div><b>Selected:</b> '+esc(s.engine)+' · <code>'+esc(s.model_key)+'</code> (score '+s.score+')</div>'
+      +'<div class="hint">'+(s.reasons||[]).map(esc).join(' · ')+'</div>'
+      +(r.applied?'<div class="tag ok" style="margin-top:6px">Launched (checkpoint '+esc(r.applied.checkpoint_id)+')</div>':'')
+      +(r.synced_agents?'<div class="tag acc" style="margin-top:6px">Synced coding agents</div>':'');
+    if(apply){loadAgentCheckpoints();pollStatus(true);}
+  }catch(e){toast('Route failed: '+e.message,'err')}
+}
+$('#ag-route-preview')?.addEventListener('click',()=>runWorkloadRoute(false));
+$('#ag-route-apply')?.addEventListener('click',()=>runWorkloadRoute(true));
+
+/* Phase 2 UI: Speculative Decoding Tuner */
+$('#ag-spec-run')?.addEventListener('click',async()=>{
+  const btn=$('#ag-spec-run');
+  const nDraft=MODELS.filter(m=>/mtp|draft/i.test(m.name)&&!/mmproj/i.test(m.name)).length;
+  if(!await confirmDlg('Auto-pair speculative decoding','This relaunches the llama.cpp server about '+(nDraft+1)
+    +' times (a baseline plus one run per candidate draft model), benchmarks each, and applies the fastest.<br><br>'
+    +'Requests on the current server are interrupted while it runs. Keep this tab open.','Start tuning',true))return;
+  const old=btn.textContent;btn.disabled=true;btn.textContent='Tuning... (do not close)';
+  try{
+    const r=await post('/api/agent/speculate',{model:$('#ag-spec-model').value,apply_best:true});
+    $('#ag-spec-out').innerHTML='<div><b>'+esc(r.verdict)+'</b></div>'
+      +(r.trials||[]).map(t=>'<div class="hint">• '+esc(t.label)+': '+(t.ok?t.tok_s+' tok/s ('+(t.speedup_pct>=0?'+':'')+t.speedup_pct+'%)':esc(t.error))+'</div>').join('');
+    loadAgentCheckpoints();loadAgentMemory();
+  }catch(e){toast('Speculation tuner failed: '+e.message,'err')}
+  btn.disabled=false;btn.textContent=old;
+});
+
+/* Phase 2 UI: HF Recommender */
+$('#ag-hf-go')?.addEventListener('click',async()=>{
+  const q=($('#ag-hf-q').value||'').trim();if(!q)return;
+  const btn=$('#ag-hf-go');btn.disabled=true;
+  try{
+    const r=await post('/api/agent/hf/recommend',{query:q,goal:$('#ag-hf-goal').value});
+    const recs=r.recommendations||[];
+    $('#ag-hf-out').innerHTML=recs.length?recs.map((x,i)=>
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--bd)">'
+      +'<div><div style="font-weight:600;font-size:12.5px">'+esc(x.repo)+' · <span class="tag acc">'+esc(x.quant)+'</span> <span class="tag '+(x.is_moe?'warn':'ok')+'">'+esc(x.fit_label)+'</span></div>'
+      +'<div class="hint">'+x.size_gb+' GB · GPU ~'+x.gpu_est_mb+' MB'+(x.ram_est_mb?' · RAM experts ~'+x.ram_est_mb+' MB':'')+(x.mmproj?' · +mmproj':'')+(x.draft?' · +draft':'')+'</div></div>'
+      +'<button class="btn xs primary" data-hf-rec-pull="'+i+'">Queue Pull</button></div>'
+    ).join(''):'<span class="hint">No fitting GGUF quants found for that query.</span>';
+    $('#ag-hf-out')._recs=recs;
+  }catch(e){toast('Hugging Face recommendation failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+$('#ag-hf-out')?.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-hf-rec-pull]');if(!b)return;
+  const rec=($('#ag-hf-out')._recs||[])[Number(b.dataset.hfRecPull)];if(!rec)return;
+  try{await post('/api/hf/pull',{repo:rec.repo,files:rec.pull_files});toast('Queued '+rec.pull_files.length+' file(s) from '+rec.repo,'ok');pollDownloads();}
+  catch(err){toast('Pull failed: '+err.message,'err')}
+});
+
+$('#ag-advise')?.addEventListener('click',async()=>{
+  const btn=$('#ag-advise');btn.disabled=true;
+  try{
+    const d=await post('/api/agent/advise',buildAgentPayload());
+    renderAgentResult('Dry-Run Recommendation ('+d.engine+' · '+d.goal+')',d);
+  }catch(e){toast('Advise failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+$('#ag-tune-start')?.addEventListener('click',async()=>{
+  const btn=$('#ag-tune-start');btn.disabled=true;
+  try{
+    const d=await post('/api/agent/tune/start',buildAgentPayload());
+    renderTuneStatus(d);loadAgentCheckpoints();toast('Auto-tune started (safety checkpoint created)','ok');
+  }catch(e){toast('Auto-tune failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Project Maya'};
+const engName=e=>ENGINE_LABEL[e]||e||'the engine';
+const confirmRelaunch=(what,eng)=>confirmDlg(what,esc(what)+'?<br><br>This restarts <b>'+esc(engName(eng))
+  +'</b>; requests in flight are interrupted.','Continue',true);
+$('#ag-tune-stop')?.addEventListener('click',async()=>{
+  try{await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok')}
+  catch(e){toast('Stop failed: '+e.message,'err')}
+  loadAgentStatus();
+});
+$('#ag-tune-rollback')?.addEventListener('click',async()=>{
+  const eng=TUNE_ST&&TUNE_ST.session&&TUNE_ST.session.engine;
+  if(!await confirmRelaunch('Stop auto-tune and roll back to the checkpoint',eng))return;
+  try{await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok')}
+  catch(e){toast('Rollback failed: '+e.message,'err')}
+  loadAgentStatus();
+});
+$('#ag-diagnose')?.addEventListener('click',async()=>{
+  const btn=$('#ag-diagnose');btn.disabled=true;
+  try{
+    const d=await post('/api/agent/diagnose',{engine:$('#ag-engine').value});
+    renderAgentResult('Failure Diagnosis ('+d.engine+'): '+d.title,d);
+  }catch(e){toast('Diagnose failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+$('#ag-cp-now')?.addEventListener('click',async()=>{
+  try{
+    const cp=await post('/api/agent/checkpoints',{engine:$('#ag-engine').value,label:'Manual checkpoint ('+$('#ag-engine').value+')'});
+    toast('Created checkpoint '+cp.id,'ok');loadAgentCheckpoints();
+  }catch(e){toast('Checkpoint failed: '+e.message,'err')}
+});
+$('#ag-apply-btn')?.addEventListener('click',async()=>{
+  if(!AG_LAST_RESULT)return;
+  const cfg=AG_LAST_RESULT.config||AG_LAST_RESULT.fix_config;if(!cfg)return;
+  if(!await confirmRelaunch('Checkpoint, apply and launch this config',AG_LAST_RESULT.engine))return;
+  const btn=$('#ag-apply-btn');btn.disabled=true;
+  try{
+    const r=await post('/api/agent/apply',{engine:AG_LAST_RESULT.engine,config:cfg,launch:true,goal:AG_LAST_RESULT.goal||'balanced'});
+    toast('Applied & launched (checkpoint '+r.checkpoint_id+')','ok');
+    loadAgentCheckpoints();pollStatus(true);
+  }catch(e){toast('Apply failed: '+e.message,'err')}
+  btn.disabled=false;
+});
+$('#ag-save-preset-btn')?.addEventListener('click',async()=>{
+  if(!AG_LAST_RESULT)return;
+  const cfg=AG_LAST_RESULT.config||AG_LAST_RESULT.fix_config;if(!cfg)return;
+  const nm=prompt('Preset name:',(AG_LAST_RESULT.engine||'llama')+' · '+(AG_LAST_RESULT.goal||'custom'));
+  if(!nm)return;
+  try{
+    await post('/api/agent/presets',{name:nm,engine:AG_LAST_RESULT.engine,goal:AG_LAST_RESULT.goal||'balanced',config:cfg,notes:(AG_LAST_RESULT.notes||[])[0]||''});
+    toast('Preset saved','ok');loadAgentPresets();
+  }catch(e){toast('Save preset failed: '+e.message,'err')}
+});
+$('#ag-cp-refresh')?.addEventListener('click',loadAgentCheckpoints);
+$('#ag-pre-refresh')?.addEventListener('click',loadAgentPresets);
+$('#ag-mem-refresh')?.addEventListener('click',loadAgentMemory);
+$('#ag-mem-clear')?.addEventListener('click',async()=>{
+  if(!await confirmDlg('Clear agent memory','Delete every recorded trial, winner and VRAM calibration sample? The agent falls back to estimates until it learns again.','Clear memory',true))return;
+  try{await api('/api/agent/memory',{method:'DELETE'});toast('Agent memory cleared','ok')}
+  catch(e){toast('Clear failed: '+e.message,'err')}
+  loadAgentMemory();
+});
+$('#ag-checkpoints')?.addEventListener('click',async e=>{
+  const r=e.target.closest('[data-cp-restore]');
+  if(r){
+    if(!await confirmRelaunch('Restore checkpoint '+r.dataset.cpRestore,r.dataset.cpEngine))return;
+    r.disabled=true;
+    try{await post('/api/agent/checkpoints/'+r.dataset.cpRestore+'/restore',{relaunch:true});toast('Checkpoint restored','ok');pollStatus(true);}
+    catch(err){toast('Restore failed: '+err.message,'err')}
+    r.disabled=false;
+    return;
+  }
+  const d=e.target.closest('[data-cp-del]');
+  if(d){
+    if(!await confirmDlg('Delete checkpoint','Delete checkpoint <b>'+esc(d.dataset.cpDel)+'</b>? You will not be able to roll back to it.','Delete',true))return;
+    try{await api('/api/agent/checkpoints/'+encodeURIComponent(d.dataset.cpDel),{method:'DELETE'});toast('Checkpoint deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentCheckpoints();
+  }
+});
+$('#ag-presets')?.addEventListener('click',async e=>{
+  const a=e.target.closest('[data-pre-apply]');
+  if(a){
+    const p=($('#ag-presets')._items||[]).find(x=>x.id===a.dataset.preApply);
+    if(!p)return;
+    if(!await confirmRelaunch('Apply preset '+p.name,p.engine))return;
+    try{const r=await post('/api/agent/apply',{engine:p.engine,config:p.config,launch:true,goal:p.goal||'balanced'});toast('Applied preset '+p.name+' (checkpoint '+r.checkpoint_id+')','ok');loadAgentCheckpoints();pollStatus(true);}
+    catch(err){toast('Apply preset failed: '+err.message,'err')}
+    return;
+  }
+  const d=e.target.closest('[data-pre-del]');
+  if(d){
+    const p=($('#ag-presets')._items||[]).find(x=>x.id===d.dataset.preDel);
+    if(!await confirmDlg('Delete preset','Delete preset <b>'+esc(p?p.name:d.dataset.preDel)+'</b>?','Delete',true))return;
+    try{await api('/api/agent/presets/'+encodeURIComponent(d.dataset.preDel),{method:'DELETE'});toast('Preset deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentPresets();
+  }
+});
+
+/* Quick triggers on llama.cpp / Strata / Avalon tabs */
+document.addEventListener('click',e=>{
+  const q=e.target.closest('[data-agent-quick]');if(!q)return;
+  const [eng,act]=q.dataset.agentQuick.split(':');
+  setTab('agent');
+  if($('#ag-engine')){$('#ag-engine').value=eng;syncAgentModelOptions();}
+  if(act==='diagnose')$('#ag-diagnose')?.click();
+  else $('#ag-advise')?.click();
+});
+
+/* Collapsible Agent Chat Sidebar + Comprehensive Clickable Action Menu */
+let AG_ACTIONS=[];
+let AG_ACTIVE_TPL=null;
+
+function currentAgentEngine(){
+  return (tab==='strata'||tab==='avalon'||tab==='maya')?tab:($('#ag-engine')?.value||'llama');
+}
+/* The model picked in the Agent panel, sent with drawer chats so "optimize"/"restart" act on it
+   rather than on whatever the server would guess. Only valid while it belongs to this engine. */
+function agentSelectedModel(eng){
+  return eng===($('#ag-engine')?.value||'llama')?($('#ag-model')?.value||''):'';
+}
+function toggleAgentMenu(force){
+  const p=$('#ag-menu-panel'),btn=$('#ag-menu-toggle');if(!p||!btn)return;
+  const open=typeof force==='boolean'?force:p.hidden;
+  p.hidden=!open;
+  btn.setAttribute('aria-expanded',String(open));
+  if(open){loadAgentActions();$('#ag-menu-filter')?.focus();}
+}
+function syncMenuExpandBtn(){
+  const acc=$('#ag-menu-acc'),btn=$('#ag-menu-expand-all');if(!acc||!btn)return;
+  const items=[...acc.querySelectorAll(':scope > details')];
+  const allOpen=items.length>0&&items.every(d=>d.open);
+  btn.setAttribute('aria-expanded',String(allOpen));
+}
+function renderAgentActionMenu(filterText=''){
+  const acc=$('#ag-menu-acc');if(!acc)return;
+  const q=(filterText||'').trim().toLowerCase();
+  const byCat=new Map();
+  AG_ACTIONS.forEach(a=>{
+    const hay=(a.label+' '+a.description+' '+a.category+' '+a.id).toLowerCase();
+    if(q&&!hay.includes(q))return;
+    if(!byCat.has(a.category))byCat.set(a.category,[]);
+    byCat.get(a.category).push(a);
+  });
+  acc.innerHTML='';
+  if(!byCat.size){
+    const empty=document.createElement('div');empty.className='hint';empty.style.padding='8px';
+    empty.textContent='No matching actions.';acc.appendChild(empty);syncMenuExpandBtn();return;
+  }
+  let idx=0;
+  for(const [cat,items] of byCat.entries()){
+    const det=document.createElement('details');
+    if(q||idx===0)det.open=true;
+    const sum=document.createElement('summary');
+    sum.textContent=cat+' ('+items.length+')';
+    det.appendChild(sum);
+    const grid=document.createElement('div');grid.className='ag-menu-grid';
+    items.forEach(a=>{
+      const b=document.createElement('button');b.type='button';b.className='ag-act-item';
+      b.dataset.agMenuAct=a.id;
+      const top=document.createElement('span');top.className='ag-act-item-top';
+      const lbl=document.createElement('span');lbl.textContent=a.label;
+      const badge=document.createElement('span');badge.className='tag '+(a.instant?'ok':'acc');
+      badge.textContent=a.instant?'1-click':'template';
+      top.appendChild(lbl);top.appendChild(badge);
+      const desc=document.createElement('span');desc.className='ag-act-item-desc';desc.textContent=a.description||'';
+      b.appendChild(top);b.appendChild(desc);
+      grid.appendChild(b);
+    });
+    det.appendChild(grid);
+    acc.appendChild(det);
+    idx++;
+  }
+  syncMenuExpandBtn();
+}
+async function loadAgentActions(force=false){
+  if(AG_ACTIONS.length&&!force){renderAgentActionMenu($('#ag-menu-filter')?.value||'');return;}
+  try{
+    const d=await api('/api/agent/actions');
+    AG_ACTIONS=d.actions||[];
+    renderAgentActionMenu($('#ag-menu-filter')?.value||'');
+  }catch(e){toast('Failed to load agent actions: '+e.message,'err')}
+}
+function closeAgentTemplateForm(){
+  AG_ACTIVE_TPL=null;
+  const f=$('#ag-tpl-form');if(f)f.hidden=true;
+}
+function formatTemplatePrompt(tpl,vals){
+  let s=tpl.prompt_template||tpl.label;
+  Object.entries(vals).forEach(([k,v])=>{s=s.replaceAll('{'+k+'}',String(v));});
+  return s;
+}
+function readTemplateFormValues(){
+  const vals={};
+  if(!AG_ACTIVE_TPL)return vals;
+  (AG_ACTIVE_TPL.fields||[]).forEach(f=>{
+    const el=$('#ag-tf-'+f.name);if(!el)return;
+    if(f.type==='checkbox')vals[f.name]=!!el.checked;
+    else if(f.type==='number')vals[f.name]=Number(el.value||f.default||0);
+    else vals[f.name]=(el.value||'').trim();
+  });
+  return vals;
+}
+function openAgentTemplate(actionId){
+  const tpl=AG_ACTIONS.find(a=>a.id===actionId);
+  if(!tpl){
+    loadAgentActions().then(()=>{const t=AG_ACTIONS.find(a=>a.id===actionId);if(t)openAgentTemplate(actionId);});
+    return;
+  }
+  if(tpl.instant||!(tpl.fields&&tpl.fields.length)){
+    toggleAgentMenu(false);
+    closeAgentTemplateForm();
+    // one-click "Free GPU" unloads every engine: ask first like every other stop in the app
+    if(tpl.id==='stop_all_engines'){
+      confirmDlg('Stop all engines','Stop every running engine and unload its model?<br><br>A checkpoint is saved first so you can restore them.','Stop all',true)
+        .then(ok=>{if(ok){USER_STOP_AT=Date.now();runAgentActionTemplate(tpl,{});}});
+      return;
+    }
+    runAgentActionTemplate(tpl,{});
+    return;
+  }
+  AG_ACTIVE_TPL=tpl;
+  toggleAgentMenu(false);
+  const form=$('#ag-tpl-form'),fieldsBox=$('#ag-tpl-fields');if(!form||!fieldsBox)return;
+  $('#ag-tpl-title').textContent=tpl.label;
+  $('#ag-tpl-desc').textContent=tpl.description||'';
+  fieldsBox.innerHTML='';
+  const curEng=currentAgentEngine();
+  (tpl.fields||[]).forEach(f=>{
+    const wrap=document.createElement('label');
+    wrap.className='ag-tpl-field'+(f.type==='checkbox'?' chk':'');
+    const id='ag-tf-'+f.name;
+    let inp;
+    if(f.type==='checkbox'){
+      inp=document.createElement('input');inp.type='checkbox';inp.id=id;inp.checked=!!f.default;
+      const sp=document.createElement('span');sp.textContent=f.label;
+      wrap.appendChild(inp);wrap.appendChild(sp);
+    }else if(f.type==='select'){
+      const sp=document.createElement('span');sp.textContent=f.label;
+      inp=document.createElement('select');inp.id=id;
+      const defVal=(f.name==='engine')?curEng:(f.default||'');
+      (f.options||[]).forEach(opt=>{
+        const o=document.createElement('option');o.value=opt;o.textContent=opt;
+        if(opt===defVal)o.selected=true;
+        inp.appendChild(o);
+      });
+      wrap.appendChild(sp);wrap.appendChild(inp);
+    }else if(f.type==='model_select'){
+      const sp=document.createElement('span');sp.textContent=f.label;
+      inp=document.createElement('select');inp.id=id;
+      const autoOpt=document.createElement('option');autoOpt.value='';autoOpt.textContent='(auto / active model)';
+      inp.appendChild(autoOpt);
+      (typeof MODELS!=='undefined'&&Array.isArray(MODELS)?MODELS:[]).forEach(m=>{
+        const o=document.createElement('option');o.value=m.path||m.name;o.textContent=m.name+(m.quant?' ('+m.quant+')':'');
+        inp.appendChild(o);
+      });
+      wrap.appendChild(sp);wrap.appendChild(inp);
+    }else if(f.type==='number'){
+      const sp=document.createElement('span');sp.textContent=f.label;
+      inp=document.createElement('input');inp.type='number';inp.id=id;inp.value=f.default!=null?f.default:'';
+      if(f.min!=null)inp.min=f.min;if(f.max!=null)inp.max=f.max;
+      wrap.appendChild(sp);wrap.appendChild(inp);
+    }else{
+      const sp=document.createElement('span');sp.textContent=f.label;
+      inp=document.createElement('input');inp.type='text';inp.id=id;inp.placeholder=f.placeholder||'';
+      if(f.default)inp.value=f.default;
+      if(f.required)inp.required=true;
+      wrap.appendChild(sp);wrap.appendChild(inp);
+    }
+    fieldsBox.appendChild(wrap);
+  });
+  form.hidden=false;
+  const firstInp=fieldsBox.querySelector('input[type="text"],input[type="number"],select');
+  firstInp?.focus();
+}
+async function runAgentActionTemplate(tpl,params){
+  const displayMsg=formatTemplatePrompt(tpl,params);
+  appendAgentBubble('user',displayMsg);
+  try{
+    const eng=params.engine||currentAgentEngine();
+    const r=await post('/api/agent/chat',{message:displayMsg,engine:eng,model:params.model||agentSelectedModel(eng),action_id:tpl.id,params,tab});
+    if(r.llm)renderAgentLlmChip(r.llm);
+    appendAgentBubble('bot',r.reply,r.actions||[]);
+  }catch(e){appendAgentBubble('bot','Error: '+e.message);}
+}
+
+function toggleAgentDrawer(force){
+  const dr=$('#agentdrawer');if(!dr)return;
+  const wasFocusedInside=dr.contains(document.activeElement);
+  dr.classList.toggle('open',typeof force==='boolean'?force:!dr.classList.contains('open'));
+  const open=dr.classList.contains('open');
+  $('#agentdrawerbtn')?.setAttribute('aria-expanded',String(open));
+  if(open){$('#ag-sb-in')?.focus();loadAgentStatus();loadAgentActions();}
+  else if(wasFocusedInside)$('#agentdrawerbtn')?.focus();
+}
+$('#agentdrawerbtn')?.addEventListener('click',()=>toggleAgentDrawer());
+$('#ag-open-sidebar')?.addEventListener('click',()=>toggleAgentDrawer(true));
+$('#ag-sb-close')?.addEventListener('click',()=>toggleAgentDrawer(false));
+$('#ag-menu-toggle')?.addEventListener('click',()=>toggleAgentMenu());
+$('#ag-sb-clear')?.addEventListener('click',async()=>{
+  const box=$('#ag-sb-msgs');if(!box)return;
+  try{await api('/api/agent/chat',{method:'DELETE'});}catch(e){toast('Clear failed: '+e.message,'err');return}
+  box.innerHTML='<div class="agent-msg bot">Chat cleared. Pick any workflow from <b>Actions Menu</b> or type below.</div>';
+});
+$('#ag-menu-filter')?.addEventListener('input',e=>renderAgentActionMenu(e.target.value));
+$('#ag-menu-expand-all')?.addEventListener('click',e=>{
+  const btn=e.currentTarget,acc=$('#ag-menu-acc');if(!acc)return;
+  const expand=btn.getAttribute('aria-expanded')!=='true';
+  acc.querySelectorAll(':scope > details').forEach(d=>{d.open=expand;});
+  btn.setAttribute('aria-expanded',String(expand));
+});
+$('#ag-menu-acc')?.addEventListener('toggle',e=>{
+  if(e.target.matches('.ag-menu-acc > details'))syncMenuExpandBtn();
+},{capture:true});
+$('#ag-menu-acc')?.addEventListener('click',e=>{
+  const b=e.target.closest('[data-ag-menu-act]');if(!b)return;
+  openAgentTemplate(b.dataset.agMenuAct);
+});
+$('#ag-tpl-cancel')?.addEventListener('click',closeAgentTemplateForm);
+$('#ag-tpl-insert')?.addEventListener('click',()=>{
+  if(!AG_ACTIVE_TPL)return;
+  const vals=readTemplateFormValues();
+  $('#ag-sb-in').value=formatTemplatePrompt(AG_ACTIVE_TPL,vals);
+  closeAgentTemplateForm();
+  $('#ag-sb-in').focus();
+});
+$('#ag-tpl-form')?.addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(!AG_ACTIVE_TPL)return;
+  const tpl=AG_ACTIVE_TPL;
+  const vals=readTemplateFormValues();
+  closeAgentTemplateForm();
+  await runAgentActionTemplate(tpl,vals);
+});
+
+function appendAgentBubble(role,text,actions){
+  const box=$('#ag-sb-msgs');if(!box)return;
+  const div=document.createElement('div');
+  div.className='agent-msg '+(role==='user'?'usr':'bot');
+  // agent replies are markdown (**bold**, `code`, lists): render them instead of showing the markup
+  if(role==='user')div.textContent=text;else div.innerHTML=md(text);
+  if(actions&&actions.length){
+    const acts=document.createElement('div');acts.className='agent-acts';
+    actions.forEach((a,idx)=>{
+      const b=document.createElement('button');b.type='button';
+      b.className='btn xs'+(idx===0?' primary':'');
+      b.textContent=a.label;
+      b.addEventListener('click',async()=>{
+        b.disabled=true;
+        try{
+          if((a.type==='apply'||a.type==='restore_checkpoint')
+             &&!await confirmRelaunch(a.type==='apply'?'Apply this config':'Restore checkpoint '+a.checkpoint_id,a.engine)){b.disabled=false;return;}
+          if(a.type==='apply'){
+            const r=await post('/api/agent/apply',{engine:a.engine,config:a.config,launch:true,goal:a.goal||'balanced'});
+            toast('Applied (checkpoint '+r.checkpoint_id+')','ok');pollStatus(true);
+          }else if(a.type==='start_tune'){
+            await post('/api/agent/tune/start',{engine:a.engine,goal:a.goal||'fastest',model:a.model||''});
+            setTab('agent');loadAgentStatus();toast('Auto-tune started','ok');
+          }else if(a.type==='stop_tune'){
+            await post('/api/agent/tune/stop',{rollback:!!a.rollback});
+            loadAgentStatus();toast(a.rollback?'Stopped & rolled back':'Auto-tune stopped','ok');
+          }else if(a.type==='restore_checkpoint'){
+            await post('/api/agent/checkpoints/'+a.checkpoint_id+'/restore',{relaunch:true});
+            toast('Restored '+a.checkpoint_id,'ok');pollStatus(true);
+          }else if(a.type==='create_checkpoint'){
+            const cp=await post('/api/agent/checkpoints',{engine:a.engine||currentAgentEngine(),label:'Chat checkpoint'});
+            toast('Created checkpoint '+cp.id,'ok');loadAgentCheckpoints();
+          }else if(a.type==='hf_pull'){
+            await post('/api/hf/pull',{repo:a.repo,files:a.files||[],sizes:a.sizes||{}});
+            toast('Queued '+(a.files||[]).length+' file(s) from '+a.repo,'ok');pollDownloads();
+          }else if(a.type==='stop_engine'){
+            const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
+            USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
+          }else if(a.type==='stop_all'){
+            USER_STOP_AT=Date.now();const r=await post('/api/agent/chat',{message:'Stop all engines',engine:currentAgentEngine(),action_id:'stop_all_engines',tab});
+            appendAgentBubble('bot',r.reply,r.actions||[]);pollStatus(true);
+          }else if(a.type==='killswitch'){
+            USER_STOP_AT=Date.now();const r=await post('/api/agent/thermal/action',{action:'killswitch'});
+            toast(r.detail||'Stopped all engines','ok');pollStatus(true);
+          }else if(a.type==='downshift'){
+            const r=await post('/api/agent/thermal/action',{action:'downshift'});
+            toast(r.detail||'Downshifted active engine','ok');pollStatus(true);
+          }else if(a.type==='thermal_evaluate'){
+            const r=await post('/api/agent/thermal/evaluate',{});
+            toast('Thermal: '+r.state+' ('+(r.eff_temp_c||0)+'°C)','ok');
+          }else if(a.type==='benchmark'){
+            const r=await post('/api/benchmarks/run',{prompt_key:a.prompt_key||'short',max_tokens:a.max_tokens||128});
+            toast('Benchmark: '+(r.gen_tps||r.tok_s||0)+' tok/s','ok');
+          }else if(a.type==='sync_agents'){
+            const agd=await api('/api/agents');
+            const ids=(agd.agents||[]).map(x=>x.id);
+            await post('/api/agents/sync',{agents:ids,source:a.source||'auto'});
+            toast('Synced '+ids.length+' coding agents','ok');
+          }else if(a.type==='heal'){
+            const r=await post('/api/agent/heal',{engine:a.engine||currentAgentEngine()});
+            toast(r.healed?'Engine healed & relaunched':(r.detail||'No fix applied'),r.healed?'ok':'warn');pollStatus(true);
+          }else if(a.type==='open_tab'){
+            setTab(a.tab||'agent');
+          }else if(a.type==='open_template'){
+            openAgentTemplate(a.action_id);
+          }else if(a.type==='send_chat'){
+            await sendAgentChat(a.message||'');
+          }
+        }catch(err){toast('Action failed: '+err.message,'err')}
+        b.disabled=false;
+      });
+      acts.appendChild(b);
+    });
+    div.appendChild(acts);
+  }
+  box.appendChild(div);
+  box.scrollTop=box.scrollHeight;
+}
+async function sendAgentChat(text){
+  const msg=(text||$('#ag-sb-in').value||'').trim();if(!msg)return;
+  $('#ag-sb-in').value='';
+  closeAgentTemplateForm();
+  appendAgentBubble('user',msg);
+  try{
+    const eng=currentAgentEngine();
+    const r=await post('/api/agent/chat',{message:msg,engine:eng,model:agentSelectedModel(eng),tab});
+    if(r.llm)renderAgentLlmChip(r.llm);
+    appendAgentBubble('bot',r.reply,r.actions||[]);
+  }catch(e){appendAgentBubble('bot','Error: '+e.message);}
+}
+$('#ag-sb-form')?.addEventListener('submit',e=>{e.preventDefault();sendAgentChat();});
+$('#ag-sb-in')?.addEventListener('keydown',e=>{
+  if(e.key==='Enter'){
+    e.preventDefault();
+    if(e.isComposing||e.keyCode===229)return;
+    $('#ag-sb-form')?.requestSubmit();
+  }
+});
+$$('[data-ag-tpl]').forEach(b=>b.addEventListener('click',()=>openAgentTemplate(b.dataset.agTpl)));
+
+/* ============================== global jobs chip ============================== */
+function drawJobs(){
+  const box=$('#jobs');if(!box)return;
+  const jobs=[];
+  const ts=TUNE_ST&&TUNE_ST.running&&TUNE_ST.session;
+  if(ts)jobs.push({t:'agent',txt:'tuning '+(ts.completed_trials||0)+'/'+(ts.max_trials||'?')});
+  if(EVAL_PROG&&EVAL_PROG.running)jobs.push({t:'server',txt:'eval '+(EVAL_PROG.task||'running')});
+  const J=SETUP&&SETUP.job;
+  if(J&&J.state==='running')jobs.push({t:'settings',txt:(J.name||'setup')+' running'});
+  if(DL_ACTIVE>0)jobs.push({t:'hf',txt:DL_ACTIVE+' download'+(DL_ACTIVE>1?'s':'')});
+  if(typeof lgJobPill==='function'){const lj=lgJobPill();if(lj)jobs.push(lj);}
+  box.innerHTML=jobs.map(j=>'<button type="button" class="pill warn job" data-jobtab="'+j.t+'" title="Open '+esc(TAB_TITLES[j.t]||j.t)+'">'
+    +'<span class="dot"></span>'+esc(j.txt)+'</button>').join('');
+  box.classList.toggle('hide',!jobs.length);
+}
+$('#jobs').addEventListener('click',e=>{const b=e.target.closest('[data-jobtab]');if(b)setTab(b.dataset.jobtab)});
+async function pollJobs(){
+  const tasks=[];
+  if(tab!=='agent')tasks.push(api('/api/agent/status').then(d=>{renderAgentLlmChip(d.llm);renderTuneStatus(d.tune)}).catch(()=>{}));
+  if(!EVALPOLL)tasks.push(api('/api/eval/status').then(p=>{paintEvalStatus(p);if(p&&p.running)startEvalPoll()}).catch(()=>{}));
+  if(!DLTIMER)tasks.push(pollDownloads());
+  if(SETUP&&SETUP.job&&SETUP.job.state==='running'&&!SETUPTIMER)tasks.push(loadSetup());
+  if(typeof lgPollJob==='function')tasks.push(lgPollJob());
+  await Promise.all(tasks);
+  drawJobs();
+}
+
+/* ============================== polling & keys ============================== */
+let TICKS=0,VITALS_AT=0;
+function tick(){
+  if(document.hidden)return;
+  TICKS++;
+  poll('status',()=>pollStatus());
+  poll('telemetry',pollTelemetry);
+  if(tab==='strata'){poll('strata',loadStrata);poll('strataTele',pollStrataTelemetry);}
+  if(tab==='avalon')poll('avalon',()=>loadAvalon());
+  if(tab==='agent')poll('agent',loadAgentStatus);
+  if(tab==='maya')poll('maya',loadMaya);
+  if(TICKS%2===0)poll('jobs',pollJobs);
+}
+setInterval(tick,2500);
+// One vitals timer: 2 s while the Vitals tab is open, 5 s otherwise (feeds the rail meter).
+setInterval(()=>{
+  if(document.hidden)return;
+  const every=tab==='vitals'?2000:5000;
+  if(Date.now()-VITALS_AT<every-200)return;
+  VITALS_AT=Date.now();poll('vitals',refreshVitals);
+},1000);
+setInterval(()=>{if(!document.hidden&&tab==='server')poll('log',refreshLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='strata')poll('stlog',refreshStrataLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='avalon')poll('avlog',refreshAvalonLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='maya')poll('mayalog',refreshMayaLog)},1500);
+async function refreshAvalonLog(){
+  try{const d=await api('/api/avalon/log');AVLOGTEXT=d.log||'';paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn')}catch(e){}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){pollStatus();pollTelemetry();refreshVitals()}});
+document.addEventListener('keydown',e=>{
+  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){
+    e.preventDefault();
+    if($('#cmdpal').open)$('#cmdpal').close();else openPalette();
+    return;
+  }
+  if(e.metaKey||e.ctrlKey||e.altKey)return;
+  if($$('dialog[open]').length)return;
+  if(e.key==='Escape'&&$('#agentdrawer')?.classList.contains('open')){
+    const menu=$('#ag-menu-panel');
+    if(menu&&!menu.hidden&&$('#agentdrawer').contains(document.activeElement)){toggleAgentMenu(false);$('#ag-menu-toggle')?.focus();return;}
+    toggleAgentDrawer(false);$('#agentdrawerbtn')?.focus();return;
+  }
+  const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
+  if(e.key==='Escape'&&document.body.classList.contains('nav-open')){closeNav();return;}
+  if(e.key==='/'&&!typing){
+    e.preventDefault();
+    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
+    return;
+  }
+  if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?TABS.indexOf('settings'):Number(e.key)-1;if(TABS[i]&&tabKey(i)===e.key)setTab(TABS[i]);}
+});
+
+/* ==== feature:launch-knobs ==== */
+// llama.cpp launch knobs (Advanced group in the launch dialog), slot save/restore, template
+// preview and config export. Backend: launch_knobs.py (/api/launch-knobs/*).
+let LK_CAPS=null,LK_TIMER=null,LK_SEQ=0;
+async function lkLoadCaps(){
+  if(LK_CAPS)return LK_CAPS;
+  try{LK_CAPS=await api('/api/launch-knobs/caps')}catch(e){LK_CAPS={supported:{},spec_types:[],chat_templates:[],tools:[]}}
+  const opts=(sel,vals,keep)=>{const el=$(sel);if(!el)return;const first=el.options[0]?el.options[0].outerHTML:'';
+    el.innerHTML=(keep?first:'')+(vals||[]).map(v=>'<option value="'+esc(v)+'">'+esc(v)+'</option>').join('')};
+  opts('#lk-spec_type',(LK_CAPS.spec_types||[]).filter(v=>v!=='none').concat((LK_CAPS.spec_types||[]).includes('none')?['none']:[]),true);
+  opts('#lk-ctk_draft',LK_CAPS.draft_kv_types,true);opts('#lk-ctv_draft',LK_CAPS.draft_kv_types,true);
+  opts('#lk-reasoning',LK_CAPS.reasoning,true);opts('#lk-reasoning_format',LK_CAPS.reasoning_formats,true);
+  opts('#lk-reasoning_effort',LK_CAPS.reasoning_efforts,true);opts('#lk-chat_template',LK_CAPS.chat_templates,true);
+  $('#lk-toollist').innerHTML=['all'].concat(LK_CAPS.tools||[]).map(v=>'<option value="'+esc(v)+'">').join('');
+  const sup=LK_CAPS.supported||{};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    const ok=sup[el.dataset.lk]!==false;el.disabled=!ok;
+    const f=el.closest('.field');if(f&&el.type!=='checkbox')f.title=ok?'':'not supported by this llama-server build';
+    if(el.type==='checkbox'){const l=el.closest('label');if(l){l.title=ok?'':'not supported by this llama-server build';l.style.opacity=ok?'':'.45'}}
+  });
+  return LK_CAPS;
+}
+function lkCollect(){
+  const k={};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    if(el.disabled)return;
+    if(el.type==='checkbox'){if(el.checked)k[el.dataset.lk]=true;return}
+    const v=String(el.value||'').trim();if(v==='')return;
+    k[el.dataset.lk]=el.type==='number'?Number(v):v;
+  });
+  return k;
+}
+function lkApply(k){
+  k=k||{};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    const v=k[el.dataset.lk];
+    if(el.type==='checkbox')el.checked=!!v;
+    else{
+      if(el.tagName==='SELECT'&&v!=null&&v!==''&&![...el.options].some(o=>o.value===String(v)))
+        el.insertAdjacentHTML('beforeend','<option value="'+esc(v)+'">'+esc(v)+'</option>');
+      el.value=v==null?'':String(v);
+    }
+  });
+  const n=Object.keys(lkCollect()).length;$('#lk-count').textContent=n?n+' set':'';
+}
+const _lkGetForm=getLaunchForm;
+getLaunchForm=function(){const f=_lkGetForm();f.knobs=lkCollect();return f};
+const _lkApplyForm=applyLaunchForm;
+applyLaunchForm=function(p){_lkApplyForm(p);lkApply((p&&p.knobs)||{});lkLoadCaps().then(()=>{lkApply((p&&p.knobs)||{});lkSched()})};
+function lkSched(){if(LK_TIMER)clearTimeout(LK_TIMER);LK_TIMER=setTimeout(lkCheck,250)}
+async function lkCheck(){
+  if(!LD_MODEL)return;
+  const f=getLaunchForm(),seq=++LK_SEQ;
+  $('#lk-count').textContent=Object.keys(f.knobs).length?Object.keys(f.knobs).length+' set':'';
+  try{
+    const r=await post('/api/launch-knobs/preview',{model:f.model,draft:f.draft,knobs:f.knobs});
+    if(seq!==LK_SEQ)return;
+    const out=[];
+    if(r.error)out.push('<span class="tag err">'+esc(r.error)+'</span>');
+    (r.warnings||[]).forEach(w=>out.push('<span class="tag warn">'+esc(w)+'</span>'));
+    const pk=(r.propose&&r.propose.knobs)||{};
+    const pend=Object.keys(pk).filter(k=>String(f.knobs[k]||'')!==String(pk[k]));
+    if(pend.length){
+      (r.propose.notes||[]).forEach(n=>out.push('<span class="tag acc">Suggested: '+esc(n)+'</span>'));
+      out.push('<button type="button" class="btn xs" id="lk-apply-prop" data-prop="'+esc(JSON.stringify(pk))+'">Apply suggestion</button>');
+    }
+    $('#lk-notes').innerHTML=out.join('');
+  }catch(e){if(seq===LK_SEQ)$('#lk-notes').innerHTML='<span class="tag err">'+esc(e.message)+'</span>'}
+}
+$('#lk-adv').addEventListener('input',lkSched);
+$('#lk-adv').addEventListener('toggle',()=>{if($('#lk-adv').open){lkLoadCaps();lkSched()}});
+$('#lk-notes').addEventListener('click',e=>{
+  const b=e.target.closest('#lk-apply-prop');if(!b)return;
+  let pk={};try{pk=JSON.parse(b.dataset.prop)}catch(_){}
+  lkApply(Object.assign(lkCollect(),pk));schedLaunchPreview();lkSched();
+});
+function lkDialog(){
+  let d=$('#lkdlg');if(d)return d;
+  document.body.insertAdjacentHTML('beforeend',
+    '<dialog id="lkdlg" closedby="any" style="max-width:min(820px,96vw);width:820px">'
+    +'<div class="dlg-hd"><div><div class="dlg-eyebrow">llama.cpp</div><h2 id="lkdlg-title">Export</h2></div>'
+    +'<button class="icon" data-close="lkdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>'
+    +'<div class="dlg-bd"><div class="kvs" id="lkdlg-opts" style="margin-bottom:8px"></div>'
+    +'<pre class="cmdbox" id="lkdlg-text" style="white-space:pre-wrap;max-height:60vh;overflow:auto"></pre></div>'
+    +'<div class="dlg-ft"><button type="button" class="btn" id="lkdlg-copy">Copy</button>'
+    +'<button type="button" class="btn" id="lkdlg-dl">Download</button>'
+    +'<button type="button" class="btn primary" data-close="lkdlg">Close</button></div></dialog>');
+  d=$('#lkdlg');
+  $('#lkdlg-copy').addEventListener('click',()=>copy($('#lkdlg-text').textContent,$('#lkdlg-title').textContent));
+  $('#lkdlg-dl').addEventListener('click',()=>{
+    const fn=d.dataset.filename||'export.txt';
+    const url=URL.createObjectURL(new Blob([$('#lkdlg-text').textContent],{type:'text/plain'}));
+    const a=document.createElement('a');a.href=url;a.download=fn;document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+  });
+  return d;
+}
+function lkShow(title,text,filename,optsHtml){
+  const d=lkDialog();
+  $('#lkdlg-title').textContent=title;$('#lkdlg-text').textContent=text||'';
+  $('#lkdlg-opts').innerHTML=optsHtml||'';d.dataset.filename=filename||'';
+  $('#lkdlg-dl').classList.toggle('hide',!filename);
+  if(!d.open)d.showModal();
+}
+const LK_FMT={sh:'bash script',systemd:'systemd --user unit',docker:'docker run',ini:'--models-preset INI section'};
+async function lkExport(fmt,source,backend){
+  backend=backend||localStorage.getItem('ic.lk.backend')||'rocm';
+  const body={format:fmt,source:source,backend:backend};
+  if(source==='form'){if(!LD_MODEL)return;body.form=getLaunchForm()}
+  try{
+    const r=await post('/api/launch-knobs/export',body);
+    const opts=fmt==='docker'?'<span class="hint">Image:</span> <select id="lk-backend"><option value="rocm">server-rocm</option><option value="vulkan">server-vulkan</option></select>':'';
+    lkShow('Export: '+LK_FMT[fmt],r.text,r.filename,opts);
+    const sel=$('#lk-backend');
+    if(sel){sel.value=backend;sel.onchange=()=>{localStorage.setItem('ic.lk.backend',sel.value);lkExport(fmt,source,sel.value)}}
+  }catch(e){toast('Export failed: '+e.message,'err')}
+}
+$$('#lk-adv [data-lk-export]').forEach(b=>b.addEventListener('click',()=>lkExport(b.dataset.lkExport,'form')));
+async function lkPreviewTemplate(){
+  try{
+    const r=await post('/api/launch-knobs/apply-template',{});
+    lkShow('Chat template preview (running server)',r.prompt||'(empty prompt)','',
+      '<span class="hint">Rendered by the running server for a sample 4-turn conversation; relaunch to see template changes.</span>');
+  }catch(e){toast('Template preview failed: '+e.message,'err')}
+}
+$('#lk-tpl-preview').addEventListener('click',lkPreviewTemplate);
+/* ---- llama.cpp tab: speculation/cache stats, slots and slot library ---- */
+(function lkSlotsCard(){
+  const grid=$('#t-server .grid4');if(!grid)return;
+  grid.insertAdjacentHTML('afterend',
+    '<div class="card" id="lk-slots-card"><div class="hd"><h2>Slots, cache &amp; export</h2><div class="meta">'
+    +'<span class="tag mut" id="lk-spec-tag" title="Speculative decoding: draft tokens accepted / drafted (from /metrics)">draft accept: n/a</span>'
+    +'<a class="btn xs hide" id="lk-webui" target="_blank" rel="noopener">Built-in web UI</a>'
+    +'<button class="btn xs" id="lk-tpl-run">Preview template</button>'
+    +'<select id="lk-run-export" aria-label="Export running config"><option value="">Export…</option>'
+    +'<option value="sh">bash script</option><option value="systemd">systemd unit</option>'
+    +'<option value="docker">docker run</option><option value="ini">preset INI</option></select>'
+    +'<button class="btn xs" id="lk-slots-refresh">Refresh</button></div></div>'
+    +'<div class="kvs" style="margin-bottom:8px"><span class="hint">Slot file name</span>'
+    +'<input id="lk-slot-name" type="text" placeholder="e.g. repo-context" style="max-width:220px"></div>'
+    +'<div id="lk-slots"><span class="hint">Start a llama.cpp server to manage its slots.</span></div>'
+    +'<div class="hd" style="margin-top:10px"><h2 style="font-size:13px">Saved slot library</h2></div>'
+    +'<div id="lk-lib"></div></div>');
+  $('#lk-slots-refresh').addEventListener('click',()=>lkLoadSlots(true));
+  $('#lk-tpl-run').addEventListener('click',lkPreviewTemplate);
+  $('#lk-run-export').addEventListener('change',e=>{const v=e.target.value;e.target.value='';if(v)lkExport(v,'running')});
+  $('#lk-slots-card').addEventListener('click',lkSlotClick);
+  setInterval(()=>{if(tab==='server'&&!document.hidden)poll('lkslots',()=>lkLoadSlots(false))},6000);
+})();
+const lkSize=b=>b>=1073741824?(b/1073741824).toFixed(2)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':Math.round((b||0)/1024)+' KB';
+let LK_SLOTS=null;
+async function lkLoadSlots(loud){
+  let st;
+  try{st=await api('/api/launch-knobs/stats')}catch(e){if(loud)toast(e.message,'err');return}
+  const tag=$('#lk-spec-tag'),wl=$('#lk-webui');
+  if(!st.running){$('#lk-slots').innerHTML='<span class="hint">Start a llama.cpp server to manage its slots.</span>';
+    tag.textContent='draft accept: n/a';wl.classList.add('hide');lkRenderLib([],null);return}
+  const sp=st.spec||{};
+  tag.textContent=sp.accept_rate!=null?'draft accept '+sp.accept_rate+'% ('+n0(sp.accepted_tokens)+'/'+n0(sp.draft_tokens)+')':'draft accept: none yet';
+  tag.className='tag '+(sp.accept_rate==null?'mut':sp.accept_rate>=60?'ok':sp.accept_rate>=35?'warn':'err');
+  wl.classList.toggle('hide',!st.webui);wl.href=location.protocol+'//'+location.hostname+':'+st.port+'/';
+  try{LK_SLOTS=await api('/api/launch-knobs/slots')}catch(e){if(loud)toast(e.message,'err');return}
+  const d=LK_SLOTS,canSave=!!d.slot_dir;
+  const mine=(d.library||[]).filter(x=>x.model===d.model);
+  const restoreOpts=mine.map(x=>'<option value="'+esc(x.file)+'">'+esc(x.name)+'</option>').join('');
+  $('#lk-slots').innerHTML=(canSave?'':'<p class="hint">This server has no --slot-save-path; set one under Advanced &gt; Cache and relaunch to save or restore.</p>')
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Slot</th><th>State</th><th>ctx</th><th></th></tr></thead><tbody>'
+    +(d.slots||[]).map(s=>'<tr><td>#'+esc(s.id)+'</td><td>'+(s.busy?'<span class="tag warn">busy</span>':'<span class="tag mut">idle</span>')+'</td><td>'+n0(s.n_ctx)+'</td><td style="text-align:right;white-space:nowrap">'
+      +'<button class="btn xs" data-lk-slot="save" data-id="'+esc(s.id)+'"'+(canSave?'':' disabled')+'>Save</button> '
+      +'<select data-lk-restore-sel="'+esc(s.id)+'"'+(canSave&&mine.length?'':' disabled')+'>'+(restoreOpts||'<option value="">nothing saved for this model</option>')+'</select> '
+      +'<button class="btn xs" data-lk-slot="restore" data-id="'+esc(s.id)+'"'+(canSave&&mine.length?'':' disabled')+'>Restore</button> '
+      +'<button class="btn xs danger" data-lk-slot="erase" data-id="'+esc(s.id)+'">Erase</button></td></tr>').join('')
+    +'</tbody></table></div>';
+  lkRenderLib(d.library||[],d.model);
+}
+function lkRenderLib(items,model){
+  $('#lk-lib').innerHTML=items.length?'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Model</th><th>Tokens</th><th>Size</th><th>Saved</th><th></th></tr></thead><tbody>'
+    +items.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(String(x.model||'').split('/').pop())+(model&&x.model!==model?' <span class="tag mut">other model</span>':'')+'</td><td>'+n0(x.n_tokens)+'</td><td>'+lkSize(x.size)
+      +'</td><td>'+esc(new Date((x.date||0)*1000).toLocaleString())+'</td><td style="text-align:right"><button class="btn xs danger" data-lk-del="'+esc(x.file)+'">Delete</button></td></tr>').join('')
+    +'</tbody></table></div>':'<span class="hint">No saved slots yet.</span>';
+}
+async function lkSlotClick(e){
+  const del=e.target.closest('[data-lk-del]');
+  if(del){
+    if(!await confirmDlg('Delete saved slot','Delete <b>'+esc(del.dataset.lkDel)+'</b> from disk?','Delete',true))return;
+    try{await api('/api/launch-knobs/slots/library/'+encodeURIComponent(del.dataset.lkDel),{method:'DELETE'});lkLoadSlots(true)}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    return;
+  }
+  const b=e.target.closest('[data-lk-slot]');if(!b)return;
+  const id=b.dataset.id,act=b.dataset.lkSlot;let filename='';
+  if(act==='save'){
+    filename=($('#lk-slot-name').value||'').trim()||('slot'+id+'-'+new Date().toISOString().slice(0,16).replace(/[:T]/g,'-'));
+  }else if(act==='restore'){
+    const sel=$('[data-lk-restore-sel="'+id+'"]');filename=sel?sel.value:'';
+    if(!filename)return;
+  }else if(!await confirmDlg('Erase slot','Erase the KV cache of slot #'+esc(id)+'?','Erase',true))return;
+  b.disabled=true;
+  try{
+    const r=await post('/api/launch-knobs/slots/'+encodeURIComponent(id),{action:act,filename:filename});
+    toast(act==='save'?'Saved slot #'+id+' ('+n0(r.n_saved)+' tokens)':act==='restore'?'Restored '+n0(r.n_restored)+' tokens into slot #'+id:'Erased slot #'+id,'ok');
+    lkLoadSlots(false);
+  }catch(err){toast('Slot '+act+' failed: '+err.message,'err')}
+  finally{b.disabled=false}
+}
+/* ==== end feature:launch-knobs ==== */
+
+/* ==== feature:router ==== */
+// F3 router mode: one llama-server (--models-preset) serving the whole library.
+const RT={st:null,filled:false,es:null,ssePort:null,sseFailed:false,timer:null,tick:0,debounce:null,ini:''};
+function rtRunning(){return !!(RT.st&&RT.st.running)}
+function rtFillCfg(c){
+  $('#rt-on').checked=!!c.enabled;$('#rt-max').value=c.models_max;
+  $('#rt-margin').value=String(c.memory_margin_mb);$('#rt-stopto').value=c.stop_timeout;
+  $('#rt-autoload').checked=!!c.autoload;
+}
+function rtCfgBody(){
+  return {models_max:Math.max(0,Number($('#rt-max').value)||0),memory_margin_mb:($('#rt-margin').value.trim()||'auto'),
+    autoload:$('#rt-autoload').checked,stop_timeout:Math.max(0,Number($('#rt-stopto').value)||0)};
+}
+const RT_TONE={loaded:'ok',loading:'warn',sleeping:'acc',downloading:'warn',unloaded:'mut'};
+function rtDraw(){
+  const s=RT.st||{},c=s.cfg||{},caps=s.caps||{};
+  const chip=$('#rt-chip');
+  chip.textContent=s.running?('running · :'+s.port):(c.enabled?'on · not started':'off');
+  chip.className='tag '+(s.running?'ok':(c.enabled?'warn':'mut'));
+  $('#rt-start').textContent=s.running?'Restart router':'Start router';
+  $('#rt-start').classList.toggle('hide',!c.enabled&&!s.running);
+  const ms=s.models||[];
+  let h='';
+  if(caps.exists!==false&&caps.router===false)h+='<span class="tag err">this llama-server build has no router mode: update llama.cpp in Settings</span>';
+  if(!s.running){
+    if(c.enabled)h+='<span class="hint">Router not running. <b>Start router</b>, or press <b>Load</b> on a library model to start it with that model.</span>';
+  }else if(!ms.length){
+    h+='<span class="hint">Router is starting or lists no models yet…</span>';
+  }else{
+    h+=ms.map(m=>{
+      const st=m.failed?'failed':m.state,tone=m.failed?'err':(RT_TONE[m.state]||'mut');
+      const busy=m.state==='loading';
+      return '<div class="rt-row" data-id="'+esc(m.id)+'" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%;padding:4px 0">'
+        +'<b style="flex:1;min-width:12rem;overflow-wrap:anywhere">'+esc(m.id)+'</b>'
+        +'<span class="tag '+tone+'">'+esc(st)+(m.progress!=null?' '+Math.round(100*m.progress)+'%':'')+(m.failed&&m.exit_code!=null?' (exit '+esc(m.exit_code)+')':'')+'</span>'
+        +(s.chat_model===m.id?'<span class="tag acc" title="Panel chat, benchmark and eval route here">chat</span>':'<button class="btn xs" data-rt-act="select">Use for chat</button>')
+        +(m.state==='loaded'||m.state==='sleeping'
+          ?'<button class="btn xs" data-rt-act="unload">Unload</button>'
+          :'<button class="btn xs primary" data-rt-act="load"'+(busy?' disabled':'')+'>'+(busy?'Loading…':'Load')+'</button>')
+        +'</div>';
+    }).join('');
+  }
+  $('#rt-models').innerHTML=h;
+  rtRelabel();
+}
+function rtRelabel(){
+  $$('#modellist [data-act="start"]').forEach(b=>{
+    if(rtRunning()){if(!b.dataset.rtOrig)b.dataset.rtOrig=b.textContent;b.textContent='Load in router';b.title='Load into the running router (no restart)'}
+    else if(b.dataset.rtOrig){b.textContent=b.dataset.rtOrig;delete b.dataset.rtOrig;b.removeAttribute('title')}
+  });
+}
+function rtSse(){
+  const s=RT.st||{};
+  if(!s.running||RT.ssePort!==s.port){
+    if(RT.es){RT.es.close();RT.es=null}
+    if(!s.running){RT.ssePort=null;RT.sseFailed=false;return}
+  }
+  if(RT.es||RT.sseFailed||typeof EventSource==='undefined')return;
+  RT.ssePort=s.port;
+  const es=new EventSource('/api/router/events');RT.es=es;
+  const bump=()=>{clearTimeout(RT.debounce);RT.debounce=setTimeout(()=>poll('router',rtLoad),250)};
+  es.onmessage=bump;
+  es.addEventListener('unavailable',()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null});
+  es.onerror=()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null};   // fall back to 3s polling
+}
+async function rtLoad(){
+  try{
+    RT.st=await api('/api/router/state');
+    if(!RT.filled){rtFillCfg(RT.st.cfg||{});RT.filled=true}
+    rtDraw();rtSse();
+  }catch(e){}
+}
+async function rtPreset(){const r=await api('/api/router/preset');RT.ini=r.ini||'';return r}
+function rtInit(){
+  new MutationObserver(rtRelabel).observe($('#modellist'),{childList:true});
+  // Library "Load" becomes a router load while the router runs (capture beats the row handler).
+  $('#modellist').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-act="start"]');
+    if(!b||!rtRunning())return;
+    e.stopPropagation();e.preventDefault();
+    const row=b.closest('.mrow');if(!row)return;
+    b.disabled=true;b.textContent='Loading…';
+    try{const r=await post('/api/router/load',{model:row.dataset.path});toast('Router loaded '+r.model,'ok')}
+    catch(err){toast('Router load failed: '+err.message,'err',12000)}
+    b.disabled=false;b.textContent='Load in router';rtLoad();
+  },true);
+  $('#rt-on').addEventListener('change',async e=>{
+    const on=e.target.checked;
+    try{
+      await post('/api/router/config',{enabled:on});
+      toast(on?'Router mode on: Load and Start router now start one llama-server that serves the whole library'
+        :(rtRunning()?'Router mode off: the running router stays up until you stop it':'Router mode off'),'ok',5000);
+    }catch(err){e.target.checked=!on;toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-save').addEventListener('click',async()=>{
+    try{await post('/api/router/config',rtCfgBody());RT.filled=false;toast('Router settings saved'+(rtRunning()?' (restart the router to apply)':''),'ok')}
+    catch(err){toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-suggest').addEventListener('click',async()=>{
+    try{
+      const r=await api('/api/router/suggest');
+      $('#rt-max').value=r.suggested;
+      $('#rt-suggest-out').textContent=r.models.length
+        ?('suggested '+r.suggested+': '+r.models.filter(m=>m.fits).map(m=>m.id+' '+n0(m.vram_mb)+' MB').join(' + ')+' of '+n0(r.usable_mb)+' MB usable')
+        :'no launch history yet: suggested 1';
+      toast('Suggested models max: '+r.suggested+' (press Save settings to keep it)','info',5000);
+    }catch(err){toast('Suggestion failed: '+err.message,'err')}
+  });
+  $('#rt-start').addEventListener('click',async()=>{
+    if(rtRunning()&&!await confirmDlg('Restart router','Restart the router? Loaded models are unloaded and in-flight requests are interrupted.','Restart',true))return;
+    const b=$('#rt-start');b.disabled=true;
+    try{await withConflictRetry(()=>post('/api/router/start',{}));toast('Router starting…','ok')}
+    catch(err){if(!err.cancelled)toast('Router start failed: '+err.message,'err',12000)}
+    b.disabled=false;pollStatus(true);rtLoad();
+  });
+  $('#rt-preview').addEventListener('click',async()=>{
+    const box=$('#rt-ini');
+    if(!box.classList.contains('hide')){box.classList.add('hide');return}
+    try{await rtPreset();box.textContent=RT.ini;box.classList.remove('hide')}
+    catch(err){toast('Preview failed: '+err.message,'err')}
+  });
+  $('#rt-copy').addEventListener('click',async()=>{
+    try{if(!RT.ini)await rtPreset();copy(RT.ini,'Preset INI')}catch(err){toast('Copy failed: '+err.message,'err')}
+  });
+  $('#rt-write').addEventListener('click',async()=>{
+    try{const r=await post('/api/router/preset',{});RT.ini=r.ini||RT.ini;toast('Wrote '+r.path,'ok')}
+    catch(err){toast('Write failed: '+err.message,'err')}
+  });
+  $('#rt-models').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-rt-act]');if(!b)return;
+    const id=b.closest('.rt-row').dataset.id,act=b.dataset.rtAct;
+    b.disabled=true;
+    try{
+      if(act==='select'){await post('/api/router/select',{model:id});toast('Chat now routes to '+id,'ok')}
+      else{const r=await post('/api/router/'+act,{model:id});toast((act==='load'?'Loaded ':'Unloaded ')+r.model,'ok')}
+    }catch(err){toast('Router '+act+' failed: '+err.message,'err',12000)}
+    b.disabled=false;rtLoad();pollStatus(true);
+  });
+  rtLoad();
+  RT.timer=setInterval(()=>{
+    if(document.hidden)return;
+    const onTab=(typeof tab!=='undefined'&&tab==='server');
+    if(!onTab&&!rtRunning()&&(RT.tick++%10))return;     // idle: check every 30s
+    if(RT.es&&(RT.tick++%5))return;                        // live via SSE: light refresh only
+    poll('router',rtLoad);
+  },3000);
+}
+/* ==== end feature:router ==== */
+/* ==== feature:lastgood ==== */
+// Last-good badges + relaunch, crash-toast relaunch, A/B compare job, regression-check
+// offer, HF fit-ranked quants, and the Notifications settings card.
+let LG={by_model:{},entries:[],offer:null,job:null,build_id:'',config:{}},LG_JOB=null,LG_JOB_PREV=null,LG_OFFER_SHOWN=null,AB_SRC=null,HFR_TOKEN=0,NT=null;
+const lgName=p=>String(p||'').split('/').pop().replace(/\.gguf$/i,'');
+const lgUrl=(m,tail)=>'/api/lastgood/'+encodeURIComponent(m)+(tail||'');
+function lgHas(model){return !!(model&&LG.by_model&&LG.by_model[model])}
+async function lgLoad(){
+  try{LG=await api('/api/lastgood')}catch(e){return}
+  $('#lg-build').textContent='build '+(LG.build_id||'unknown');
+  $('#lg-autoreg').checked=!!(LG.config&&LG.config.auto_regress_check);
+  lgPaintList();lgPaintRegress();lgDecorateModels(true);lgOffer();
+  if(LG.job)lgPaintJob(LG.job);
+}
+async function lgLaunch(model){
+  try{await post(lgUrl(model,'/launch'),{});toast('Launching last-good config · '+lgName(model),'ok');pollStatus(true)}
+  catch(e){toast('Last-good launch failed: '+e.message,'err')}
+}
+function lgCrashActions(model){return lgHas(model)?[{label:'Relaunch last-good',run:()=>lgLaunch(model)}]:[]}
+function lgPaintList(){
+  const es=LG.entries||[];
+  if(!es.length){$('#lg-list').innerHTML='<div class="empty"><b>No last-good configs yet</b>Load a model and run a benchmark: a clean run is saved here per model and build.</div>';return}
+  $('#lg-list').innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Model</th><th>Engine</th><th>Build</th><th>Decode</th><th>Prefill</th><th>When</th><th></th></tr></thead><tbody>'
+    +es.map(e=>{const b=e.bench||{};const cur=e.build_id===LG.build_id;
+      return '<tr><td><b title="'+esc(e.model)+'">'+esc(lgName(e.model))+'</b></td><td><span class="tag mut">'+esc(e.engine)+'</span></td>'
+        +'<td><span class="tag '+(cur||e.engine!=='llama'?'ok':'warn')+'">'+esc(e.build_id)+'</span></td>'
+        +'<td>'+(b.tok_s!=null?esc(b.tok_s)+' tok/s':'—')+'</td><td>'+(b.prefill_long_tps!=null?esc(b.prefill_long_tps):(b.prompt_s!=null?esc(b.prompt_s):'—'))+'</td>'
+        +'<td class="hint">'+esc(ago(e.ts))+'</td>'
+        +'<td style="white-space:nowrap"><button class="btn xs" data-lgl="'+esc(e.model)+'" data-eng="'+esc(e.engine)+'">Launch</button> '
+        +'<button class="btn xs danger" data-lgd="'+esc(e.model)+'" data-build="'+esc(e.build_id)+'">Del</button></td></tr>'}).join('')
+    +'</tbody></table></div>';
+}
+$('#lg-list').addEventListener('click',async e=>{
+  const l=e.target.closest('[data-lgl]');
+  if(l){if(l.dataset.eng==='avalon'){try{await post(lgUrl(l.dataset.lgl,'/launch?engine=avalon'),{});toast('Launching Avalon last-good','ok')}catch(x){toast('Launch failed: '+x.message,'err')}}else lgLaunch(l.dataset.lgl);return}
+  const d=e.target.closest('[data-lgd]');if(!d)return;
+  if(!await confirmDlg('Forget last-good','Forget the last-good config for <b>'+esc(lgName(d.dataset.lgd))+'</b> on build <code>'+esc(d.dataset.build)+'</code>?','Forget',true))return;
+  try{await api(lgUrl(d.dataset.lgd,'?build='+encodeURIComponent(d.dataset.build)),{method:'DELETE'});lgLoad()}catch(x){toast('Delete failed: '+x.message,'err')}
+});
+$('#lg-autoreg').addEventListener('change',async e=>{
+  try{await post('/api/lastgood/config',{auto_regress_check:e.target.checked});toast('Regression check '+(e.target.checked?'on':'off'),'ok',1800)}
+  catch(x){toast('Save failed: '+x.message,'err');e.target.checked=!e.target.checked}
+});
+// model rows: badge + action, added after every renderModels() without touching modelRow()
+function lgDecorateModels(force){
+  $$('#modellist .mrow[data-path]').forEach(row=>{
+    if(force){row.querySelectorAll('.lgx').forEach(x=>x.remove());delete row.dataset.lg}
+    if(row.dataset.lg)return;row.dataset.lg='1';
+    const m=LG.by_model&&LG.by_model[row.dataset.path];if(!m)return;
+    const tags=row.querySelector('.tags'),acts=row.querySelector('.acts');
+    if(tags)tags.insertAdjacentHTML('beforeend','<span class="tag '+(m.current_build||m.engine!=='llama'?'ok':'warn')+' lgx" title="Last-good on build '+esc(m.build_id)+(m.tok_s?' · '+esc(m.tok_s)+' tok/s':'')+'">last good'+(m.current_build||m.engine!=='llama'?'':' · old build')+'</span>');
+    if(acts&&m.engine==='llama')acts.insertAdjacentHTML('afterbegin','<button class="btn xs lgx" data-lg-launch title="Relaunch the last-good config for this model">Launch last-good</button>');
+  });
+}
+new MutationObserver(()=>lgDecorateModels(false)).observe($('#modellist'),{childList:true});
+$('#modellist').addEventListener('click',e=>{const b=e.target.closest('[data-lg-launch]');if(!b)return;e.stopPropagation();lgLaunch(b.closest('.mrow').dataset.path)});
+// regression offer (never automatic)
+function lgOffer(){
+  const o=LG.offer;if(!o||LG_OFFER_SHOWN===o.ts)return;LG_OFFER_SHOWN=o.ts;
+  toast('llama.cpp build changed ('+o.old+' → '+o.new+'). Re-bench the last-good configs of '+(o.models||[]).length+' recent model(s)?','warn',0,
+    {sticky:true,actions:[{label:'Re-bench',run:lgRegress},{label:'Dismiss',run:()=>post('/api/lastgood/regress/dismiss',{}).then(lgLoad).catch(()=>{})}]});
+}
+async function lgRegress(){
+  if(!await confirmDlg('Regression check','This stops the running llama-server, relaunches each last-good config on the new build, benchmarks it and then restores the original config.','Re-bench'))return;
+  try{const j=await post('/api/lastgood/regress/start',{});lgPaintJob(j);drawJobs();toast('Regression check started','ok')}
+  catch(e){toast('Regression check failed to start: '+e.message,'err')}
+}
+function lgPaintRegress(){
+  const r=LG.last_regress;if(!r||!r.rows){$('#lg-regress').innerHTML='';return}
+  $('#lg-regress').innerHTML='<div class="hint" style="margin-bottom:4px">Last regression check · build '+esc(r.build)+' · '+esc(ago(r.ts))+'</div>'
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Model</th><th>Was</th><th>Decode</th><th>Prefill</th><th></th></tr></thead><tbody>'
+    +r.rows.map(x=>{const mt=k=>{const m=(x.metrics||[]).find(y=>y.metric===k);return m&&m.new!=null?esc(m.old)+' → '+esc(m.new)+(m.drop_pct!=null?' ('+(m.drop_pct>0?'-':'+')+esc(Math.abs(m.drop_pct))+'%)':''):'—'};
+      return '<tr><td><b>'+esc(lgName(x.model))+'</b></td><td><span class="tag mut">'+esc(x.old_build)+'</span></td><td>'+mt('decode')+'</td><td>'+mt('prefill')+'</td>'
+        +'<td>'+(x.error?'<span class="tag err" title="'+esc(x.error)+'">failed</span>':x.flagged?'<span class="tag err">regression</span>':'<span class="tag ok">ok</span>')+'</td></tr>'}).join('')
+    +'</tbody></table></div>';
+}
+// A/B
+function abOpts(){
+  const s=AB_SRC||{},o=[];
+  if(s.current&&s.current.running)o.push(['current','Current launch · '+lgName(s.current.model)]);
+  (s.lastgood||[]).forEach(x=>o.push(['lastgood:'+x.key,'Last-good · '+x.label]));
+  (s.profiles||[]).forEach(x=>o.push(['profile:'+x.model,'Profile · '+x.name]));
+  (s.checkpoints||[]).forEach(x=>o.push(['checkpoint:'+x.id,'Checkpoint · '+(x.label||x.id)+' · '+lgName(x.model)]));
+  return o;
+}
+async function abLoadSources(){
+  try{AB_SRC=await api('/api/abtest/sources')}catch(e){return}
+  const o=abOpts();
+  ['#ab-a','#ab-b'].forEach((id,i)=>{const sel=$(id),cur=sel.value;
+    sel.innerHTML=o.length?o.map(x=>'<option value="'+esc(x[0])+'">'+esc(x[1])+'</option>').join(''):'<option value="">no configs: launch a model first</option>';
+    if(cur&&o.some(x=>x[0]===cur))sel.value=cur;else if(o[i])sel.value=o[i][0];});
+}
+function abSpec(v){
+  if(v==='current')return {source:'current'};
+  const i=v.indexOf(':'),k=v.slice(0,i),r=v.slice(i+1);
+  if(k==='lastgood')return {source:'lastgood',key:r};
+  if(k==='profile')return {source:'profile',model:r};
+  if(k==='checkpoint')return {source:'checkpoint',id:r};
+  return {source:''};
+}
+$('#ab-reload').addEventListener('click',abLoadSources);
+$('#ab-start').addEventListener('click',async()=>{
+  const a=$('#ab-a').value,b=$('#ab-b').value;
+  if(!a||!b)return toast('Pick two configs','warn');
+  if(a===b&&!await confirmDlg('Same config twice','A and B are the same config. Run anyway (useful to measure noise)?','Run'))return;
+  if(!await confirmDlg('Run A/B compare','The running llama-server is stopped, each config is launched and benchmarked in turn, and then the original config is restored.','Run A/B'))return;
+  try{const j=await post('/api/abtest/start',{a:abSpec(a),b:abSpec(b),runs:Number($('#ab-runs').value)||3,prefill_tokens:Number($('#ab-prefill').value)||0});
+    lgPaintJob(j);drawJobs();toast('A/B compare started','ok')}
+  catch(e){toast('A/B failed to start: '+e.message,'err')}
+});
+$('#ab-cancel').addEventListener('click',async()=>{try{await post('/api/abtest/cancel',{});toast('Cancel requested: finishing the current step, then restoring','warn')}catch(e){toast(e.message,'err')}});
+function abCell(s,ms){if(!s)return '—';const f=v=>ms?n0(Math.round(v)):(Math.abs(v)<10?Number(v).toFixed(2):Number(v).toFixed(1));
+  return '<b>'+f(s.median)+'</b> <span class="hint">'+f(s.min)+'–'+f(s.max)+'</span>'}
+function abPaintResult(res){
+  if(!res||!res.rows){return}
+  const side=x=>x?(x.error?'<span class="tag err" title="'+esc(x.error)+'">'+esc(x.label)+': '+esc(x.error.slice(0,80))+'</span>':'<span class="tag mut">'+esc(x.label)+(x.build_id?' · '+esc(x.build_id):'')+'</span>'):'';
+  $('#ab-table').innerHTML='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">'+side(res.a)+side(res.b)
+    +(res.restore&&res.restore.error?'<span class="tag warn">restore: '+esc(res.restore.error)+'</span>':'')+'</div>'
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Metric</th><th>A median (range)</th><th>B median (range)</th><th>B vs A</th><th>Verdict</th></tr></thead><tbody>'
+    +res.rows.map(r=>{const pct=r.metric==='draft_accept'?false:true;const ms=r.metric==='ttft_ms'||r.metric==='vram_peak_mb';
+      const v=r.within_noise==null?'<span class="hint">n/a</span>':r.within_noise?'<span class="tag mut">within noise</span>':'<span class="tag ok">'+esc(r.better)+' better</span>';
+      return '<tr><td>'+esc(r.label)+(r.higher_is_better?'':' <span class="hint">(lower is better)</span>')+'</td><td>'+abCell(r.a,ms)+'</td><td>'+abCell(r.b,ms)+'</td>'
+        +'<td>'+(pct&&r.delta_pct!=null?(r.delta_pct>0?'+':'')+esc(r.delta_pct)+'%':'—')+'</td><td>'+v+'</td></tr>'}).join('')
+    +'</tbody></table></div><div class="hint" style="margin-top:4px">'+esc(res.runs)+' run(s) per config · prefill probe '+esc(res.prefill_tokens)+' tokens</div>';
+}
+function lgPaintJob(j){
+  LG_JOB=j;const run=j&&j.state==='running';
+  $('#ab-start').disabled=run;$('#ab-cancel').classList.toggle('hide',!run);
+  $('#ab-progress').textContent=j&&j.state&&j.state!=='idle'?((j.kind==='regress'?'Regression check':'A/B')+' · '+(j.stage||j.state)+(j.error?' · '+j.error:'')):'';
+  if(j&&j.kind==='ab'&&j.result)abPaintResult(j.result);
+}
+function lgJobPill(){const j=LG_JOB;return j&&j.state==='running'?{t:'server',txt:(j.kind==='regress'?'regress check':'A/B')+' '+(j.stage||'')}:null}
+async function lgPollJob(){
+  let j;try{j=await api('/api/abtest/status')}catch(e){return}
+  const prev=LG_JOB_PREV;LG_JOB_PREV=j.state;lgPaintJob(j);
+  if(prev==='running'&&j.state!=='running'){
+    toast((j.kind==='regress'?'Regression check ':'A/B compare ')+j.state+(j.error?': '+j.error:''),j.state==='done'?'ok':'warn',6000);
+    lgLoad();abLoadSources();pollStatus(true);
+  }
+}
+// HF tab: fit labels, recommended star and grouped shards, added after every hfFiles() render
+function hfrControls(){
+  if($('#hfr-goal'))return;
+  const meta=$('#hffilesbox .hd .meta');if(!meta)return;
+  meta.insertAdjacentHTML('afterbegin','<select id="hfr-goal" aria-label="Recommend for"><option value="quality">★ quality</option><option value="speed">★ speed</option><option value="long_context">★ long context</option></select>'
+    +'<input id="hfr-ctx" type="number" min="512" step="1024" style="width:96px" title="Context used for the fit estimate" aria-label="Fit context">'
+    +'<span class="tag mut" id="hfr-chip"></span>');
+  $('#hfr-ctx').value=DEF_CTX||8192;
+  $('#hfr-goal').addEventListener('change',()=>hfRank());
+  $('#hfr-ctx').addEventListener('change',()=>hfRank());
+}
+async function hfRank(){
+  const box=$('#hffiles');if(!box||!HFREPO||!box.querySelector('input[type=checkbox]'))return;
+  hfrControls();
+  const tok=++HFR_TOKEN,repo=HFREPO,goal=($('#hfr-goal')||{}).value||'quality',ctx=Number(($('#hfr-ctx')||{}).value)||0;
+  if($('#hfr-chip'))$('#hfr-chip').textContent='ranking…';
+  let r;try{r=await api('/api/hf/rank?repo='+encodeURIComponent(repo)+'&goal='+goal+'&ctx='+ctx)}
+  catch(e){if($('#hfr-chip'))$('#hfr-chip').textContent='fit unknown';return}
+  if(tok!==HFR_TOKEN||repo!==HFREPO)return;
+  if($('#hfr-chip')){$('#hfr-chip').textContent=n0(r.ctx)+' ctx'+(r.moe?' · MoE':'');$('#hfr-chip').title='Architecture from '+r.meta_source}
+  box.querySelectorAll('.hfx').forEach(x=>x.remove());
+  box.querySelectorAll('label.frow').forEach(l=>{l.style.display=''});
+  box.querySelectorAll('label.frow').forEach(l=>{
+    const inp=l.querySelector('input[type=checkbox]');if(!inp)return;
+    const f=r.files[inp.value];if(!f)return;
+    [...l.querySelectorAll('.tag')].forEach(t=>{if(/^(fits VRAM|large)$/.test(t.textContent))t.remove()});
+    if(!f.head){l.style.display='none';return}
+    const tone=f.fit==='vram'?'ok':f.fit==='hybrid'?'warn':'err';
+    let h='';
+    if(f.recommended&&f.recommended.includes(goal))h+='<span class="tag acc hfx" title="Recommended for '+esc(goal.replace('_',' '))+'">★ recommended</span>';
+    if(f.fit)h+='<span class="tag '+tone+' hfx" title="'+(f.est_vram_mb?'~'+n0(f.est_vram_mb)+' MB VRAM at '+n0(r.ctx)+' ctx':'')+(f.fits_128k?' · fits at 128k':'')+'">'+esc(f.label)+'</span>';
+    if(f.shards>1)h+='<span class="tag mut hfx" title="Selecting this pulls every shard">'+f.shards+' shards · '+gib(f.group_size)+(f.complete?'':' · incomplete')+'</span>';
+    const p=l.querySelector('.p');if(p)p.insertAdjacentHTML('afterend',h);else l.insertAdjacentHTML('beforeend',h);
+    inp.dataset.hfgroup=f.group;
+  });
+  box.querySelectorAll('label.frow input[type=checkbox]').forEach(i=>{const f=r.files[i.value];if(f)i.dataset.hfgroup=f.group});
+}
+$('#hffiles').addEventListener('change',e=>{
+  const i=e.target;if(!i.dataset||!i.dataset.hfgroup)return;
+  $$('#hffiles input[type=checkbox]').forEach(x=>{if(x!==i&&x.dataset.hfgroup===i.dataset.hfgroup)x.checked=i.checked});
+  totsize();
+});
+new MutationObserver(()=>{if($('#hffiles').querySelector('label.frow:not([data-hfr])')){$$('#hffiles label.frow').forEach(l=>l.dataset.hfr='1');hfRank()}}).observe($('#hffiles'),{childList:true});
+// Notifications card (Settings)
+async function ntLoad(){
+  try{NT=await api('/api/notify')}catch(e){return}
+  $('#nt-tg-on').checked=!!NT.telegram.enabled;$('#nt-ntfy-on').checked=!!NT.ntfy.enabled;$('#nt-wh-on').checked=!!NT.webhook.enabled;
+  $('#nt-tg-token').value='';$('#nt-tg-token').placeholder=NT.telegram.bot_token_set?'saved '+NT.telegram.bot_token:'bot token';
+  $('#nt-tg-chat').value=NT.telegram.chat_id||'';
+  $('#nt-ntfy-url').value=NT.ntfy.url||'';
+  $('#nt-ntfy-topic').value='';$('#nt-ntfy-topic').placeholder=NT.ntfy.topic_set?'saved '+NT.ntfy.topic:'topic';
+  $('#nt-wh-url').value='';$('#nt-wh-url').placeholder=NT.webhook.url_set?'saved '+NT.webhook.url:'https://example.com/hook';
+  $('#nt-events').innerHTML=(NT.all_events||[]).map(ev=>'<label class="switch"><input type="checkbox" data-ntev="'+esc(ev)+'"'+((NT.events||[]).includes(ev)?' checked':'')+'><span class="track"></span><span class="hint">'+esc(ev.replace(/_/g,' '))+'</span></label>').join('');
+  const on=['telegram','ntfy','webhook'].filter(b=>NT[b].enabled);
+  $('#nt-chip').textContent=on.length?on.join(' + '):'off';
+  const h=(NT.history||[])[0];
+  $('#nt-last').textContent=h?'Last: '+h.event+' · '+ago(h.ts)+' · '+(h.results||[]).map(r=>r.backend+(r.ok?' ok':' failed')).join(', '):'';
+}
+function ntSecret(id){const v=$(id).value.trim();return v?v:undefined}
+$('#nt-save').addEventListener('click',async()=>{
+  const body={telegram:{enabled:$('#nt-tg-on').checked,chat_id:$('#nt-tg-chat').value.trim()},
+    ntfy:{enabled:$('#nt-ntfy-on').checked,url:$('#nt-ntfy-url').value.trim()},
+    webhook:{enabled:$('#nt-wh-on').checked},
+    events:$$('#nt-events [data-ntev]').filter(i=>i.checked).map(i=>i.dataset.ntev)};
+  const t=ntSecret('#nt-tg-token');if(t!==undefined)body.telegram.bot_token=t;
+  const tp=ntSecret('#nt-ntfy-topic');if(tp!==undefined)body.ntfy.topic=tp;
+  const w=ntSecret('#nt-wh-url');if(w!==undefined)body.webhook.url=w;
+  try{await post('/api/notify',body);toast('Notification settings saved','ok',2000);ntLoad()}catch(e){toast('Save failed: '+e.message,'err')}
+});
+$('#nt-test').addEventListener('click',async()=>{
+  const b=$('#nt-test');b.disabled=true;
+  try{const r=await post('/api/notify/test',{});
+    toast('Test: '+r.results.map(x=>x.backend+(x.ok?' ok':' failed ('+(x.error||'')+')')).join(', '),r.ok?'ok':'warn',7000)}
+  catch(e){toast('Test failed: '+e.message,'err')}
+  b.disabled=false;ntLoad();
+});
+function lgInit(){
+  const nt=$('#nt-card'),st=$('#t-settings');
+  if(nt&&st){st.appendChild(nt);nt.classList.remove('hide')}
+  lgLoad();abLoadSources();ntLoad();lgPollJob();
+  setInterval(()=>{if(!document.hidden)lgLoad()},30000);
+}
+/* ==== end feature:lastgood ==== */
+/* ==== feature:proxy ==== */
+// Requests tab: stable /v1 proxy settings, live queue (engine /slots + /metrics, proxy
+// in-flight/queued) and the request inspector. Polls only while the tab is visible.
+let RQ_STATUS=null,RQ_CFG=null,RQ_ROWS=[],RQ_TIMER=null;
+function proxyCopyBtn(){
+  const s=RQ_STATUS;
+  if(!s||!s.running)return '';
+  return '<button class="btn xs" data-copy="'+esc(s.base_url)+'" title="Stable proxy: routes to whichever engine is live">Copy proxy URL</button>';
+}
+function agProxyRow(p){
+  const up=Boolean(p&&p.running);
+  const on=up&&localStorage.getItem('ic.agproxy')==='1';
+  return '<label class="switch" style="margin:0 0 8px"><input type="checkbox" id="ag-proxy"'+(on?' checked':'')+(up?'':' disabled')+'>'
+    +'<span class="track"></span><span class="hint">Point agents at the stable proxy'
+    +(up?' <b class="mono">'+esc(p.base_url)+'</b> (configs never need rewriting)':' (proxy not listening: enable it on the Requests tab)')+'</span></label>';
+}
+document.addEventListener('change',e=>{if(e.target&&e.target.id==='ag-proxy')localStorage.setItem('ic.agproxy',e.target.checked?'1':'0');});
+const rqNum=(v,d)=>v==null?'—':(typeof v==='number'?(d!=null?v.toFixed(d):n0(v)):esc(v));
+const rqMs=v=>v==null?'—':(v>=1000?(v/1000).toFixed(2)+' s':Math.round(v)+' ms');
+function rqStatusTag(r){
+  const st=r.status||0,bad=!(st>=200&&st<400)||r.error;
+  return '<span class="tag '+(bad?(st===503?'warn':'err'):'ok')+'"'+(r.error?' title="'+esc(r.error)+'"':'')+'>'+(st||'…')+'</span>';
+}
+async function rqLoadStatus(){
+  try{RQ_STATUS=await api('/api/proxy/status')}catch(e){return}
+  const s=RQ_STATUS,chip=$('#rq-chip'),nd=$('#nd-requests');
+  const cls=s.running?(s.exposed_without_key?'warn':'ok'):(s.enabled?'err':'mut');
+  chip.className='tag '+cls;
+  chip.textContent=s.running?('listening :'+s.port+(s.queued?' · '+s.queued+' queued':'')+(s.in_flight?' · '+s.in_flight+' in flight':'')):(s.enabled?'not listening':'disabled');
+  if(nd){nd.className='ndot'+(s.running?(s.default_engine?' ok':' warn'):'');nd.title='Proxy '+chip.textContent;}
+  $('#rq-baseurl').textContent=s.base_url;$('#rq-anthurl').textContent=s.anthropic_base_url;
+  const rt=$('#rq-route');
+  rt.textContent=s.default_engine?('default → '+s.default_engine):'no engine ready';
+  rt.className='tag '+(s.default_engine?'acc':'warn');
+  const err=$('#rq-err');
+  const msg=s.error||(s.exposed_without_key?'Listening on '+s.bind+' without a client key: anyone on the network can use your engines. Set a key or bind 127.0.0.1.':'');
+  err.textContent=msg;err.classList.toggle('hide',!msg);
+  const sel=$('#rq-f-engine'),cur=sel.value;
+  const names=(s.backends||[]).map(b=>b.name);
+  sel.innerHTML='<option value="">all engines</option>'+names.map(n=>'<option'+(n===cur?' selected':'')+'>'+esc(n)+'</option>').join('');
+}
+async function rqLoadConfig(){
+  try{RQ_CFG=await api('/api/proxy/config')}catch(e){return toast('Proxy config: '+e.message,'err')}
+  const c=RQ_CFG;
+  $('#rq-enabled').checked=Boolean(c.enabled);$('#rq-port').value=c.port;
+  $('#rq-bind').value=c.bind_raw||'';$('#rq-bind').placeholder='empty = this machine only ('+(c.bind_default||'127.0.0.1')+')';
+  $('#rq-qto').value=c.queue_timeout_s;$('#rq-key').value=c.require_key||'';$('#rq-capture').checked=Boolean(c.capture_bodies);
+}
+async function rqSave(extra){
+  const btn=$('#rq-save');btn.disabled=true;
+  try{
+    await post('/api/proxy/config',Object.assign({enabled:$('#rq-enabled').checked,port:Number($('#rq-port').value)||8800,
+      bind:$('#rq-bind').value.trim(),queue_timeout_s:Number($('#rq-qto').value)||0,
+      require_key:$('#rq-key').value.trim(),capture_bodies:$('#rq-capture').checked},extra||{}));
+    await rqLoadConfig();await rqLoadStatus();
+    toast(RQ_STATUS&&RQ_STATUS.running?'Proxy listening at '+RQ_STATUS.base_url:(RQ_STATUS&&RQ_STATUS.error)||'Proxy disabled',RQ_STATUS&&RQ_STATUS.error?'err':'ok');
+  }catch(e){toast('Proxy: '+e.message,'err')}
+  finally{btn.disabled=false}
+}
+async function rqLoadQueue(){
+  let d;try{d=await api('/api/proxy/queue')}catch(e){return}
+  const p=d.proxy||{in_flight:[],queued:[]};
+  $('#rq-qchip').textContent=p.in_flight.length+' in flight · '+p.queued.length+' queued';
+  const cards=(d.engines||[]).map(e=>{
+    const slots=e.slots||[],busy=slots.filter(s=>s.is_processing).length,m=e.metrics||{};
+    return '<div class="card" style="margin:0"><div class="hd" style="margin-bottom:6px"><h2>'+esc(e.name)+'</h2>'
+      +'<span class="tag '+(e.state==='ready'?'ok':'warn')+'">'+esc(e.state)+(e.kind==='remote'?' · remote':'')+'</span></div>'
+      +(e.slots?'<div class="hint">slots '+busy+' / '+slots.length+' busy</div><div class="rq-slots">'
+        +slots.map(s=>'<span class="rq-slot'+(s.is_processing?' busy':'')+'" title="slot '+esc(s.id)+(s.n_ctx?' · ctx '+n0(s.n_ctx):'')+(s.n_decoded!=null?' · decoded '+n0(s.n_decoded):'')+'">'+esc(s.id)+'</span>').join('')+'</div>'
+        :'<div class="hint">slots: '+esc(e.slots_error||'n/a')+'</div>')
+      +(e.metrics?'<div class="kvs"><span class="tag">processing <b>'+rqNum(m.requests_processing)+'</b></span><span class="tag">deferred <b>'+rqNum(m.requests_deferred)+'</b></span>'
+        +(m.draft_acceptance!=null?'<span class="tag acc">draft acc <b>'+(m.draft_acceptance*100).toFixed(1)+'%</b></span>':'')+'</div>'
+        :'<div class="hint">metrics: '+esc(e.metrics_error||'n/a')+'</div>')
+      +'</div>';
+  });
+  const pl=p.in_flight.concat(p.queued);
+  cards.push('<div class="card" style="margin:0"><div class="hd" style="margin-bottom:6px"><h2>Proxy</h2><span class="tag mut">'+pl.length+' open</span></div>'
+    +(pl.length?pl.map(x=>'<div class="hint mono">'+esc(x.phase)+' · '+esc(x.route)+' · '+esc(x.model||'—')+' → '+esc(x.engine||'?')+' · '+x.age_s+'s</div>').join(''):'<div class="hint">idle</div>')+'</div>');
+  $('#rq-queue').innerHTML=cards.join('');
+}
+async function rqLoadRequests(){
+  const q=new URLSearchParams({limit:$('#rq-f-limit').value});
+  if($('#rq-f-engine').value)q.set('engine',$('#rq-f-engine').value);
+  if($('#rq-f-status').value)q.set('status',$('#rq-f-status').value);
+  if($('#rq-f-q').value.trim())q.set('q',$('#rq-f-q').value.trim());
+  let d;try{d=await api('/api/proxy/requests?'+q)}catch(e){return}
+  RQ_ROWS=d.requests||[];
+  $('#rq-count').textContent=RQ_ROWS.length+' shown · '+d.total+' logged';
+  $('#rq-rows').innerHTML=RQ_ROWS.length?RQ_ROWS.map(r=>'<tr data-rq="'+esc(r.id)+'">'
+    +'<td>'+esc(new Date(r.ts*1000).toLocaleTimeString())+'</td><td>'+esc(r.route)+(r.stream?' <span class="tag mut">sse</span>':'')+'</td>'
+    +'<td>'+esc(r.model||'—')+'</td><td>'+esc(r.engine||'—')+'</td><td>'+rqStatusTag(r)+'</td>'
+    +'<td>'+rqNum(r.prompt_tokens)+'</td><td>'+rqNum(r.cached_tokens)+'</td><td>'+rqNum(r.completion_tokens)+'</td>'
+    +'<td>'+rqMs(r.ttft_ms)+'</td><td>'+rqNum(r.prefill_tps,1)+'</td><td>'+rqNum(r.decode_tps,1)+'</td>'
+    +'<td>'+(r.draft_acceptance!=null?(r.draft_acceptance*100).toFixed(0)+'%':'—')+'</td><td>'+rqMs(r.duration_ms)+'</td></tr>').join('')
+    :'<tr><td colspan="13" class="hint">No requests match. Point a client at '+esc(RQ_STATUS?RQ_STATUS.base_url:'the proxy')+'.</td></tr>';
+}
+async function rqOpen(id){
+  let r;try{r=await api('/api/proxy/requests/'+encodeURIComponent(id))}catch(e){return toast(e.message,'err')}
+  $('#rq-dlg-title').textContent=(r.method||'')+' '+r.route+' · '+(r.engine||'no engine');
+  const kv=[['id',r.id],['time',new Date(r.ts*1000).toLocaleString()],['client',r.client],['model',r.model],['engine',r.engine],
+    ['status',r.status],['stream',r.stream?'yes':'no'],['prompt',r.prompt_tokens],['cached',r.cached_tokens],['completion',r.completion_tokens],
+    ['ttft',rqMs(r.ttft_ms)],['prefill t/s',r.prefill_tps],['decode t/s',r.decode_tps],['draft',r.draft_n!=null?(r.draft_accepted||0)+' / '+r.draft_n:null],
+    ['queued',r.queued_ms!=null?rqMs(r.queued_ms)+(r.queued_for?' for '+r.queued_for:''):null],['duration',rqMs(r.duration_ms)],
+    ['bytes',(r.req_bytes||0)+' in / '+(r.resp_bytes||0)+' out']].filter(x=>x[1]!=null&&x[1]!=='');
+  const body=$('#rq-dlg-body');
+  body.innerHTML='<div class="kvs" style="margin-bottom:10px">'+kv.map(x=>'<span class="tag">'+esc(x[0])+' <b>'+esc(x[1])+'</b></span>').join('')+'</div>'
+    +(r.error?'<p class="hint" style="color:var(--warn,#c80)">'+esc(r.error)+'</p>':'')
+    +'<h3 style="margin:8px 0 4px">Rendered prompt</h3><pre class="log" id="rq-tpl">'+(r.req_body?'rendering via /apply-template…':'Turn on body capture to see the request and its rendered prompt.')+'</pre>'
+    +(r.req_body?'<h3 style="margin:8px 0 4px">Request body</h3><pre class="log">'+esc(r.req_body)+'</pre>':'')
+    +(r.resp_body?'<h3 style="margin:8px 0 4px">Response body</h3><pre class="log">'+esc(r.resp_body)+'</pre>':'');
+  const dlg=$('#rq-dlg');if(!dlg.open)dlg.showModal();
+  if(r.req_body){
+    try{const t=await api('/api/proxy/requests/'+encodeURIComponent(id)+'/template');
+      const el=$('#rq-tpl');if(el)el.textContent=t.supported?t.prompt:('Not rendered: '+t.detail);}
+    catch(e){const el=$('#rq-tpl');if(el)el.textContent='Not rendered: '+e.message;}
+  }
+}
+let RQ_TICKS=0;
+function rqTick(){
+  if(document.hidden)return;
+  RQ_TICKS++;
+  if(tab!=='requests'){if(RQ_TICKS%4===0)poll('rqstatus',rqLoadStatus);return;}
+  if(!RQ_CFG)poll('rqcfg',rqLoadConfig);
+  poll('rqstatus',rqLoadStatus);poll('rqqueue',rqLoadQueue);
+  if($('#rq-live').checked)poll('rqreqs',rqLoadRequests);
+}
+function rqInit(){
+  $('#rq-copyurl').addEventListener('click',()=>RQ_STATUS&&copy(RQ_STATUS.base_url,'Proxy base URL'));
+  $('#rq-copyanth').addEventListener('click',()=>RQ_STATUS&&copy(RQ_STATUS.anthropic_base_url,'Anthropic base URL'));
+  $('#rq-copykey').addEventListener('click',()=>{const k=$('#rq-key').value.trim();if(!k)return toast('No client key set','warn');copy(k,'Proxy key')});
+  $('#rq-genkey').addEventListener('click',async()=>{
+    if(RQ_CFG&&RQ_CFG.require_key&&!(await confirmDlg('Replace proxy key?','Clients using the current key will get 401 until they are updated.','Replace',true)))return;
+    rqSave({regenerate_key:true});
+  });
+  $('#rq-save').addEventListener('click',()=>rqSave());
+  $('#rq-clear').addEventListener('click',async()=>{
+    if(!(await confirmDlg('Clear request log?','Removes every logged proxy request.','Clear',true)))return;
+    try{await api('/api/proxy/requests',{method:'DELETE'});rqLoadRequests();toast('Request log cleared','ok')}catch(e){toast(e.message,'err')}
+  });
+  ['#rq-f-engine','#rq-f-status','#rq-f-limit'].forEach(s=>$(s).addEventListener('change',rqLoadRequests));
+  let qt=null;$('#rq-f-q').addEventListener('input',()=>{clearTimeout(qt);qt=setTimeout(rqLoadRequests,250)});
+  $('#rq-rows').addEventListener('click',e=>{const tr=e.target.closest('tr[data-rq]');if(tr)rqOpen(tr.dataset.rq)});
+  const nb=$('.nav button[data-t="requests"]');
+  if(nb)nb.addEventListener('click',()=>{rqLoadConfig();rqLoadStatus().then(()=>{rqLoadQueue();rqLoadRequests();});});
+  rqLoadStatus().then(()=>{if(tab==='requests'){rqLoadConfig();rqLoadQueue();rqLoadRequests();}});
+  if(!RQ_TIMER)RQ_TIMER=setInterval(rqTick,2500);
+}
+/* ==== end feature:proxy ==== */
+
+/* ==== feature:remote ==== */
+TAB_TITLES.remote='Remote Engines';
+let RM={hosts:[]},RM_AT=0,RM_EDIT=null,RM_LOGID=null;
+const RM_TONE={up:'ok',loading:'warn',degraded:'warn',down:'err',unknown:'mut',disabled:'mut'};
+const rmV=(v,suf)=>(v==null||v==='')?'—':esc(String(v))+(suf||'');
+const rmHost=id=>(RM.hosts||[]).find(h=>h.id===id);
+async function loadRemote(){
+  RM_AT=Date.now();   // also on failure, so the 1 s ticker does not hammer a failing endpoint
+  try{RM=await api('/api/remote')}
+  catch(e){$('#rm-list').innerHTML='<p class="hint">Could not load remote hosts: '+esc(e.message)+'</p>';return}
+  renderRemote();rmChatSync();
+}
+function rmCard(h){
+  const s=h.status||{},st=s.state||'unknown';
+  const hist=(s.history||[]).slice(-40),live=s.live_tok_s;
+  const kv=[['model',s.model],['ctx',s.ctx],['build',s.build],['slots',s.total_slots!=null?(s.slots_busy||0)+'/'+s.total_slots+' busy':null],
+    ['queue',s.requests_processing!=null?s.requests_processing+' running · '+s.requests_deferred+' deferred':null],['latency',s.latency_ms!=null?s.latency_ms+' ms':null]];
+  const ssh=h.ssh&&h.ssh.unit;
+  return '<div class="card sub" style="margin:0" data-rmid="'+esc(h.id)+'">'
+    +'<div class="hd" style="margin-bottom:6px"><h2>'+esc(h.name)+'</h2><span class="tag '+(RM_TONE[st]||'mut')+'">'+esc(st)+(s.fails&&st!=='down'?' · '+s.fails+' fail':'')+'</span></div>'
+    +'<div class="hint mono" style="margin-bottom:6px;word-break:break-all">'+esc(h.base_url)+(h.has_api_key?' · key '+esc(h.api_key):'')+'</div>'
+    +'<div class="stat"><span>'+(live!=null?esc(live):'—')+'</span> <small>tok/s live</small>'
+    +(s.avg_tok_s!=null?' <small class="hint">· avg '+esc(s.avg_tok_s)+'</small>':'')+'</div>'
+    +(s.metrics_enabled===false?'<p class="hint" style="margin:2px 0">/metrics is off on this server (start it with --metrics for tok/s).</p>':'')
+    +(hist.length?'<div style="color:var(--primary)">'+spark(hist)+'</div>':'')
+    +(kv.some(x=>x[1]!=null&&x[1]!=='')?'<div class="kvs" style="margin:8px 0">'+kv.filter(x=>x[1]!=null&&x[1]!=='').map(x=>'<span class="tag">'+esc(x[0])+' <b>'+rmV(x[1])+'</b></span>').join('')+'</div>':'')
+    +(s.auth_error?'<p class="hint" style="color:var(--err)">The server refused the API key (401).</p>':'')
+    +(s.error&&st!=='up'?'<p class="hint" style="color:var(--err);word-break:break-word">Last check failed: '+esc(s.error)+'</p>':'')
+    +(s.is_sleeping?'<p class="hint">Model is sleeping (unloads on idle; the next request reloads it).</p>':'')
+    +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'
+    +'<button type="button" class="btn xs primary" data-rm-act="bench"'+(st==='up'?'':' disabled')+'>Bench</button>'
+    +'<button type="button" class="btn xs" data-rm-act="chat"'+(h.enabled&&st!=='down'?'':' disabled')+'>Chat</button>'
+    +'<button type="button" class="btn xs" data-rm-act="refresh">Refresh</button>'
+    +(ssh?'<button type="button" class="btn xs acc2" data-rm-act="ssh" data-a="start">Start</button>'
+      +'<button type="button" class="btn xs acc2" data-rm-act="ssh" data-a="restart">Restart</button>'
+      +'<button type="button" class="btn xs danger" data-rm-act="ssh" data-a="stop">Stop</button>'
+      +'<button type="button" class="btn xs" data-rm-act="logs">Logs</button>':'')
+    +'<button type="button" class="btn xs" data-rm-act="edit">Edit</button>'
+    +'<button type="button" class="btn xs danger" data-rm-act="del">Delete</button>'
+    +'</div></div>';
+}
+function renderRemote(){
+  const hs=RM.hosts||[];
+  $('#rm-list').innerHTML=hs.length?hs.map(rmCard).join(''):'<p class="hint">No remote hosts yet. Add one with <b>+ Add host</b>.</p>';
+  const up=hs.filter(h=>(h.status||{}).state==='up').length,bad=hs.filter(h=>['down','degraded'].includes((h.status||{}).state)).length;
+  $('#rm-sum').textContent=hs.length?up+'/'+hs.length+' up':'';
+  const d=$('#nd-remote');if(d)d.className='ndot'+(bad?' warn':up?' ok':'');
+}
+function rmChatSync(){
+  const sel=$('#chatremote'),hs=(RM.hosts||[]).filter(h=>h.enabled);
+  const want=localStorage.getItem('ic.remotechat')||'';
+  const h=want&&rmHost(want);
+  if(want&&(!h||!h.enabled))localStorage.removeItem('ic.remotechat');
+  window.RC_TARGET=(h&&h.enabled)?{alias:(h.status&&h.status.model)||h.name,port:h.name,src:'remote',target:'remote:'+h.id}:null;
+  sel.innerHTML='<option value="">Local engine</option>'+hs.map(x=>'<option value="'+esc(x.id)+'">Remote · '+esc(x.name)+'</option>').join('');
+  sel.value=window.RC_TARGET?h.id:'';
+  sel.classList.toggle('hide',!hs.length);
+  drawChatTarget();
+}
+$('#chatremote').addEventListener('change',e=>{
+  if(e.target.value)localStorage.setItem('ic.remotechat',e.target.value);else localStorage.removeItem('ic.remotechat');
+  rmChatSync();
+});
+async function loadRemoteRpc(){
+  try{
+    const d=await api('/api/remote/rpc/info');
+    const on=!!(d.supported&&d.endpoints);
+    $('#ld-rpc-field').classList.toggle('hide',!on);
+    if(!on)$('#ld-rpc').checked=false;
+    $('#ld-rpc-eps').textContent=d.endpoints||'';
+  }catch(e){}
+}
+function rmOpenDlg(h){
+  RM_EDIT=h||null;
+  $('#rm-dlgtitle').textContent=h?'Edit '+h.name:'Add remote host';
+  $('#rm-name').value=h?h.name:'';$('#rm-url').value=h?h.base_url:'';
+  $('#rm-key').value=h&&h.has_api_key?h.api_key:'';
+  $('#rm-key').placeholder=h&&h.has_api_key?'leave as-is to keep, clear to remove':'--api-key of the remote server';
+  $('#rm-prio').value=h?(h.priority||0):0;$('#rm-enabled').checked=h?!!h.enabled:true;
+  const ss=(h&&h.ssh)||{};$('#rm-sshhost').value=ss.host||'';$('#rm-sshuser').value=ss.user||'';$('#rm-sshunit').value=ss.unit||'';
+  $('#rm-rpc').value=(h&&h.rpc_endpoint)||'';
+  $('#rm-testres').textContent='';
+  $('#rmdlg').showModal();$('#rm-name').focus();
+}
+function rmForm(){
+  const b={name:$('#rm-name').value.trim(),base_url:$('#rm-url').value.trim(),api_key:$('#rm-key').value,
+    priority:Number($('#rm-prio').value)||0,enabled:$('#rm-enabled').checked,rpc_endpoint:$('#rm-rpc').value.trim()};
+  const sh=$('#rm-sshhost').value.trim(),su=$('#rm-sshuser').value.trim(),sn=$('#rm-sshunit').value.trim();
+  if(sh||su||sn)b.ssh={host:sh,user:su,unit:sn||null};else if(RM_EDIT)b.clear_ssh=true;
+  return b;
+}
+$('#rm-add').addEventListener('click',()=>rmOpenDlg(null));
+$('#rm-test').addEventListener('click',async()=>{
+  const b=rmForm(),box=$('#rm-testres'),btn=$('#rm-test');
+  if(!b.base_url){box.textContent='Enter a base URL first.';return}
+  btn.disabled=true;box.textContent='Testing…';
+  try{
+    const r=await post('/api/remote/test',{base_url:b.base_url,api_key:b.api_key,id:RM_EDIT?RM_EDIT.id:null});
+    if(!r.reachable)box.innerHTML='<span style="color:var(--err)">Unreachable: '+esc(r.error||'no answer')+'</span>';
+    else box.innerHTML='<span style="color:var(--'+(r.ok?'success':'err')+')">'+(r.health==='loading'?'Reachable, model still loading':'Reachable')
+      +(r.auth_error?' · API key refused (401)':'')+'</span> · '+esc(r.latency_ms)+' ms'
+      +(r.model?' · <b>'+esc(r.model)+'</b>':'')+(r.ctx?' · ctx '+esc(r.ctx):'')+(r.build?' · '+esc(r.build):'')
+      +(r.metrics_enabled===false?' · /metrics off':'')+(r.slots_enabled===false?' · /slots off':'');
+  }catch(e){box.innerHTML='<span style="color:var(--err)">'+esc(e.message)+'</span>'}
+  btn.disabled=false;
+});
+$('#rm-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const b=rmForm(),btn=$('#rm-save');btn.disabled=true;
+  try{
+    if(RM_EDIT)await api('/api/remote/'+encodeURIComponent(RM_EDIT.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+    else await post('/api/remote',b);
+    $('#rmdlg').close();toast('Saved '+(b.name||b.base_url),'ok');
+    loadRemote();loadRemoteRpc();
+  }catch(err){toast('Save failed: '+err.message,'err')}
+  btn.disabled=false;
+});
+async function rmLogs(id){
+  RM_LOGID=id;const h=rmHost(id);
+  $('#rm-logcard').classList.remove('hide');$('#rm-logtitle').textContent='Remote log · '+(h?h.name:id);
+  $('#rm-log').textContent='Fetching journalctl over ssh…';
+  try{const r=await api('/api/remote/'+encodeURIComponent(id)+'/logs');$('#rm-log').textContent=r.stdout||'(empty)';$('#rm-log').scrollTop=1e9}
+  catch(e){$('#rm-log').textContent='ssh failed: '+e.message}
+}
+$('#rm-logref').addEventListener('click',()=>{if(RM_LOGID)rmLogs(RM_LOGID)});
+$('#rm-logclose').addEventListener('click',()=>{RM_LOGID=null;$('#rm-logcard').classList.add('hide')});
+$('#rm-list').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-rm-act]');if(!b)return;
+  const id=b.closest('[data-rmid]').dataset.rmid,h=rmHost(id);if(!h)return;
+  const act=b.dataset.rmAct,u='/api/remote/'+encodeURIComponent(id);
+  if(act==='edit')return rmOpenDlg(h);
+  if(act==='logs')return rmLogs(id);
+  if(act==='chat'){localStorage.setItem('ic.remotechat',id);rmChatSync();setTab('chat');return}
+  if(act==='del'){
+    if(!await confirmDlg('Delete remote host','Remove <b>'+esc(h.name)+'</b> ('+esc(h.base_url)+') from the console? The remote server is not touched.','Delete',true))return;
+    try{await api(u,{method:'DELETE'});toast('Deleted '+h.name,'ok');loadRemote();loadRemoteRpc()}catch(err){toast('Delete failed: '+err.message,'err')}
+    return;
+  }
+  const old=b.textContent;b.disabled=true;
+  try{
+    if(act==='refresh'){await post(u+'/refresh',{});await loadRemote()}
+    else if(act==='bench'){
+      b.textContent='Benching…';
+      const r=await post(u+'/bench',{runs:1,warmup:true});
+      toast(h.name+': '+r.tok_s+' tok/s gen · '+r.prompt_s+' tok/s prefill · TTFT '+r.ttft_ms+' ms','ok',8000);
+      if(typeof loadBenchmarks==='function')loadBenchmarks();
+    }else if(act==='ssh'){
+      const a=b.dataset.a;
+      if(a!=='start'&&!await confirmDlg(a==='stop'?'Stop remote engine':'Restart remote engine',
+        esc(a)+' <code>'+esc(h.ssh.unit)+'</code> on <b>'+esc(h.ssh.user+'@'+h.ssh.host)+'</b>? Requests in flight there are interrupted.',a==='stop'?'Stop':'Restart',true)){b.disabled=false;return}
+      b.textContent='…';
+      await post(u+'/ssh',{action:a});
+      toast(h.name+': systemctl --user '+a+' '+h.ssh.unit+' ok','ok');
+      setTimeout(loadRemote,1500);
+    }
+  }catch(err){toast(h.name+': '+err.message,'err',12000)}
+  b.disabled=false;b.textContent=old;
+});
+setInterval(()=>{
+  if(document.hidden)return;
+  const every=tab==='remote'?5000:30000;
+  if(Date.now()-RM_AT>=every)poll('remote',loadRemote);
+},1000);
+/* ==== end feature:remote ==== */
+
+/* ============================== boot ============================== */
+setTab(localStorage.getItem('ic.tab')||'models');
+loadModels().then(()=>{pollStatus(true);pollTelemetry();}).catch(e=>toast('Panel load failed: '+e.message,'err'));
+loadChatList();
+(async()=>{const s=localStorage.getItem('ic.cid');
+  if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
+refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
+rtInit();
+lgInit();
+loadRemote();loadRemoteRpc();
+$('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
+rqInit();

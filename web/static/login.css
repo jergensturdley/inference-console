@@ -1,0 +1,99 @@
+:root{
+  color-scheme:light dark;
+  --font-display:"Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --font-sans:"Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --font-mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --dur-state:120ms;--ease-state:ease-out;
+  --l-surface:#F6F7FA;--d-surface:#08090C;
+  --l-lowest:#FFFFFF;--d-lowest:#050608;
+  --l-low:#FFFFFF;--d-low:#101217;
+  --l-container:#F2F4F8;--d-container:#13161D;
+  --l-high:#E8ECF3;--d-high:#171A21;
+  --l-on-surface:#141821;--d-on-surface:#ECEFF4;
+  --l-on-var:#3C4659;--d-on-var:#A8B1C2;
+  --l-outline:#5C677D;--d-outline:#788296;
+  --l-outline-var:#DCE2EC;--d-outline-var:#1F242E;
+  --l-outline-hi:#B8C3D4;--d-outline-hi:#2B313F;
+  --l-primary:#4B5CA8;--d-primary:#94A6E8;
+  --l-on-primary:#FFFFFF;--d-on-primary:#0B1021;
+  --l-error:#B94A48;--d-error:#D98282;
+
+  --surface:var(--d-surface);--lowest:var(--d-lowest);--low:var(--d-low);
+  --container:var(--d-container);--high:var(--d-high);
+  --on-surface:var(--d-on-surface);--on-var:var(--d-on-var);
+  --outline:var(--d-outline);--outline-var:var(--d-outline-var);--outline-hi:var(--d-outline-hi);
+  --primary:var(--d-primary);--on-primary:var(--d-on-primary);
+  --error:var(--d-error);
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]){color-scheme:dark}
+:root:has(> head > meta[name="color-scheme"][content="light"]){color-scheme:light}
+@media (prefers-color-scheme:light){
+  :root:not([data-theme=dark]){
+    --surface:var(--l-surface);--lowest:var(--l-lowest);--low:var(--l-low);
+    --container:var(--l-container);--high:var(--l-high);
+    --on-surface:var(--l-on-surface);--on-var:var(--l-on-var);
+    --outline:var(--l-outline);--outline-var:var(--l-outline-var);--outline-hi:var(--l-outline-hi);
+    --primary:var(--l-primary);--on-primary:var(--l-on-primary);
+    --error:var(--l-error);
+  }
+}
+[data-theme=light]{
+  --surface:var(--l-surface);--lowest:var(--l-lowest);--low:var(--l-low);
+  --container:var(--l-container);--high:var(--l-high);
+  --on-surface:var(--l-on-surface);--on-var:var(--l-on-var);
+  --outline:var(--l-outline);--outline-var:var(--l-outline-var);--outline-hi:var(--l-outline-hi);
+  --primary:var(--l-primary);--on-primary:var(--l-on-primary);
+  --error:var(--l-error);
+}
+@supports (color:light-dark(white,black)){
+  :root{
+    --surface:light-dark(var(--l-surface),var(--d-surface));
+    --lowest:light-dark(var(--l-lowest),var(--d-lowest));
+    --low:light-dark(var(--l-low),var(--d-low));
+    --container:light-dark(var(--l-container),var(--d-container));
+    --high:light-dark(var(--l-high),var(--d-high));
+    --on-surface:light-dark(var(--l-on-surface),var(--d-on-surface));
+    --on-var:light-dark(var(--l-on-var),var(--d-on-var));
+    --outline:light-dark(var(--l-outline),var(--d-outline));
+    --outline-var:light-dark(var(--l-outline-var),var(--d-outline-var));
+    --outline-hi:light-dark(var(--l-outline-hi),var(--d-outline-hi));
+    --primary:light-dark(var(--l-primary),var(--d-primary));
+    --on-primary:light-dark(var(--l-on-primary),var(--d-on-primary));
+    --error:light-dark(var(--l-error),var(--d-error));
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:1.5rem;
+  background-color:var(--surface);color:var(--on-surface);
+  font-family:var(--font-sans);font-size:.9375rem;line-height:1.55;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+:focus-visible{outline:2px solid var(--primary);outline-offset:2px;border-radius:8px}
+.card{width:min(26rem,94vw);background:var(--low);border:1px solid var(--outline-var);
+  border-radius:12px;padding:1.75rem}
+.brand{display:flex;align-items:center;gap:.75rem;margin-bottom:1.5rem;padding-bottom:1.125rem;border-bottom:1px solid var(--outline-var)}
+.mark{width:2.25rem;height:2.25rem;border-radius:8px;background:var(--high);border:1px solid var(--outline-hi);display:grid;place-items:center;color:var(--primary);flex-shrink:0}
+.mark svg{width:1.125rem;height:1.125rem}
+.brand b{font-family:var(--font-display);font-size:1.125rem;font-weight:600;line-height:1.3;letter-spacing:-.015em;display:block}
+.brand span.sub{display:block;font-family:var(--font-sans);font-size:.8125rem;line-height:1.4;color:var(--on-var);margin-top:.125rem}
+label{display:block;color:var(--on-var);font-size:.875rem;font-weight:500;line-height:1.4;margin-bottom:.5rem}
+input{width:100%;min-block-size:2.75rem;padding:.625rem .875rem;border-radius:8px;border:1px solid var(--outline-hi);background:var(--lowest);color:var(--on-surface);
+  font-family:var(--font-sans);font-size:.9375rem;line-height:1.45;transition:border-color var(--dur-state) var(--ease-state)}
+input::placeholder{color:var(--outline);font-family:var(--font-sans);font-weight:400}
+input:focus{border-color:var(--primary);outline:2px solid var(--primary);outline-offset:1px}
+button.sub{width:100%;min-block-size:2.75rem;margin-top:1rem;padding:.625rem 1rem;border:1px solid transparent;border-radius:8px;
+  background:var(--primary);color:var(--on-primary);font-family:var(--font-sans);font-weight:600;font-size:.9375rem;line-height:1.4;cursor:pointer;
+  transition:filter var(--dur-state) var(--ease-state),opacity var(--dur-state) var(--ease-state)}
+button.sub:hover{filter:brightness(1.06)}
+@media (prefers-reduced-motion:no-preference){button.sub:active{transform:translateY(1px)}}
+button.sub[disabled]{opacity:.55;cursor:progress}
+#msg{color:var(--error);font-size:.875rem;line-height:1.45;min-block-size:1.25rem;margin-top:.75rem}
+.hint{color:var(--outline);font-family:var(--font-sans);font-size:.8125rem;line-height:1.45;margin:1rem 0 0;text-align:center;text-wrap:pretty}
+.theme{position:fixed;top:1rem;right:1rem;min-inline-size:2.25rem;min-block-size:2.25rem;display:grid;place-items:center;border-radius:8px;
+  border:1px solid var(--outline-var);background:var(--low);color:var(--on-var);cursor:pointer;margin:0;padding:.375rem;
+  transition:color var(--dur-state) var(--ease-state),border-color var(--dur-state) var(--ease-state),background-color var(--dur-state) var(--ease-state)}
+.theme:hover{color:var(--on-surface);border-color:var(--outline-hi);background:var(--high)}
+.theme svg{width:1rem;height:1rem}
+@media (forced-colors:active){
+  .card,input,.theme{border:1px solid CanvasText}
+  button.sub{border:1px solid ButtonText}
+}
