@@ -210,3 +210,276 @@ def test_benchmark_pinned_engine_not_ready_is_409(bench_env):
     with pytest.raises(panel.HTTPException) as ei:
         panel.api_benchmark_run(panel.BenchRunBody(engine="strata"))
     assert ei.value.status_code == 409
+
+
+# ---------------------------------------------------------------- auto-tune lifecycle (items 1-5)
+import threading  # noqa: E402
+import time  # noqa: E402
+
+import optimizer_agent as oa  # noqa: E402
+from test_optimizer_agent import _make_stub_agent  # noqa: E402
+
+
+class _Eng:
+    """Minimal engine manager fake with a running flag and call log."""
+
+    def __init__(self, running=False, model="", fail_stop=False, port=8830):
+        self.running, self.model, self.fail_stop, self.port = running, model, fail_stop, port
+        self.calls = []
+        self.logbuf = []
+        self.start_ok = lambda model: True
+
+    def status(self, *a, **k):
+        return {"running": self.running, "ready": self.running, "model": self.model, "port": self.port,
+                "preset": "auto", "ctx": 8192, "profile": "flagship", "state": "ready" if self.running else "stopped"}
+
+    def start(self, model, *a, **kw):
+        self.calls.append(("start", model, kw))
+        if not self.start_ok(model):
+            self.running = False
+            return {"ok": False, "error": "trial OOM"}
+        self.running, self.model = True, model
+        return {"ok": True, "running": True, "ready": True, "port": self.port}
+
+    def stop(self):
+        self.calls.append(("stop",))
+        if self.fail_stop:
+            raise RuntimeError("stop exploded")
+        self.running = False
+        return {"ok": True}
+
+
+def _model_path(tmp_path):
+    return str(tmp_path / "llama3-8b.gguf")
+
+
+def test_tune_failure_rolls_back_and_stops_engine_not_running_at_snapshot(tmp_path):
+    agent, _, _, host = _make_stub_agent(tmp_path, launch_fn=lambda *a: {"ok": False, "error": "boom"})
+    stops = []
+    host.mgr.stop = lambda: stops.append(1) or {"ok": True}
+    res = agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=2, sync_run=True)
+    s = res["session"]
+    assert s["state"] == "failed"
+    assert s["restore"]["ok"] is True and s["restore"]["relaunched"] is True
+    assert stops, "engine that was not running at snapshot time must be stopped on rollback"
+
+
+def test_tune_winner_that_fails_to_start_falls_back_to_checkpoint(tmp_path):
+    n = {"launch": 0}
+
+    def launch(kind, model, kw):
+        n["launch"] += 1
+        return {"ok": False, "error": "winner OOM"} if n["launch"] == 3 else {"ok": True}
+
+    agent, _, _, _ = _make_stub_agent(tmp_path, launch_fn=launch)
+    res = agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=2, sync_run=True)
+    s = res["session"]
+    assert n["launch"] == 3
+    assert s["state"] == "failed" and "winner OOM" in s["winner_error"]
+    assert s["restore"]["ok"] is True
+
+
+def test_tune_worker_crash_still_rolls_back(tmp_path):
+    agent, _, _, host = _make_stub_agent(tmp_path)
+
+    real = host.vitals
+
+    def boom(refresh=False):
+        if refresh:   # advise() reads cached vitals; the worker's fresh read crashes
+            raise RuntimeError("sensor read failed")
+        return real(refresh=False)
+
+    host.vitals = boom
+    res = agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=1, sync_run=True)
+    assert res["session"]["state"] == "failed"
+    assert "restore" in res["session"]
+
+
+def test_tune_rollback_relaunches_engine_running_at_snapshot_and_waits(tmp_path):
+    agent, _, _, host = _make_stub_agent(tmp_path, launch_fn=lambda *a: {"ok": False, "error": "nope"})
+    orig = _model_path(tmp_path)
+    eng = _Eng(running=True, model=orig)
+    # trial launches (which pass draft=) fail; only the checkpoint relaunch succeeds
+    eng.start_ok = lambda m: "draft" not in eng.calls[-1][2]
+    host.mgr = eng
+    res = agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=1, sync_run=True)
+    s = res["session"]
+    # last manager call is the rollback relaunch of the original model, and it was awaited
+    assert eng.calls[-1][0] == "start" and eng.calls[-1][1] == orig
+    assert s["restore"]["ok"] is True and s["restore"].get("ready") is True
+
+
+def test_tune_bench_targets_trial_engine_with_robust_settings(tmp_path):
+    agent, _, _, host = _make_stub_agent(tmp_path)
+    seen = []
+
+    def bench(pk, mt, **kw):
+        seen.append(kw)
+        return {"tok_s": 40.0, "prompt_s": 300.0, "ttft_ms": 200, "vram_mb": 6000, "prefill_long_tps": 900.0}
+
+    host.benchmark_run = bench
+    agent.start_tune(engine="avalon", goal="fastest", max_trials=1, sync_run=True)
+    assert seen and seen[0]["engine"] == "avalon"
+    assert seen[0]["runs"] >= 3 and seen[0]["warmup"] is True
+    assert seen[0]["prefill_tokens"] >= 512
+
+
+def test_tune_vram_is_delta_and_calibration_skipped_with_other_engine(tmp_path):
+    agent, store, _, host = _make_stub_agent(tmp_path)   # vitals used_mb=500, bench vram 14200
+    samples = []
+    store.record_vram_sample = lambda **kw: samples.append(kw)
+    res = agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=1, sync_run=True)
+    m = res["session"]["trials"][0]["metrics"]
+    assert m["vram_is_delta"] is True and m["vram_mb"] == 14200 - 500
+    assert samples and samples[0]["actual_mb"] == 13700
+
+    samples.clear()
+    host.smgr = _Eng(running=True, port=8086)   # Avalon also holds VRAM
+    agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=1, sync_run=True)
+    assert samples == []
+
+
+def _blocking_bench(gate, entered):
+    def bench(pk, mt):
+        entered.set()
+        gate.wait(5)
+        return {"tok_s": 40.0, "prompt_s": 300.0, "ttft_ms": 200, "vram_mb": 6000}
+    return bench
+
+
+def test_stop_tune_joins_worker_before_rollback(tmp_path):
+    gate, entered = threading.Event(), threading.Event()
+    agent, _, mgr_calls, host = _make_stub_agent(tmp_path)
+    host.benchmark_run = _blocking_bench(gate, entered)
+    agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=3)
+    assert entered.wait(5)
+    threading.Timer(0.2, gate.set).start()
+    res = agent.stop_tune(rollback=True, join_timeout=5)
+    assert not agent._tune_thread.is_alive()
+    n_after = len(mgr_calls)
+    time.sleep(0.1)
+    assert len(mgr_calls) == n_after, "no trial may be launched after the rollback"
+    st = agent.tune_status()["session"]
+    assert st["state"] == "cancelled"
+    assert res["rollback"]["ok"] is True
+
+
+def test_stop_tune_pending_when_worker_slow_worker_rolls_back_itself(tmp_path):
+    gate, entered = threading.Event(), threading.Event()
+    agent, _, _, host = _make_stub_agent(tmp_path)
+    host.benchmark_run = _blocking_bench(gate, entered)
+    agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=3)
+    assert entered.wait(5)
+    res = agent.stop_tune(join_timeout=0.01)
+    assert res.get("pending") is True
+    gate.set()
+    agent._tune_thread.join(5)
+    s = agent.tune_status()["session"]
+    assert s["state"] == "cancelled" and s["restore"]["ok"] is True
+
+
+def test_tune_speculation_respects_running_session(tmp_path):
+    agent, _, _, _ = _make_stub_agent(tmp_path)
+    agent._tune_session = {"id": "tune-x", "state": "running"}
+    with pytest.raises(RuntimeError):
+        agent.tune_speculation(model="Llama-3-8B-Q4_K_M", draft_candidates=[str(tmp_path / "d.gguf")])
+
+
+def test_tune_speculation_failure_rolls_back_with_relaunch(tmp_path):
+    agent, _, _, host = _make_stub_agent(tmp_path, launch_fn=lambda *a: {"ok": False, "error": "bad"})
+    stops = []
+    host.mgr.stop = lambda: stops.append(1) or {"ok": True}
+    with pytest.raises(RuntimeError):
+        agent.tune_speculation(model="Llama-3-8B-Q4_K_M", draft_candidates=[str(tmp_path / "d.gguf")])
+    s = agent.tune_status()["session"]
+    assert s["kind"] == "speculation" and s["state"] == "failed"
+    assert s["restore"]["relaunched"] is True and stops
+
+
+def test_tune_speculation_without_apply_restores_checkpoint(tmp_path):
+    agent, _, _, _ = _make_stub_agent(tmp_path)
+    r = agent.tune_speculation(model="Llama-3-8B-Q4_K_M", draft_candidates=[str(tmp_path / "d.gguf")], apply_best=False)
+    assert r["restore"] is not None and r["restore"]["ok"] is True
+    assert agent.tune_status()["session"]["state"] == "done"
+
+
+def test_start_speculation_background_job_reports_result(tmp_path):
+    agent, _, _, _ = _make_stub_agent(tmp_path)
+    st = agent.start_speculation(model="Llama-3-8B-Q4_K_M", draft_candidates=[str(tmp_path / "d.gguf")])
+    assert st["session"]["kind"] == "speculation"
+    agent._tune_thread.join(5)
+    s = agent.tune_status()["session"]
+    assert s["state"] == "done" and s["result"]["ok"] is True
+    assert "verdict" in s["result"]
+
+
+def test_killswitch_stops_every_engine_despite_failures_then_checkpoints(tmp_path):
+    agent, store, _, host = _make_stub_agent(tmp_path)
+    llama = _Eng(running=True, model=_model_path(tmp_path))
+    avalon = _Eng(running=True, fail_stop=True, port=8086)
+    host.mgr, host.smgr = llama, avalon
+    strata_stopped = []
+    host.strata_status = lambda refresh=False: {"running": True}
+    host.strata_stop = lambda: strata_stopped.append(1) or {"ok": True}
+    r = agent.emergency_killswitch()
+    assert r["ok"] is False and "avalon" in r["errors"]
+    assert "llama" in r["stopped"] and "strata" in r["stopped"] and strata_stopped
+    cp = store.get_checkpoint(r["checkpoint_id"])
+    # checkpoint taken after the stop still records what was running before it
+    assert cp["snapshot"]["llama_status"]["running"] is True
+    assert r["thermal_lockout"] is True and agent.thermal_lockout
+
+
+def test_thermal_lockout_refuses_launches_until_cleared(tmp_path):
+    agent, _, _, _ = _make_stub_agent(tmp_path)
+    agent.emergency_killswitch()
+    with pytest.raises(oa.ThermalLockoutError):
+        agent.apply_config(engine="llama", config={"model": _model_path(tmp_path)}, launch=True)
+    with pytest.raises(oa.ThermalLockoutError):
+        agent.start_tune(engine="llama", goal="balanced", sync_run=True)
+    with pytest.raises(oa.ThermalLockoutError):
+        agent.tune_speculation(model="Llama-3-8B-Q4_K_M")
+    ok, err = agent._launch_for_trial("llama", {"model": _model_path(tmp_path)})
+    assert ok is False and "lockout" in err
+    agent.clear_thermal_lockout()
+    assert agent.apply_config(engine="llama", config={"model": _model_path(tmp_path)}, launch=True)["ok"]
+
+
+def test_killswitch_cancels_running_tune_without_relaunch(tmp_path):
+    gate, entered = threading.Event(), threading.Event()
+    agent, _, mgr_calls, host = _make_stub_agent(tmp_path)
+    host.benchmark_run = _blocking_bench(gate, entered)
+    agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=3)
+    assert entered.wait(5)
+    n_before = len(mgr_calls)
+    agent.emergency_killswitch()
+    gate.set()
+    agent._tune_thread.join(5)
+    s = agent.tune_status()["session"]
+    assert s["state"] == "cancelled"
+    assert s["restore"]["relaunched"] is False
+    assert len(mgr_calls) == n_before, "nothing may be launched after the killswitch"
+
+
+def test_downshift_cancels_active_tune(tmp_path):
+    gate, entered = threading.Event(), threading.Event()
+    agent, _, _, host = _make_stub_agent(tmp_path)
+    host.benchmark_run = _blocking_bench(gate, entered)
+    agent.start_tune(engine="llama", goal="balanced", model="Llama-3-8B-Q4_K_M", max_trials=3)
+    assert entered.wait(5)
+    threading.Timer(0.2, gate.set).start()
+    r = agent.downshift_active_engine()
+    assert r["tune_cancelled"]["cancel_requested"] is True
+    s = agent.tune_status()["session"]
+    assert s["state"] == "cancelled" and s["restore"]["relaunched"] is False
+
+
+def test_panel_eval_run_refused_during_thermal_lockout(monkeypatch):
+    monkeypatch.setattr(panel.EVAL, "progress", lambda: {"running": False})
+    panel.OPT_AGENT.set_thermal_lockout(True, "test")
+    try:
+        with pytest.raises(panel.HTTPException) as ei:
+            panel.api_eval_run(panel.EvalRunBody(task_id="whatever"))
+        assert ei.value.status_code == 409 and "thermal" in ei.value.detail
+    finally:
+        panel.OPT_AGENT.clear_thermal_lockout()

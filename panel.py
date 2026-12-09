@@ -5293,6 +5293,8 @@ class EvalRunBody(BaseModel):
 def api_eval_run(b: EvalRunBody):
     if EVAL.progress().get("running"):
         raise HTTPException(409, "an eval run is already in progress")
+    if OPT_AGENT.thermal_lockout:
+        raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
     if b.task_id not in {t["id"] for t in EVAL.tasks()}:
         raise HTTPException(404, f"unknown task: {b.task_id}")
     if not _chat_target():
@@ -5413,6 +5415,8 @@ def api_agent_apply(b: AgentApplyBody):
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except RuntimeError as e:   # ThermalLockoutError
+        raise HTTPException(409, str(e))
 
 @app.post("/api/agent/tune/start")
 def api_agent_tune_start(b: AgentTuneStartBody):
@@ -5575,6 +5579,20 @@ def api_agent_speculate(b: AgentSpeculateBody):
         )
     except (ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))
+
+@app.post("/api/agent/speculate/start")
+def api_agent_speculate_start(b: AgentSpeculateBody):
+    """Background speculation tune: returns at once; poll /api/agent/tune/status
+    (session.kind == "speculation", final result in session.result), cancel via
+    /api/agent/tune/stop. The sync /api/agent/speculate endpoint is unchanged."""
+    try:
+        return OPT_AGENT.start_speculation(
+            model=b.model, draft_candidates=b.draft_candidates, apply_best=b.apply_best,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
 
 @app.post("/api/agent/hf/recommend")
 def api_agent_hf_recommend(b: AgentHFRecommendBody):

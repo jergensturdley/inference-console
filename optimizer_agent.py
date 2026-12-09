@@ -14,6 +14,7 @@ Supports all three engines (llama.cpp, Avalon, Strata) with:
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import os
 import re
@@ -31,6 +32,14 @@ from agent_memory import AgentStore
 
 GOALS = ("fastest", "low_latency", "max_context", "balanced", "low_vram", "multi_user")
 ENGINES = ("llama", "avalon", "strata", "maya")
+
+
+class ThermalLockoutError(RuntimeError):
+    """Raised when a launch/tune is refused because the thermal killswitch fired."""
+
+
+class _TuneCancelled(Exception):
+    """Internal: a tune/speculation session was cancelled between steps."""
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "custom":         {"label": "Custom OpenAI-Compatible",  "url": "",                                                   "api": "openai",    "key_optional": True},
@@ -772,6 +781,9 @@ class OptimizerAgent:
         self._tune_lock = threading.Lock()
         self._tune_session: dict[str, Any] | None = None
         self._tune_cancel = threading.Event()
+        self._tune_thread: threading.Thread | None = None
+        self._thermal_lockout = False
+        self._thermal_lockout_reason = ""
         self._chat_history: list[dict[str, Any]] = []
         self._last_context: dict[str, Any] = {}
         self._last_llm_error: str = ""
@@ -780,6 +792,27 @@ class OptimizerAgent:
         self._chat_history = []
         self._last_context = {}
         return {"ok": True}
+
+    # ------------------------------------------------------------ thermal lockout
+    @property
+    def thermal_lockout(self) -> bool:
+        return self._thermal_lockout
+
+    def set_thermal_lockout(self, active: bool, reason: str = "") -> None:
+        self._thermal_lockout = bool(active)
+        self._thermal_lockout_reason = reason if active else ""
+
+    def clear_thermal_lockout(self) -> None:
+        """Called by the thermal guard once it is back at level 0."""
+        self.set_thermal_lockout(False)
+
+    def _check_lockout(self) -> None:
+        if self._thermal_lockout:
+            raise ThermalLockoutError(
+                "Thermal lockout active"
+                + (f" ({self._thermal_lockout_reason})" if self._thermal_lockout_reason else "")
+                + ": launches are refused until the thermal guard returns to normal"
+            )
 
     # ------------------------------------------------------------ hardware & model helpers
     def _hardware_sig(self, vit: dict[str, Any]) -> str:
@@ -860,8 +893,15 @@ class OptimizerAgent:
         return est
 
     # ------------------------------------------------------------ checkpoints & rollback
-    def capture_checkpoint(self, engine: str, label: str = "", reason: str = "") -> dict[str, Any]:
-        """Capture full restorable state across engines & configs before any mutation."""
+    def capture_checkpoint(
+        self, engine: str, label: str = "", reason: str = "",
+        status_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Capture full restorable state across engines & configs before any mutation.
+
+        status_override ({engine: status}) records statuses read earlier, e.g. by the
+        killswitch before it stopped everything, so the checkpoint can still relaunch them."""
+        ov = status_override or {}
         profiles = self.host.read_json(self.host.launch_profiles_path, {})
         maya_status = {}
         maya_configs_backup = {}
@@ -876,10 +916,10 @@ class OptimizerAgent:
                 pass
         snapshot = {
             "engine": engine,
-            "llama_status": self.host.mgr.status(),
-            "avalon_status": self.host.smgr.status(),
-            "strata_status": self.host.strata_status(refresh=False),
-            "maya_status": maya_status,
+            "llama_status": ov["llama"] if ov.get("llama") else self.host.mgr.status(),
+            "avalon_status": ov["avalon"] if ov.get("avalon") else self.host.smgr.status(),
+            "strata_status": ov["strata"] if ov.get("strata") else self.host.strata_status(refresh=False),
+            "maya_status": ov["maya"] if ov.get("maya") else maya_status,
             "maya_configs": maya_configs_backup,
             "launch_profiles": copy.deepcopy(profiles),
             "avalon_tune": copy.deepcopy(self.host.cfg.get("avalon_tune") or {}),
@@ -958,6 +998,17 @@ class OptimizerAgent:
                     relaunch_result = self.host.maya_mgr.switch(st["config_id"])
                 else:
                     self.host.maya_mgr.stop()
+            elif eng == "strata":
+                st = snap.get("strata_status") or {}
+                if st.get("running"):
+                    last = snap.get("strata_last") or {}
+                    kw = {k: last[k] for k in ("preset", "model", "port") if last.get(k) not in (None, "")}
+                    body = self.host.strata_launch_body_cls(**kw, plan=False, restart=True)
+                    relaunch_result = self.host.strata_run(self.host.strata_build_args(body, False), timeout=300)
+                    if not isinstance(relaunch_result, dict):
+                        relaunch_result = {"ok": getattr(relaunch_result, "returncode", 1) == 0}
+                else:
+                    self.host.strata_stop()
 
         return {
             "ok": True,
@@ -1527,6 +1578,8 @@ class OptimizerAgent:
         checkpoint_label: str = "",
     ) -> dict[str, Any]:
         engine = engine.lower()
+        if launch:
+            self._check_lockout()
         cp = self.capture_checkpoint(
             engine=engine,
             label=checkpoint_label or f"Before applying {engine} ({goal})",
@@ -1612,17 +1665,76 @@ class OptimizerAgent:
                 return {"running": False, "session": None}
             return {"running": self._tune_session.get("state") == "running", "session": copy.deepcopy(self._tune_session)}
 
-    def stop_tune(self, rollback: bool = False) -> dict[str, Any]:
+    def stop_tune(
+        self, rollback: bool = False, relaunch: bool = True, join_timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Cancel a running tune/speculation session and wait for its worker.
+
+        A cancelled worker always rolls back to its pre-tune checkpoint itself (in its
+        finally block), so the rollback can never race with a trial relaunch. `rollback`
+        additionally undoes a session that already finished (the applied winner).
+        relaunch=False (thermal callers) restores configs without relaunching anything."""
         self._tune_cancel.set()
         cp_id = None
+        running = False
         with self._tune_lock:
-            if self._tune_session:
-                self._tune_session["cancel_requested"] = True
-                cp_id = self._tune_session.get("checkpoint_id")
-        res = {"ok": True, "cancel_requested": True}
-        if rollback and cp_id:
-            res["rollback"] = self.restore_checkpoint(cp_id, relaunch=True)
+            sess = self._tune_session
+            if sess:
+                cp_id = sess.get("checkpoint_id")
+                running = sess.get("state") == "running"
+                if running:
+                    sess["cancel_requested"] = True
+                    if not relaunch:
+                        sess["rollback_relaunch"] = False
+        res: dict[str, Any] = {"ok": True, "cancel_requested": True}
+        t = self._tune_thread
+        if running and t is not None and t is not threading.current_thread() and t.is_alive():
+            t.join(max(0.0, float(join_timeout)))
+            if t.is_alive():
+                res["pending"] = True
+                res["detail"] = "Tune worker is still finishing its current step; it will roll back to the checkpoint itself."
+                return res
+        if running:
+            with self._tune_lock:
+                if self._tune_session is sess and sess is not None:
+                    res["rollback"] = sess.get("restore")
+                    res["state"] = sess.get("state")
+        elif rollback and cp_id:
+            res["rollback"] = self.restore_checkpoint(cp_id, relaunch=relaunch and not self._thermal_lockout)
         return res
+
+    def _tune_rollback(self, cp_id: str | None, engine: str) -> dict[str, Any]:
+        """Restore the pre-tune checkpoint, relaunching (and waiting for) the engine that was
+        running at snapshot time, or stopping it if it was not. Never raises."""
+        if not cp_id:
+            return {"ok": False, "error": "no checkpoint recorded"}
+        with self._tune_lock:
+            sess_relaunch = (self._tune_session or {}).get("rollback_relaunch", True)
+        relaunch = bool(sess_relaunch) and not self._thermal_lockout
+        out: dict[str, Any] = {"checkpoint_id": cp_id, "relaunched": relaunch}
+        try:
+            r = self.restore_checkpoint(cp_id, relaunch=relaunch)
+            out["ok"] = True
+            launch_res = r.get("relaunch")
+            if relaunch and isinstance(launch_res, dict):
+                if launch_res.get("ok") is False:
+                    out["ok"] = False
+                    out["error"] = str(launch_res.get("error") or "relaunch failed")
+                else:
+                    ready, err = self._wait_for_engine_ready(engine, launch_res=launch_res, honor_cancel=False)
+                    out["ready"] = ready
+                    if not ready:
+                        out["ok"] = False
+                        out["error"] = err
+        except Exception as e:
+            out["ok"] = False
+            out["error"] = str(e)
+        self._tune_log(
+            f"Restored pre-tune checkpoint {cp_id}"
+            + (" and relaunched the previous engine." if relaunch else " (configs only, no relaunch).")
+            if out.get("ok") else f"Checkpoint restore FAILED: {out.get('error')}"
+        )
+        return out
 
     def start_tune(
         self,
@@ -1647,6 +1759,7 @@ class OptimizerAgent:
         max_trials = max(1, min(12, int(max_trials or 5)))
         max_seconds = max(30, min(900, int(max_seconds or 240)))
 
+        self._check_lockout()
         with self._tune_lock:
             if self._tune_session and self._tune_session.get("state") == "running":
                 raise RuntimeError("An auto-tune session is already running")
@@ -1688,10 +1801,12 @@ class OptimizerAgent:
                 ],
                 "save_preset_name": save_preset_name,
                 "cancel_requested": False,
+                "kind": "tune",
             }
             self._tune_session = session
 
         if sync_run:
+            self._tune_thread = threading.current_thread()
             self._run_tune_worker(session["id"], engine, goal, advice, candidates, max_seconds, save_preset_name)
             return self.tune_status()
 
@@ -1700,6 +1815,7 @@ class OptimizerAgent:
             args=(session["id"], engine, goal, advice, candidates, max_seconds, save_preset_name),
             daemon=True,
         )
+        self._tune_thread = t
         t.start()
         return self.tune_status()
 
@@ -1798,6 +1914,68 @@ class OptimizerAgent:
                 self._tune_session["log"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
                 self._tune_session["log"] = self._tune_session["log"][-200:]
 
+    # ------------------------------------------------------------ tune helpers
+    def _bench(
+        self, engine: str, prompt_key: str, max_tokens: int, *,
+        runs: int = 3, warmup: bool = True, prefill_tokens: int = 0,
+    ) -> dict[str, Any]:
+        """Benchmark the engine under test (not whatever _chat_target() prefers).
+
+        Extra kwargs are only passed when the host hook accepts them, so older hosts and
+        test stubs with a (prompt_key, max_tokens) signature keep working."""
+        fn = self.host.benchmark_run
+        kw: dict[str, Any] = {"engine": engine, "runs": runs, "warmup": warmup}
+        if prefill_tokens > 0:
+            kw["prefill_tokens"] = int(prefill_tokens)
+        try:
+            params = inspect.signature(fn).parameters
+            if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kw = {k: v for k, v in kw.items() if k in params}
+        except (TypeError, ValueError):
+            kw = {}
+        return fn(prompt_key, max_tokens, **kw)
+
+    def _gpu_used_mb(self) -> float | None:
+        try:
+            g = (self.host.vitals(refresh=True) or {}).get("gpu") or {}
+            if g.get("stale") or g.get("used_mb") is None:
+                return None
+            return float(g["used_mb"])
+        except Exception:
+            return None
+
+    def _engine_running(self, engine: str) -> bool:
+        try:
+            if engine == "llama":
+                return bool((self.host.mgr.status() or {}).get("running"))
+            if engine == "avalon":
+                return bool((self.host.smgr.status() or {}).get("running"))
+            if engine == "strata":
+                return bool((self.host.strata_status(refresh=False) or {}).get("running"))
+            if engine == "maya" and self.host.maya_mgr:
+                return bool((self.host.maya_mgr.status() or {}).get("running"))
+        except Exception:
+            return False
+        return False
+
+    def _stop_engine_quiet(self, engine: str) -> None:
+        try:
+            if not self._engine_running(engine):
+                return
+            if engine == "llama":
+                self.host.mgr.stop()
+            elif engine == "avalon":
+                self.host.smgr.stop()
+            elif engine == "strata":
+                self.host.strata_stop()
+            elif engine == "maya" and self.host.maya_mgr:
+                self.host.maya_mgr.stop()
+        except Exception as e:
+            self._tune_log(f"Pre-trial stop of {engine} failed: {e}")
+
+    def _other_engines_running(self, engine: str) -> list[str]:
+        return [e for e in ENGINES if e != engine and self._engine_running(e)]
+
     def _run_tune_worker(
         self,
         session_id: str,
@@ -1810,15 +1988,20 @@ class OptimizerAgent:
     ) -> None:
         t0 = time.time()
         best_trial: dict[str, Any] | None = None
-        vit_start = self.host.vitals(refresh=True)
-        hw_sig = self._hardware_sig(vit_start)
+        outcome = "failed"
         model_key = advice.get("model_key", "")
-        meta = self._find_model(advice.get("model_path", "")) if engine == "llama" else None
+        with self._tune_lock:
+            sess0 = self._tune_session if (self._tune_session or {}).get("id") == session_id else None
+            cp_id = (sess0 or {}).get("checkpoint_id")
 
         try:
+            vit_start = self.host.vitals(refresh=True)
+            hw_sig = self._hardware_sig(vit_start)
+            meta = self._find_model(advice.get("model_path", "")) if engine == "llama" else None
+
             for idx, cand in enumerate(candidates):
-                if self._tune_cancel.is_set() or (time.time() - t0) >= max_seconds:
-                    self._tune_log("Stopping auto-tune loop (cancelled or time budget reached).")
+                if self._tune_cancel.is_set() or self._thermal_lockout or (time.time() - t0) >= max_seconds:
+                    self._tune_log("Stopping auto-tune loop (cancelled, thermal lockout or time budget reached).")
                     break
 
                 label = cand["label"]
@@ -1836,6 +2019,11 @@ class OptimizerAgent:
                 }
 
                 try:
+                    # Stop the previous trial first so the VRAM baseline excludes it; the
+                    # trial's footprint is then (after ready + bench) - baseline.
+                    self._stop_engine_quiet(engine)
+                    vram_before = self._gpu_used_mb()
+                    others = self._other_engines_running(engine)
                     launch_ok, err_msg = self._launch_for_trial(engine, cfg)
                     if not launch_ok:
                         diag = self.diagnose_failure(engine=engine, last_config=cfg, use_llm=False)
@@ -1854,13 +2042,27 @@ class OptimizerAgent:
                         )
                     else:
                         prompt_key = "short" if goal == "low_latency" else "standard"
-                        bench = self.host.benchmark_run(prompt_key, 96)
+                        prefill_n = 0
+                        if engine in ("llama", "avalon"):
+                            # long-prompt prefill probe: the only signal that separates batch/ubatch candidates
+                            prefill_n = max(512, min(3072, _parse_ctx_int(cfg.get("ctx") or 8192) // 2))
+                        bench = self._bench(engine, prompt_key, 96, runs=3, warmup=True, prefill_tokens=prefill_n)
+                        total_mb = float(bench.get("vram_mb", 0) or 0)
+                        vram_delta = (
+                            max(0.0, total_mb - vram_before) if (vram_before is not None and total_mb > 0) else None
+                        )
+                        prefill_long = float(bench.get("prefill_long_tps") or 0)
                         metrics = {
                             "tok_s": bench.get("tok_s", 0),
-                            "prompt_s": bench.get("prompt_s", 0),
+                            "prompt_s": prefill_long or bench.get("prompt_s", 0),
+                            "prompt_s_short": bench.get("prompt_s", 0),
                             "ttft_ms": bench.get("ttft_ms", 0),
-                            "vram_mb": bench.get("vram_mb", 0),
+                            "vram_mb": round(vram_delta) if vram_delta is not None else total_mb,
+                            "vram_total_mb": total_mb,
+                            "vram_is_delta": vram_delta is not None,
                         }
+                        if prefill_long:
+                            metrics["prefill_long_tps"] = prefill_long
                         sc = score_trial(goal, metrics, cfg)
                         trial_rec["ok"] = True
                         trial_rec["metrics"] = metrics
@@ -1868,29 +2070,35 @@ class OptimizerAgent:
                         self._tune_log(
                             f"Trial {idx + 1} OK: {metrics['tok_s']} tok/s | "
                             f"prefill {metrics['prompt_s']} tok/s | TTFT {metrics['ttft_ms']} ms | "
-                            f"VRAM {metrics['vram_mb']} MB (score {trial_rec['score']})"
+                            f"VRAM {metrics['vram_mb']} MB{' (delta)' if vram_delta is not None else ' (total)'} "
+                            f"(score {trial_rec['score']})"
                         )
 
-                        # Real-world VRAM calibration sample!
-                        if engine == "llama" and meta and metrics.get("vram_mb", 0) > 0:
-                            est_raw = self.host.estimate_vram(
-                                meta,
-                                ctx=int(cfg.get("ctx") or 8192),
-                                ngl=int(cfg.get("ngl") if cfg.get("ngl") is not None else 99),
-                                ctk=str(cfg.get("ctk") or "f16"),
-                                ctv=str(cfg.get("ctv") or "f16"),
-                                parallel=int(cfg.get("parallel") or 1),
-                                preset=str(cfg.get("preset") or "auto"),
-                                ncmoe=int(cfg.get("ncmoe") or 0),
-                            )
-                            self.store.record_vram_sample(
-                                arch=meta.get("arch", "unknown"),
-                                moe=bool(meta.get("moe")),
-                                engine="llama",
-                                estimated_mb=est_raw.get("total_vram_mb", 0),
-                                actual_mb=metrics["vram_mb"],
-                                model_key=model_key,
-                            )
+                        # Real-world VRAM calibration sample: only from a clean delta measurement
+                        # with no other engine sharing the GPU.
+                        if engine == "llama" and meta and vram_delta is not None and vram_delta > 0:
+                            others = sorted(set(others) | set(self._other_engines_running(engine)))
+                            if others:
+                                self._tune_log(f"Skipping VRAM calibration sample: {', '.join(others)} also running.")
+                            else:
+                                est_raw = self.host.estimate_vram(
+                                    meta,
+                                    ctx=int(cfg.get("ctx") or 8192),
+                                    ngl=int(cfg.get("ngl") if cfg.get("ngl") is not None else 99),
+                                    ctk=str(cfg.get("ctk") or "f16"),
+                                    ctv=str(cfg.get("ctv") or "f16"),
+                                    parallel=int(cfg.get("parallel") or 1),
+                                    preset=str(cfg.get("preset") or "auto"),
+                                    ncmoe=int(cfg.get("ncmoe") or 0),
+                                )
+                                self.store.record_vram_sample(
+                                    arch=meta.get("arch", "unknown"),
+                                    moe=bool(meta.get("moe")),
+                                    engine="llama",
+                                    estimated_mb=est_raw.get("total_vram_mb", 0),
+                                    actual_mb=metrics["vram_mb"],
+                                    model_key=model_key,
+                                )
 
                         self.store.record_trial(
                             engine=engine,
@@ -1918,43 +2126,44 @@ class OptimizerAgent:
                         self._tune_session["completed_trials"] = idx + 1
                         self._tune_session["best"] = best_trial
 
-            # Finalize: apply winner or roll back if nothing succeeded
-            with self._tune_lock:
-                cp_id = self._tune_session.get("checkpoint_id") if self._tune_session else None
-
-            if best_trial and not self._tune_cancel.is_set():
+            # Finalize: apply the winner and verify it comes up; anything else rolls back.
+            if best_trial and not self._tune_cancel.is_set() and not self._thermal_lockout:
                 self._tune_log(f"Applying winning config ({best_trial['label']}, score {best_trial['score']}).")
-                self._launch_for_trial(engine, best_trial["config"])
-                if save_preset_name:
-                    self.store.save_preset(
-                        name=save_preset_name,
-                        engine=engine,
-                        goal=goal,
-                        config=best_trial["config"],
-                        notes=f"Auto-tune winner ({best_trial['label']})",
-                        metrics=best_trial["metrics"],
-                        model_key=model_key,
-                    )
-                final_state = "done"
+                ok_w, err_w = self._launch_for_trial(engine, best_trial["config"])
+                if ok_w:
+                    if save_preset_name:
+                        self.store.save_preset(
+                            name=save_preset_name,
+                            engine=engine,
+                            goal=goal,
+                            config=best_trial["config"],
+                            notes=f"Auto-tune winner ({best_trial['label']})",
+                            metrics=best_trial["metrics"],
+                            model_key=model_key,
+                        )
+                    outcome = "done"
+                else:
+                    self._tune_log(f"Winning config failed to come up ({err_w}); rolling back to checkpoint.")
+                    with self._tune_lock:
+                        if self._tune_session and self._tune_session["id"] == session_id:
+                            self._tune_session["winner_error"] = err_w
+                    outcome = "failed"
             else:
+                outcome = "cancelled" if (self._tune_cancel.is_set() or self._thermal_lockout) else "failed"
                 self._tune_log("No successful trial (or cancelled) — restoring pre-tune checkpoint.")
-                if cp_id:
-                    try:
-                        self.restore_checkpoint(cp_id, relaunch=False)
-                    except Exception as e:
-                        self._tune_log(f"Checkpoint restore warning: {e}")
-                final_state = "cancelled" if self._tune_cancel.is_set() else "failed"
-
-            with self._tune_lock:
-                if self._tune_session and self._tune_session["id"] == session_id:
-                    self._tune_session["state"] = final_state
-                    self._tune_session["finished_ts"] = time.time()
         except Exception as e:
+            outcome = "failed"
             self._tune_log(f"Auto-tune worker crashed: {e}")
+        finally:
+            restore_res = None
+            if outcome != "done":
+                restore_res = self._tune_rollback(cp_id, engine)
             with self._tune_lock:
                 if self._tune_session and self._tune_session["id"] == session_id:
-                    self._tune_session["state"] = "failed"
+                    self._tune_session["state"] = outcome
                     self._tune_session["finished_ts"] = time.time()
+                    if restore_res is not None:
+                        self._tune_session["restore"] = restore_res
 
     def _wait_for_engine_ready(
         self,
@@ -1962,9 +2171,19 @@ class OptimizerAgent:
         launch_res: dict[str, Any] | None = None,
         timeout: float = 180.0,
         poll_interval: float = 0.5,
+        honor_cancel: bool = True,
     ) -> tuple[bool, str]:
-        """Wait until a freshly launched engine passes its health check (or exits/times out)."""
+        """Wait until a freshly launched engine passes its health check (or exits/times out).
+
+        honor_cancel=False is used by the rollback path, which runs after a cancel."""
         t0 = time.time()
+
+        class _NeverSet:
+            @staticmethod
+            def is_set() -> bool:
+                return False
+
+        cancel = self._tune_cancel if honor_cancel else _NeverSet
         lr = launch_res if isinstance(launch_res, dict) else {}
 
         if engine == "llama":
@@ -1975,7 +2194,7 @@ class OptimizerAgent:
                 return True, ""
             self._tune_log("Waiting for llama-server to finish loading model…")
             while (time.time() - t0) < timeout:
-                if self._tune_cancel.is_set():
+                if cancel.is_set():
                     return False, "cancelled while waiting for llama-server"
                 st = self.host.mgr.status() or {}
                 if st.get("ready"):
@@ -1994,7 +2213,7 @@ class OptimizerAgent:
                 return True, ""
             self._tune_log("Waiting for Avalon to become ready…")
             while (time.time() - t0) < timeout:
-                if self._tune_cancel.is_set():
+                if cancel.is_set():
                     return False, "cancelled while waiting for Avalon"
                 st = self.host.smgr.status() or {}
                 if st.get("state") == "ready":
@@ -2011,7 +2230,7 @@ class OptimizerAgent:
                 return True, ""
             self._tune_log("Waiting for Strata to become ready…")
             while (time.time() - t0) < timeout:
-                if self._tune_cancel.is_set():
+                if cancel.is_set():
                     return False, "cancelled while waiting for Strata"
                 st = self.host.strata_status(refresh=True) or {}
                 if st.get("health") == "ready":
@@ -2027,7 +2246,7 @@ class OptimizerAgent:
                 return True, ""
             self._tune_log("Waiting for Maya to become ready…")
             while (time.time() - t0) < timeout:
-                if self._tune_cancel.is_set():
+                if cancel.is_set():
                     return False, "cancelled while waiting for Maya"
                 st = self.host.maya_mgr.status(refresh=True) or {}
                 if st.get("state") == "ready":
@@ -2041,6 +2260,8 @@ class OptimizerAgent:
         return True, ""
 
     def _launch_for_trial(self, engine: str, cfg: dict[str, Any]) -> tuple[bool, str]:
+        if self._thermal_lockout:
+            return False, "thermal lockout active: launch refused"
         try:
             if engine == "llama":
                 res = self.host.mgr.start(
@@ -3589,6 +3810,17 @@ class OptimizerAgent:
     # ------------------------------------------------------------ Phase 2: Thermal Guard callbacks
     def downshift_active_engine(self) -> dict[str, Any]:
         """Create a checkpoint and downshift the currently running engine to a cooler/low_vram config."""
+        tune_stop = None
+        if self.tune_status().get("running"):
+            # A tune would keep relaunching hot trial configs; cancel it and restore configs
+            # without relaunching, then downshift whatever is running.
+            tune_stop = self.stop_tune(rollback=False, relaunch=False, join_timeout=20.0)
+        res = self._downshift_running_engine()
+        if tune_stop is not None:
+            res["tune_cancelled"] = tune_stop
+        return res
+
+    def _downshift_running_engine(self) -> dict[str, Any]:
         srv = self.host.mgr.status()
         if srv.get("running") and srv.get("model"):
             rec = self.advise(engine="llama", goal="low_vram", model=srv["model"], use_llm=False)
@@ -3641,28 +3873,67 @@ class OptimizerAgent:
         return {"ok": True, "engine": "none", "detail": "No active inference engine running to downshift"}
 
     def emergency_killswitch(self) -> dict[str, Any]:
-        """Create a safety checkpoint and stop all active inference engines."""
-        stopped = []
-        cp = self.capture_checkpoint(engine="llama", label="Pre-killswitch emergency checkpoint", reason="thermal_killswitch")
-        if self.host.mgr.status().get("running"):
-            self.host.mgr.stop()
-            stopped.append("llama")
-        if self.host.smgr.status().get("running"):
-            self.host.smgr.stop()
-            stopped.append("avalon")
-        if self.host.strata_status(refresh=False).get("running"):
+        """Stop all active inference engines, then checkpoint what was running.
+
+        Order matters: engines are stopped first (each in its own try, so one failure can't
+        skip the rest), the checkpoint comes afterwards. A thermal lockout is set so no tune,
+        apply or eval relaunches onto the hot GPU until the guard is back at level 0."""
+        self.set_thermal_lockout(True, "thermal killswitch")
+        errors: dict[str, str] = {}
+        stopped: list[str] = []
+        pre: dict[str, Any] = {}
+        tune_stop = None
+        try:
+            # signal only: don't block the emergency stop on a worker mid-benchmark
+            if self.tune_status().get("running"):
+                tune_stop = self.stop_tune(rollback=False, relaunch=False, join_timeout=0.0)
+        except Exception as e:
+            errors["tune"] = str(e)
+
+        engines: list[tuple[str, Callable[[], Any], Callable[[], Any]]] = [
+            ("llama", lambda: self.host.mgr.status(), lambda: self.host.mgr.stop()),
+            ("avalon", lambda: self.host.smgr.status(), lambda: self.host.smgr.stop()),
+            ("strata", lambda: self.host.strata_status(refresh=False), lambda: self.host.strata_stop()),
+        ]
+        if self.host.maya_mgr:
+            engines.append(("maya", lambda: self.host.maya_mgr.status(), lambda: self.host.maya_mgr.stop()))
+        for name, status_fn, stop_fn in engines:
             try:
-                self.host.strata_stop()
-                stopped.append("strata")
-            except Exception:
-                pass
-        if self.host.maya_mgr and self.host.maya_mgr.status().get("running"):
+                st = status_fn() or {}
+            except Exception as e:
+                st = None   # unknown: stop anyway, it is an emergency
+                errors[f"{name}_status"] = str(e)
+            if st is not None:
+                pre[name] = st
+                if not st.get("running"):
+                    continue
             try:
-                self.host.maya_mgr.stop()
-                stopped.append("maya")
-            except Exception:
-                pass
-        return {"ok": True, "checkpoint_id": cp["id"], "stopped": stopped}
+                stop_fn()
+                stopped.append(name)
+            except Exception as e:
+                errors[name] = str(e)
+
+        cp_id = None
+        try:
+            cp = self.capture_checkpoint(
+                engine=stopped[0] if stopped else "llama",
+                label="Pre-killswitch emergency checkpoint",
+                reason="thermal_killswitch",
+                status_override=pre,
+            )
+            cp_id = cp["id"]
+        except Exception as e:
+            errors["checkpoint"] = str(e)
+        out: dict[str, Any] = {
+            "ok": not any(k in errors for k in ("llama", "avalon", "strata", "maya")),
+            "checkpoint_id": cp_id,
+            "stopped": stopped,
+            "errors": errors,
+            "thermal_lockout": True,
+        }
+        if tune_stop is not None:
+            out["tune_cancelled"] = tune_stop
+        return out
 
     # ------------------------------------------------------------ Phase 2: Workload-Aware Router & Coding-Agent Sync
     def route_workload(
@@ -3875,6 +4146,64 @@ class OptimizerAgent:
         return out
 
     # ------------------------------------------------------------ Phase 2: Speculative Decoding Auto-Pairing
+    def _spec_prepare(self, model: str) -> dict[str, Any]:
+        """Validate, claim the shared tune session slot and checkpoint before any relaunch."""
+        self._check_lockout()
+        meta = self._find_model(model)
+        if not meta:
+            raise ValueError("No target GGUF model found for speculative decoding tuner")
+        with self._tune_lock:
+            if self._tune_session and self._tune_session.get("state") == "running":
+                raise RuntimeError("An auto-tune session is already running")
+            self._tune_cancel.clear()
+            cp = self.capture_checkpoint(
+                engine="llama",
+                label=f"Pre-speculation tune ({meta.get('name', 'model')})",
+                reason="tune_speculation",
+            )
+            self._tune_session = {
+                "id": f"spec-{uuid.uuid4().hex[:8]}",
+                "kind": "speculation",
+                "state": "running",
+                "engine": "llama",
+                "goal": "fastest",
+                "model_key": meta.get("name") or Path(meta["path"]).name,
+                "checkpoint_id": cp["id"],
+                "started_ts": time.time(),
+                "finished_ts": None,
+                "max_trials": 0,
+                "completed_trials": 0,
+                "trials": [],
+                "best": None,
+                "log": [f"Created safety checkpoint {cp['id']} before speculative decoding tune."],
+                "cancel_requested": False,
+                "result": None,
+            }
+            sess_id = self._tune_session["id"]
+        return {"meta": meta, "cp": cp, "session_id": sess_id}
+
+    def start_speculation(
+        self,
+        *,
+        model: str = "",
+        draft_candidates: list[str] | None = None,
+        apply_best: bool = True,
+    ) -> dict[str, Any]:
+        """Background variant of tune_speculation: returns at once, progress and the final
+        result (session.result) are polled via tune_status(); cancel via stop_tune()."""
+        prep = self._spec_prepare(model)
+
+        def _job() -> None:
+            try:
+                self._spec_run(prep, draft_candidates=draft_candidates, apply_best=apply_best)
+            except Exception as e:  # recorded in the session by _spec_run's finally
+                self._tune_log(f"Speculation tune ended with error: {e}")
+
+        t = threading.Thread(target=_job, daemon=True)
+        self._tune_thread = t
+        t.start()
+        return self.tune_status()
+
     def tune_speculation(
         self,
         *,
@@ -3883,128 +4212,181 @@ class OptimizerAgent:
         apply_best: bool = True,
     ) -> dict[str, Any]:
         """Benchmark baseline (no draft) vs candidate draft/MTP models; disable speculation if net tok/s drops."""
-        meta = self._find_model(model)
-        if not meta:
-            raise ValueError("No target GGUF model found for speculative decoding tuner")
+        prep = self._spec_prepare(model)
+        self._tune_thread = threading.current_thread()
+        return self._spec_run(prep, draft_candidates=draft_candidates, apply_best=apply_best)
 
-        cp = self.capture_checkpoint(
-            engine="llama",
-            label=f"Pre-speculation tune ({meta.get('name', 'model')})",
-            reason="tune_speculation",
-        )
-        base_advice = self.advise(engine="llama", goal="fastest", model=meta["path"], use_llm=False)
-        base_cfg = copy.deepcopy(base_advice["config"])
-        base_cfg["draft"] = ""
-        base_cfg["draft_max"] = 0
+    def _spec_run(
+        self,
+        prep: dict[str, Any],
+        *,
+        draft_candidates: list[str] | None = None,
+        apply_best: bool = True,
+    ) -> dict[str, Any]:
+        meta, cp, session_id = prep["meta"], prep["cp"], prep["session_id"]
+        outcome = "failed"
+        result: dict[str, Any] | None = None
+        error = ""
 
-        # Discover draft candidates: explicit -> find_draft() beside weights -> smaller same-arch models
-        discovered: list[str] = []
-        if draft_candidates:
-            discovered.extend([d for d in draft_candidates if d])
-        else:
-            side = self.host.find_draft(meta["path"])
-            if side:
-                discovered.append(side)
-            all_models = (self.host.scan_models() or {}).get("models") or []
-            target_arch = (meta.get("arch") or "").lower()
-            target_size = int(meta.get("size") or 0)
-            for m in all_models:
-                if m.get("path") == meta.get("path"):
-                    continue
-                if target_arch and (m.get("arch") or "").lower() == target_arch and int(m.get("size") or 0) <= target_size * 0.25:
-                    discovered.append(m["path"])
+        def _set_session(**kv: Any) -> None:
+            with self._tune_lock:
+                if self._tune_session and self._tune_session.get("id") == session_id:
+                    self._tune_session.update(kv)
 
-        # Deduplicate
-        uniq_drafts: list[str] = []
-        for d in discovered:
-            if d not in uniq_drafts:
-                uniq_drafts.append(d)
+        def _check_cancel() -> None:
+            if self._tune_cancel.is_set() or self._thermal_lockout:
+                raise _TuneCancelled("speculation tune cancelled")
 
-        trials: list[dict[str, Any]] = []
+        try:
+            base_advice = self.advise(engine="llama", goal="fastest", model=meta["path"], use_llm=False)
+            base_cfg = copy.deepcopy(base_advice["config"])
+            base_cfg["draft"] = ""
+            base_cfg["draft_max"] = 0
 
-        # 1. Baseline (speculation OFF)
-        ok_b, err_b = self._launch_for_trial("llama", base_cfg)
-        if not ok_b:
-            self.restore_checkpoint(cp["id"], relaunch=False)
-            raise RuntimeError(f"Baseline launch without draft failed: {err_b}")
-        b_bench = self.host.benchmark_run("standard", 96)
-        base_tps = float(b_bench.get("tok_s") or 0.0)
-        best = {
-            "label": "no-draft (baseline)",
-            "draft": "",
-            "draft_max": 0,
-            "config": base_cfg,
-            "tok_s": base_tps,
-            "ttft_ms": b_bench.get("ttft_ms", 0),
-            "speedup_pct": 0.0,
-            "ok": True,
-        }
-        trials.append(best)
+            # Discover draft candidates: explicit -> find_draft() beside weights -> smaller same-arch models
+            discovered: list[str] = []
+            if draft_candidates:
+                discovered.extend([d for d in draft_candidates if d])
+            else:
+                side = self.host.find_draft(meta["path"])
+                if side:
+                    discovered.append(side)
+                all_models = (self.host.scan_models() or {}).get("models") or []
+                target_arch = (meta.get("arch") or "").lower()
+                target_size = int(meta.get("size") or 0)
+                for m in all_models:
+                    if m.get("path") == meta.get("path"):
+                        continue
+                    if target_arch and (m.get("arch") or "").lower() == target_arch and int(m.get("size") or 0) <= target_size * 0.25:
+                        discovered.append(m["path"])
 
-        # 2. Evaluate each draft candidate with draft_max in (8, 16)
-        for dp in uniq_drafts[:3]:
-            for dmax in (8, 16):
-                cand_cfg = copy.deepcopy(base_cfg)
-                cand_cfg["draft"] = dp
-                cand_cfg["draft_max"] = dmax
-                ok_c, err_c = self._launch_for_trial("llama", cand_cfg)
-                if not ok_c:
-                    trials.append({
+            # Deduplicate
+            uniq_drafts: list[str] = []
+            for d in discovered:
+                if d not in uniq_drafts:
+                    uniq_drafts.append(d)
+            _set_session(max_trials=1 + 2 * len(uniq_drafts[:3]))
+
+            trials: list[dict[str, Any]] = []
+
+            # 1. Baseline (speculation OFF)
+            _check_cancel()
+            self._tune_log("Speculation trial: baseline (no draft)…")
+            ok_b, err_b = self._launch_for_trial("llama", base_cfg)
+            if not ok_b:
+                raise RuntimeError(f"Baseline launch without draft failed: {err_b}")
+            b_bench = self._bench("llama", "standard", 96, runs=3, warmup=True)
+            base_tps = float(b_bench.get("tok_s") or 0.0)
+            best = {
+                "label": "no-draft (baseline)",
+                "draft": "",
+                "draft_max": 0,
+                "config": base_cfg,
+                "tok_s": base_tps,
+                "ttft_ms": b_bench.get("ttft_ms", 0),
+                "speedup_pct": 0.0,
+                "ok": True,
+            }
+            trials.append(best)
+            _set_session(trials=list(trials), completed_trials=len(trials), best=best)
+
+            # 2. Evaluate each draft candidate with draft_max in (8, 16)
+            for dp in uniq_drafts[:3]:
+                for dmax in (8, 16):
+                    _check_cancel()
+                    cand_cfg = copy.deepcopy(base_cfg)
+                    cand_cfg["draft"] = dp
+                    cand_cfg["draft_max"] = dmax
+                    self._tune_log(f"Speculation trial: {Path(dp).name} (max={dmax})…")
+                    ok_c, err_c = self._launch_for_trial("llama", cand_cfg)
+                    if not ok_c:
+                        trials.append({
+                            "label": f"{Path(dp).name} (max={dmax})",
+                            "draft": dp,
+                            "draft_max": dmax,
+                            "ok": False,
+                            "error": err_c,
+                        })
+                        _set_session(trials=list(trials), completed_trials=len(trials))
+                        continue
+                    c_bench = self._bench("llama", "standard", 96, runs=3, warmup=True)
+                    c_tps = float(c_bench.get("tok_s") or 0.0)
+                    speedup = round(((c_tps - base_tps) / max(0.1, base_tps)) * 100.0, 1)
+                    rec = {
                         "label": f"{Path(dp).name} (max={dmax})",
                         "draft": dp,
                         "draft_max": dmax,
-                        "ok": False,
-                        "error": err_c,
-                    })
-                    continue
-                c_bench = self.host.benchmark_run("standard", 96)
-                c_tps = float(c_bench.get("tok_s") or 0.0)
-                speedup = round(((c_tps - base_tps) / max(0.1, base_tps)) * 100.0, 1)
-                rec = {
-                    "label": f"{Path(dp).name} (max={dmax})",
-                    "draft": dp,
-                    "draft_max": dmax,
-                    "config": cand_cfg,
-                    "tok_s": c_tps,
-                    "ttft_ms": c_bench.get("ttft_ms", 0),
-                    "speedup_pct": speedup,
-                    "ok": True,
-                }
-                trials.append(rec)
-                if c_tps > best["tok_s"] * 1.02:  # require >=2% real speedup over baseline/previous
-                    best = rec
+                        "config": cand_cfg,
+                        "tok_s": c_tps,
+                        "ttft_ms": c_bench.get("ttft_ms", 0),
+                        "speedup_pct": speedup,
+                        "ok": True,
+                    }
+                    trials.append(rec)
+                    if c_tps > best["tok_s"] * 1.02:  # require >=2% real speedup over baseline/previous
+                        best = rec
+                    _set_session(trials=list(trials), completed_trials=len(trials), best=best)
 
-        speculation_enabled = bool(best.get("draft"))
-        verdict = (
-            f"Enabled speculative decoding with {Path(best['draft']).name} (--spec-draft-n-max {best['draft_max']}): "
-            f"+{best['speedup_pct']}% net speedup ({base_tps} -> {best['tok_s']} tok/s)."
-            if speculation_enabled
-            else f"Kept speculative decoding OFF (baseline {base_tps} tok/s beat all draft candidates)."
-        )
-
-        if apply_best:
-            self._launch_for_trial("llama", best["config"])
-            self.store.record_trial(
-                engine="llama",
-                model_key=meta.get("name") or Path(meta["path"]).name,
-                goal="fastest",
-                config=best["config"],
-                metrics={"tok_s": best["tok_s"], "ttft_ms": best["ttft_ms"]},
-                score=score_trial("fastest", {"tok_s": best["tok_s"], "ttft_ms": best["ttft_ms"]}, best["config"]),
-                ok=True,
-                notes=verdict,
+            speculation_enabled = bool(best.get("draft"))
+            verdict = (
+                f"Enabled speculative decoding with {Path(best['draft']).name} (--spec-draft-n-max {best['draft_max']}): "
+                f"+{best['speedup_pct']}% net speedup ({base_tps} -> {best['tok_s']} tok/s)."
+                if speculation_enabled
+                else f"Kept speculative decoding OFF (baseline {base_tps} tok/s beat all draft candidates)."
             )
 
-        return {
-            "ok": True,
-            "checkpoint_id": cp["id"],
-            "model": meta.get("name"),
-            "drafts_tested": len(uniq_drafts[:3]),
-            "speculation_enabled": speculation_enabled,
-            "verdict": verdict,
-            "winner": best,
-            "trials": trials,
-        }
+            if apply_best:
+                _check_cancel()
+                ok_w, err_w = self._launch_for_trial("llama", best["config"])
+                if not ok_w:
+                    raise RuntimeError(f"Applying the winning configuration failed: {err_w}")
+                self.store.record_trial(
+                    engine="llama",
+                    model_key=meta.get("name") or Path(meta["path"]).name,
+                    goal="fastest",
+                    config=best["config"],
+                    metrics={"tok_s": best["tok_s"], "ttft_ms": best["ttft_ms"]},
+                    score=score_trial("fastest", {"tok_s": best["tok_s"], "ttft_ms": best["ttft_ms"]}, best["config"]),
+                    ok=True,
+                    notes=verdict,
+                )
+
+            outcome = "done"
+            result = {
+                "ok": True,
+                "checkpoint_id": cp["id"],
+                "model": meta.get("name"),
+                "drafts_tested": len(uniq_drafts[:3]),
+                "speculation_enabled": speculation_enabled,
+                "verdict": verdict,
+                "winner": best,
+                "trials": trials,
+            }
+            return result
+        except _TuneCancelled as e:
+            outcome = "cancelled"
+            error = str(e)
+            raise RuntimeError(error) from None
+        except Exception as e:
+            outcome = "failed"
+            error = str(e)
+            self._tune_log(f"Speculation tune failed: {e}")
+            raise
+        finally:
+            restore_res = None
+            # Roll back on failure/cancel, and also when the caller did not want the winner
+            # applied (otherwise the last trial config would be left running).
+            if outcome != "done" or not apply_best:
+                restore_res = self._tune_rollback(cp["id"], "llama")
+            if result is not None:
+                result["restore"] = restore_res
+            _set_session(
+                state=outcome,
+                finished_ts=time.time(),
+                restore=restore_res,
+                result=result,
+                error=error,
+            )
 
     # ------------------------------------------------------------ Phase 2: Hardware-Aware HF Model/Quant Recommender
     def recommend_hf(
