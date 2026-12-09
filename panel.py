@@ -2019,6 +2019,9 @@ class AvalonManager:
 
     @_engine_locked
     def start(self, profile: str, tune: dict | None = None):
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
         p = AVALON_PROFILES.get(profile)
         if not p:
             raise HTTPException(400, f"unknown avalon profile: {profile}")
@@ -2648,6 +2651,9 @@ class MayaMgr:
 
     @_engine_locked
     def start(self, config_ref: str) -> dict:
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
         found = self._find_config(config_ref)
         if not found:
             raise HTTPException(404, f"Maya config not found: {config_ref}")
@@ -5023,6 +5029,9 @@ def api_strata_launch(b: StrataLaunchBody):
 def _strata_launch(b: StrataLaunchBody):
     if not strata_bin():
         raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
+    opt = globals().get("OPT_AGENT")
+    if not b.plan and opt is not None and getattr(opt, "thermal_lockout", False):
+        raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
     busy = None if b.plan else _gpu_busy("strata")
     if busy:
         raise HTTPException(409, f"Stop {busy} first — Strata needs its GPU VRAM.")
