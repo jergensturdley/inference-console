@@ -5,6 +5,7 @@ Single-file FastAPI app. Dependencies: fastapi, uvicorn, httpx.
 Config: ~/.config/inference-console/config.json (created with defaults on first run).
 """
 import json, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, tarfile, threading, time, uuid, zipfile, platform
+import shlex
 from collections import deque
 from pathlib import Path
 
@@ -1117,7 +1118,7 @@ class ServerManager:
         mmeta.setdefault("recents", {})[model] = time.time()
         _write_json(MODEL_META_PATH, mmeta)
 
-        cmd_str = " ".join(args)
+        cmd_str = shlex.join(args)
         self.log("starting: " + cmd_str)
         try:
             self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1490,7 +1491,7 @@ class AvalonManager:
             CFG.setdefault("avalon_tune", {})[profile] = tune
             _save_config_secure()
         args = self.build_args(profile, tune, target=tgt)
-        cmd_str = " ".join(args)
+        cmd_str = shlex.join(args)
         self.log(f"starting profile {profile}{' [lan]' if CFG.get('avalon_lan') else ''}: {cmd_str}")
         self.proc = subprocess.Popen(
             args,
@@ -2101,7 +2102,7 @@ class MayaMgr:
         if not Path(argv[1]).exists():
             raise HTTPException(503, f"Maya launcher not found: {argv[1]}")
 
-        cmd_str = _redact_cmd(" ".join(argv))
+        cmd_str = _redact_cmd(shlex.join(argv))
         self.log(f"starting maya {pub['model_name']} ({pub['id']}) on :{pub['port']}: {cmd_str}")
         MAYA_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         log_fh = open(MAYA_LOG_PATH, "a", encoding="utf-8", errors="replace")
@@ -2655,11 +2656,20 @@ def _sudo_ok(pw: str) -> bool:
 class LoginBody(BaseModel):
     password: str
 
+def _safe_next(n) -> str:
+    """Only same-origin relative paths survive a ?next= round trip: no scheme, no host,
+    no protocol-relative `//` or `/\\` tricks, no control characters."""
+    n = str(n or "")
+    if (not n.startswith("/") or n.startswith("//") or n.startswith("/\\")
+            or any(ord(c) < 32 for c in n) or n.startswith("/login")):
+        return "/"
+    return n
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     tok = request.cookies.get(SESSION_COOKIE)
     if tok and _sessions.get(tok, 0) > time.time():
-        return RedirectResponse("/", status_code=302)
+        return RedirectResponse(_safe_next(request.query_params.get("next")), status_code=302)
     return HTMLResponse(content=LOGIN_HTML, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/login")
@@ -2699,7 +2709,11 @@ async def _auth_gate(request: Request, call_next):
         return await call_next(request)
     if request.url.path.startswith("/api/"):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
-    return RedirectResponse("/login", status_code=302)
+    nxt = _safe_next(request.url.path + (("?" + request.url.query) if request.url.query else ""))
+    if nxt == "/":
+        return RedirectResponse("/login", status_code=302)
+    from urllib.parse import quote
+    return RedirectResponse("/login?next=" + quote(nxt, safe=""), status_code=302)
 
 
 @app.get("/api/chats")
@@ -3170,7 +3184,7 @@ def api_model_fit(b: FitQueryBody):
             ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
             jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830),
         )
-        cmd = " ".join(args)
+        cmd = _redact_cmd(shlex.join(args))
     except HTTPException as e:
         cmd = f"# {e.detail}"
     return {"fit": fit, "cmd": cmd}
@@ -3196,7 +3210,7 @@ def api_model_optimize(b: OptimizeBody):
             ncmoe=rec["ncmoe"], draft=rec.get("draft", ""), draft_max=rec.get("draft_max", 16),
             jinja=rec.get("jinja", "on"), port=int(CFG.get("port_base", 8830) or 8830),
         )
-        rec["cmd"] = " ".join(args)
+        rec["cmd"] = _redact_cmd(shlex.join(args))
     except Exception:
         rec["cmd"] = ""
     rec["recommended"] = dict(rec)
@@ -3206,13 +3220,28 @@ def api_model_optimize(b: OptimizeBody):
 def api_vitals():
     return vitals()
 
+_STATUS_CACHE = {"ts": 0.0, "st": None}
+_STATUS_CACHE_LOCK = threading.Lock()
+
+def _cached_mgr_status(ttl: float = 1.0) -> dict:
+    """MGR.status() probes the child's /health; the UI polls status and telemetry in the
+    same tick, so telemetry reuses a result younger than `ttl` seconds. ttl=0 refreshes."""
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        if ttl > 0 and _STATUS_CACHE["st"] is not None and now - _STATUS_CACHE["ts"] < ttl:
+            return dict(_STATUS_CACHE["st"])
+    st = MGR.status()
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.update(ts=now, st=dict(st))
+    return st
+
 @app.get("/api/server/status")
 def api_status():
-    return MGR.status()
+    return _cached_mgr_status(ttl=0)
 
 @app.get("/api/server/telemetry")
 def api_telemetry():
-    st = MGR.status()
+    st = _cached_mgr_status()
     if st.get("running") and st.get("ready") and st.get("port") != AVALON_PORT:
         tel = MGR.telemetry(st["port"])
         tel["source"] = "panel"
@@ -3409,7 +3438,7 @@ def api_avalon_profiles():
         defs = dict(p.get("defaults", {}))
         if key in saved_all and isinstance(saved_all[key], dict):
             defs.update(saved_all[key])
-        cmd_str = " ".join(SMGR.build_args(key))
+        cmd_str = shlex.join(SMGR.build_args(key))
         out.append({
             "key": key, "label": p["label"],
             "desc": p["desc"].replace("125B MoE IQ3KS", tgt_label),
@@ -3477,7 +3506,7 @@ def api_avalon_tune(b: AvalonTuneBody):
         if k in ("ctx", "parallel", "n_cmoe", "threads") and val == 0:
             continue
         tune_dict[k] = val
-    cmd_str = " ".join(SMGR.build_args(b.profile, tune_dict))
+    cmd_str = shlex.join(SMGR.build_args(b.profile, tune_dict))
     if not b.preview:
         CFG.setdefault("avalon_tune", {})[b.profile] = tune_dict
         _save_config_secure()
@@ -3514,7 +3543,7 @@ def api_avalon_snapshot_save(b: AvalonSnapBody):
     if prof not in AVALON_PROFILES:
         raise HTTPException(400, f"unknown avalon profile: {prof}")
     tune = b.tune if b.tune is not None else (CFG.get("avalon_tune") or {}).get(prof)
-    cmd_str = " ".join(SMGR.build_args(prof, tune))
+    cmd_str = shlex.join(SMGR.build_args(prof, tune))
     snap = {"id": uuid.uuid4().hex[:8], "name": (b.name or "").strip()[:80] or f"{prof} snapshot",
             "profile": prof, "tune": tune, "created": int(time.time()),
             "cmd": _redact_cmd(cmd_str)}
@@ -4119,7 +4148,7 @@ def api_strata_launch(b: StrataLaunchBody):
     # A plan is read-only, so it is worth the long timeout; a real launch downloads and
     # loads a model and must not be cut off mid-download by a short client-side wait.
     r = _strata_run(args, timeout=60 if b.plan else 900)
-    cmd = _redact_cmd(" ".join(["strata"] + args))
+    cmd = _redact_cmd(shlex.join(["strata"] + args))
     if b.plan:
         return {"plan": True, "cmd": cmd, "json": r["json"],
                 "raw": r["stdout"] or r["stderr"] or "", "ok": r["ok"], "error": r["error"]}
