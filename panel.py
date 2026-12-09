@@ -7581,6 +7581,9 @@ html.no-native-switch input[type="checkbox"][switch]:disabled { opacity: 0.5; cu
 .tag.pill-tag { border-radius: var(--r-full); padding: 0.25rem 0.6875rem; }
 
 .kvs { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+/* long paths (setup bin/src, disk list) wrap instead of widening the page on phones */
+.kvs > .tag { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#set-disks { overflow-wrap: anywhere; }
 .stat {
   font-family: var(--font-mono); font-size: 1.625rem; font-weight: 600;
   letter-spacing: -0.025em; font-variant-numeric: tabular-nums; line-height: 1.2;
