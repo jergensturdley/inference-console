@@ -252,7 +252,18 @@ needs its own toolchain on the box; a missing one fails that task's setup step.
 ## Layout
 
 ```
-panel.py                          the app (API, auth, serving)
+panel.py                          entry point: loads the package, wires the app, compatibility facade
+inference_console/config.py       paths, ports, default config, config load/save, atomic JSON writes
+inference_console/procs.py        pid identity and reaping, engine lock, engine logs, LAN address
+inference_console/library.py      llama-server capabilities, GGUF metadata, model scan, VRAM fit
+inference_console/hardware.py     vitals (GPU, CPU, memory) and the shared GPU-busy check
+inference_console/auth.py         sessions, login limiter, sudo/PAM check, CSRF guard, auth gate
+inference_console/pages.py        login and index pages, /static assets
+inference_console/routing.py      RouteTable: route decorators replayed on the app in order
+inference_console/engines/        llama.py (ServerManager, MGR), avalon.py (SMGR), maya.py (MAYA),
+                                  strata.py (Strata CLI), targets.py (which engine serves chat)
+inference_console/routes/         API routes per area: llama, avalon, strata, maya, models, hf,
+                                  chats, bench, eval, agent, coding_agents, system (settings, setup)
 web/index.html, web/login.html    page shells ({{asset:NAME}} links to web/static)
 web/static/                       app.css, app.js, login.css, login.js
 optimizer_agent.py                hybrid engine-config optimization agent
@@ -277,12 +288,20 @@ tests/test_optimizer_agent.py     advisor, auto-tune, memory, provider presets
 tests/test_eval_bench.py          eval registry, break/verify, edit protocol, guards
 tests/test_panel_eval_api.py      eval HTTP surface incl. the threaded run
 tests/test_web_assets.py          web/ assets: node --check, /static serving, cache headers
+tests/test_package_facade.py      panel.py facade: one namespace, patch forwarding, flat routes
 ~/.config/inference-console/      config.json
 ~/.local/share/inference-console/ runtime state (logs, benchmarks, chats, agent/, evals/, sessions.json)
 ```
 
-panel.py reads `web/` from its own directory, not the working directory, so a
-deploy must copy the whole tree (`git archive` or `git clone`), not panel.py alone.
+panel.py reads `web/` and imports `inference_console/` from its own directory, not the
+working directory, so a deploy must copy the whole tree (`git archive` or `git clone`), not
+panel.py alone. `python panel.py` stays the way to run it.
+
+panel.py imports the package modules in the original file order and re-exports every
+module global, so `panel.X` still works for tests and for lastgood.py, hf_rank.py and
+proxy.py, which read the panel module at call time. Setting `panel.X` (monkeypatch) also
+rebinds X in every package module holding the same object, so the code keeps the
+single-namespace behaviour it was written for. tests/test_package_facade.py pins this.
 
 ## Tests
 
