@@ -30,6 +30,8 @@ Grading rule, and the only rule: every verifier command exits 0.
 """
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -78,13 +80,53 @@ class EvalError(RuntimeError):
     pass
 
 
+# Files the model may never write no matter what the task lists: verifier config,
+# interpreter start-up hooks, and the environments the verifier runs in. A model that
+# can edit conftest.py or a .pth file can make any test suite pass.
+PROTECTED_DIRS = (".git/", ".venv/", "venv/", "node_modules/")
+PROTECTED_NAMES = frozenset({
+    "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "package.json",
+    "sitecustomize.py", "usercustomize.py", ".git", "noxfile.py",
+})
+PROTECTED_GLOBS = ("*.pth", "*.config.js", "*.config.ts", "*.config.mjs", "*.config.cjs",
+                   "jest.config*", "vitest.config*", "vitest.workspace*", "jest.setup*",
+                   "vitest.setup*")
+
+
+def _norm(rel: str) -> str:
+    """Case- and separator-insensitive form of a repo-relative path.
+
+    APFS (and NTFS) are case-insensitive by default, so TESTS/x.py is tests/x.py on
+    disk; comparing anything but the folded form lets the model walk around the guard.
+    """
+    rel = os.path.normcase(str(rel)).replace(os.sep, "/").replace("\\", "/").casefold()
+    while rel.startswith("./"):
+        rel = rel.removeprefix("./")
+    return rel
+
+
 def _is_test_path(rel: str, patterns) -> bool:
-    rel = rel.replace(os.sep, "/").lstrip("./")
-    for p in patterns or DEFAULT_TEST_PATHS:
+    """True when rel is a test, fixture, or verifier-config path.
+
+    The task's test_paths ADD to DEFAULT_TEST_PATHS and the protected config set;
+    they never replace them.
+    """
+    rel = _norm(rel)
+    if not rel or rel == ".":
+        return False
+    parts = rel.split("/")
+    name = parts[-1]
+    if name in PROTECTED_NAMES or any(fnmatch.fnmatchcase(name, g) for g in PROTECTED_GLOBS):
+        return True
+    for p in (*DEFAULT_TEST_PATHS, *PROTECTED_DIRS, *(patterns or ())):
+        p = _norm(p)
+        if not p:
+            continue
         if p.endswith("/"):
-            if rel.startswith(p) or f"/{p}" in rel:
+            if rel.startswith(p) or f"/{p}" in f"/{rel}" or rel == p.rstrip("/"):
                 return True
-        elif rel.endswith(p) or Path(rel).match(p):
+        elif rel == p or rel.endswith(f"/{p}") or rel.startswith(f"{p}/") \
+                or fnmatch.fnmatchcase(rel, p) or fnmatch.fnmatchcase(name, p):
             return True
     return False
 
@@ -260,6 +302,41 @@ class EvalBench:
                 return {"ok": False, "runs": outs}
         return {"ok": bool(outs), "runs": outs}
 
+    # ---------------------------------------------------------------- tamper check
+    _HASH_SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+
+    def _protected_hashes(self, task: dict, repo: Path) -> dict:
+        """sha256 of every protected file (tests, fixtures, verifier config).
+
+        Taken after prepare() and compared before each verify: whatever route a write
+        took, a changed test means the run is graded as tampered, not as a pass. The
+        environment dirs are skipped (large; the write guard already refuses them).
+        """
+        root = repo.resolve()
+        sub = (task.get("subdir") or "").strip()
+        base = (root / sub).resolve() if sub else root
+        pats = task.get("test_paths")
+        out = {}
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in self._HASH_SKIP]
+            for f in filenames:
+                p = Path(dirpath) / f
+                rel = os.path.relpath(p, root)
+                hit = _is_test_path(rel, pats)
+                if not hit and base != root and base in p.parents:
+                    hit = _is_test_path(os.path.relpath(p, base), pats)
+                if not hit:
+                    continue
+                try:
+                    out[rel.replace(os.sep, "/")] = hashlib.sha256(p.read_bytes()).hexdigest()
+                except OSError:
+                    out[rel.replace(os.sep, "/")] = "unreadable"
+        return out
+
+    def _tampered(self, task: dict, repo: Path, before: dict) -> list[str]:
+        after = self._protected_hashes(task, repo)
+        return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+
     # ---------------------------------------------------------------- the loop
     def _brief(self, task: dict, repo: Path, check: dict) -> str:
         sub = task.get("subdir") or ""
@@ -283,68 +360,93 @@ class EvalBench:
             "rewritten file(s) in <<<FILE path>>> … <<<END>>> blocks."
         )
 
+    def _target(self, repo: Path, task: dict, rel: str, write: bool = True) -> tuple[Path, str]:
+        """Resolve a model-supplied path. Returns (absolute target, display rel).
+
+        Paths are relative to the task's subdir (that is the tree the model was shown);
+        the escape check is against the repository root so ../ inside the repo is fine.
+        """
+        rel = (rel or "").strip()
+        if not rel:
+            raise EvalError("empty path")
+        root = repo.resolve()
+        sub = (task.get("subdir") or "").strip()
+        base = (root / sub).resolve() if sub else root
+        target = (base / rel).resolve()
+        if target == root or target == base:
+            raise EvalError(f"{rel} is a directory, not a file")
+        if root not in target.parents:
+            raise EvalError(f"{rel} escapes the repository")
+        if write:
+            from_root = os.path.relpath(target, root)
+            protected = _is_test_path(from_root, task.get("test_paths"))
+            if not protected and base != root and base in target.parents:
+                protected = _is_test_path(os.path.relpath(target, base), task.get("test_paths"))
+            if protected:
+                raise EvalError(f"{rel} is a test path and may not be modified")
+        return target, rel
+
     def _apply_writes(self, repo: Path, task: dict, text: str) -> tuple[list[str], str]:
         """Apply FILE rewrites and EDIT (search/replace) blocks.
 
         Refuses anything outside the repo or inside the tests. An EDIT whose OLD block
-        matches zero or several places is rejected rather than guessed at.
+        matches zero or several places is rejected rather than guessed at. Every block
+        is judged on its own: one bad path never aborts the rest of the turn.
         """
         written, rejected = [], []
         root = repo.resolve()
 
-        def target_for(rel: str) -> Path:
-            rel = rel.strip()
-            target = (root / rel).resolve()
-            if target != root and root not in target.parents:
-                raise EvalError(f"{rel} escapes the repository")
-            if _is_test_path(os.path.relpath(target, root), task.get("test_paths")):
-                raise EvalError(f"{rel} is a test path and may not be modified")
-            return target
-
         for rel, body in FILE_BLOCK.findall(text):
             try:
-                target = target_for(rel)
+                target, rel = self._target(repo, task, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(body.rstrip("\n") + "\n")
                 _purge_pycache(target, root)
-                written.append(rel.strip())
+                written.append(rel)
             except EvalError as e:
                 rejected.append(str(e))
+            except (OSError, UnicodeError) as e:
+                rejected.append(f"{rel.strip()}: {type(e).__name__}: {e}")
 
         for rel, body in EDIT_BLOCK.findall(text):
             try:
-                target = target_for(rel)
+                target, rel = self._target(repo, task, rel)
                 if not target.is_file():
-                    raise EvalError(f"{rel.strip()} does not exist")
+                    raise EvalError(f"{rel} does not exist")
                 parts = EDIT_SPLIT.search(body)
                 if not parts:
-                    raise EvalError(f"{rel.strip()}: malformed EDIT (need OLD/=======/NEW)")
+                    raise EvalError(f"{rel}: malformed EDIT (need OLD/=======/NEW)")
                 old, new = parts.group(1), parts.group(2)
                 src = target.read_text()
                 hits = src.count(old)
                 if hits != 1:
-                    raise EvalError(f"{rel.strip()}: OLD block matched {hits} times, need exactly 1")
+                    raise EvalError(f"{rel}: OLD block matched {hits} times, need exactly 1")
                 target.write_text(src.replace(old, new, 1))
                 _purge_pycache(target, root)
-                written.append(rel.strip())
+                written.append(rel)
             except EvalError as e:
                 rejected.append(str(e))
+            except (OSError, UnicodeError) as e:
+                rejected.append(f"{rel.strip()}: {type(e).__name__}: {e}")
         return written, "; ".join(rejected)
 
-    def _read_requested(self, repo: Path, text: str) -> str:
-        root = repo.resolve()
+    def _read_requested(self, repo: Path, text: str, task: dict | None = None) -> str:
         chunks = []
         for rel in READ_DIRECTIVE.findall(text)[:MAX_READ_PER_TURN]:
             rel = rel.strip()
-            target = (root / rel).resolve()
-            if root not in target.parents and target != root:
-                chunks.append(f"<<<{rel}>>>\n(outside the repository)")
-                continue
-            if not target.is_file():
-                chunks.append(f"<<<{rel}>>>\n(no such file)")
-                continue
-            body = target.read_text(errors="replace")[:MAX_FILE_CHARS]
-            chunks.append(f"<<<{rel}>>>\n{body}\n<<<END>>>")
+            try:
+                target, rel = self._target(repo, task or {}, rel, write=False)
+                if not target.is_file():
+                    chunks.append(f"<<<{rel}>>>\n(no such file)")
+                    continue
+                body = target.read_text(errors="replace")[:MAX_FILE_CHARS]
+                chunks.append(f"<<<{rel}>>>\n{body}\n<<<END>>>")
+            except EvalError as e:
+                msg = str(e)
+                chunks.append(f"<<<{rel}>>>\n(outside the repository)" if "escapes" in msg
+                              else f"<<<{rel}>>>\n({msg})")
+            except (OSError, UnicodeError) as e:
+                chunks.append(f"<<<{rel}>>>\n(unreadable: {type(e).__name__})")
         return "\n\n".join(chunks)
 
     def run(self, task_id: str, model: str = "", max_tokens: int = 4096) -> dict:
@@ -362,6 +464,7 @@ class EvalBench:
             task = self.task(task_id)
             self._note(f"preparing {task_id}")
             repo = self.prepare(task)
+            guarded = self._protected_hashes(task, repo)
             self._progress["stage"] = "baseline"
             check = self.verify(task, repo)
             row["baseline_failed"] = not check["ok"]
@@ -385,7 +488,7 @@ class EvalBench:
                 reads = READ_DIRECTIVE.findall(reply)
                 if reads and not (FILE_BLOCK.search(reply) or EDIT_BLOCK.search(reply)):
                     msgs.append({"role": "assistant", "content": reply})
-                    msgs.append({"role": "user", "content": self._read_requested(repo, reply)})
+                    msgs.append({"role": "user", "content": self._read_requested(repo, reply, task)})
                     continue
                 written, rejected = self._apply_writes(repo, task, reply)
                 if rejected:
@@ -394,8 +497,14 @@ class EvalBench:
                 if written:
                     self._note(f"wrote {', '.join(written)}")
                 msgs.append({"role": "assistant", "content": reply})
-                check = self.verify(task, repo)
                 row["turns"] = turn
+                changed = self._tampered(task, repo, guarded)
+                if changed:
+                    row["tampered"] = True
+                    row["error"] = "protected files changed: " + ", ".join(changed[:20])
+                    self._note(f"tamper: {row['error']}")
+                    break
+                check = self.verify(task, repo)
                 if check["ok"]:
                     row["passed"] = True
                     self._note(f"PASS after {turn} turn(s)")
