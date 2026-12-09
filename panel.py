@@ -54,6 +54,10 @@ DEFAULT_CONFIG = {
     "agent_llm_headers": "",
     "agent_llm_fallback_local": True,
     "thermal_guard": {},         # graduated GPU thermal & VRAM pressure guard settings
+    # Private coding eval (eval_bench.py): real repo tasks graded by their own test command.
+    "eval_tasks": "",            # manifest path; empty = ~/.local/share/inference-console/evals/tasks.json
+    "eval_max_turns": 4,         # fix attempts per task before the run is scored a fail
+    "eval_verifier_timeout": 900,
     # Project Maya (~/project-maya). Empty means use MAYA_DIR / MAYA_ROCM_PATH defaults.
     "maya_dir": "",
     "maya_rocm_path": "",
@@ -5122,6 +5126,78 @@ THERMAL_GUARD = ThermalGuard(
 if (CFG.get("thermal_guard") or {}).get("enabled"):
     THERMAL_GUARD.start_loop()
 
+# ---------------------------------------------------------------- private coding eval
+from eval_bench import EvalBench, EvalError      # noqa: E402  (needs _chat_target defined)
+
+def _eval_chat(messages, max_tokens=4096):
+    """One non-streaming completion from whichever engine is serving.
+
+    The eval loop needs whole replies (file blocks), not token deltas, and it wants the
+    engine's real refusal/truncation behaviour rather than a stream that silently ends.
+    """
+    tgt = _chat_target()
+    if not tgt:
+        raise HTTPException(409, "No server ready — load a model or start an engine first")
+    port, key = tgt
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    MGR.touch()
+    with httpx.Client(timeout=httpx.Timeout(60.0, read=1800.0)) as c:
+        r = c.post(f"http://127.0.0.1:{port}/v1/chat/completions", headers=headers,
+                   json={"messages": messages, "max_tokens": int(max_tokens),
+                         "temperature": 0.2, "stream": False})
+        r.raise_for_status()
+        j = r.json()
+    return ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+EVAL = EvalBench(
+    tasks_path=Path(CFG.get("eval_tasks") or (APP_DIR / "evals/tasks.json")),
+    work_dir=APP_DIR / "evals/work",
+    results_path=APP_DIR / "evals/results.json",
+    chat=_eval_chat,
+    max_turns=int(CFG.get("eval_max_turns") or 4),
+    verifier_timeout=int(CFG.get("eval_verifier_timeout") or 900),
+    log=lambda m: MGR.logbuf.append(f"[eval] {m}"),
+)
+
+@app.get("/api/eval/tasks")
+def api_eval_tasks():
+    try:
+        tasks = EVAL.tasks()
+    except EvalError as e:
+        raise HTTPException(400, str(e))
+    return {"tasks": tasks, "results": EVAL.results()[:50], "progress": EVAL.progress(),
+            "manifest": str(EVAL.tasks_path)}
+
+class EvalRunBody(BaseModel):
+    task_id: str
+    max_tokens: int = 4096
+
+@app.post("/api/eval/run")
+def api_eval_run(b: EvalRunBody):
+    if EVAL.progress().get("running"):
+        raise HTTPException(409, "an eval run is already in progress")
+    if b.task_id not in {t["id"] for t in EVAL.tasks()}:
+        raise HTTPException(404, f"unknown task: {b.task_id}")
+    if not _chat_target():
+        raise HTTPException(409, "No server ready — load a model or start an engine first")
+    cur = _current_llm()
+    model = cur[0] if cur else "model"
+    threading.Thread(target=EVAL.run, args=(b.task_id, model, b.max_tokens), daemon=True).start()
+    return {"started": True, "task": b.task_id, "model": model}
+
+@app.get("/api/eval/status")
+def api_eval_status():
+    return EVAL.progress()
+
+@app.get("/api/eval/results")
+def api_eval_results():
+    return EVAL.results()
+
+@app.delete("/api/eval/results")
+def api_eval_results_clear():
+    EVAL.clear_results()
+    return {"cleared": True}
+
 class AgentAdviseBody(BaseModel):
     engine: str = "llama"
     goal: str = "balanced"
@@ -6724,6 +6800,21 @@ kbd {
   </div>
 
   <div class="card">
+    <div class="hd">
+      <h2>Private coding eval &amp; pass rate</h2>
+      <div class="meta">
+        <select id="evaltask" aria-label="Eval task"></select>
+        <button class="btn primary sm" id="evalrun">Run task</button>
+        <button class="btn xs danger" id="evalclear" title="Clear saved eval results">Clear</button>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">Real tasks taken from your own repos, graded by their own test command — no judge model.
+      The active model gets the failing verifier output, asks for files to read, and rewrites them; tests are read-only.</p>
+    <div id="evalstatus" class="hint" style="margin-bottom:8px"></div>
+    <div id="evaltable"></div>
+  </div>
+
+  <div class="card">
     <div class="hd"><h2>Server log</h2><span class="tag mut" id="logn"></span></div>
     <div class="logbar">
       <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -7899,7 +7990,7 @@ function setTab(t){
   $('#viewtitle').textContent=TAB_TITLES[t]||t;
   $$('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
   $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
-  if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();}
+  if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
   if(t==='strata'){loadStrata();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
   if(t==='avalon'){loadAvalon(true);loadAvalonAccess();}
   if(t==='maya'){loadMaya();refreshMayaLog();}
@@ -8489,6 +8580,78 @@ $('#benchrun').addEventListener('click',async()=>{
 $('#benchclear').addEventListener('click',async()=>{
   if(!await confirmDlg('Clear benchmarks','Remove all saved benchmark results?','Clear',true))return;
   try{await api('/api/benchmarks',{method:'DELETE'});loadBenchmarks();loadModels();toast('Benchmark history cleared','ok')}
+  catch(e){toast('Failed: '+e.message,'err')}
+});
+
+/* ============================== private coding eval ============================== */
+let EVALPOLL=null;
+function paintEvalStatus(p){
+  if(!p)return;
+  const lines=(p.lines||[]).slice(-4);
+  const head=p.running?('running <b>'+esc(p.task)+'</b> — '+esc(p.stage||'')+(p.turn?' (turn '+p.turn+')':'')):'idle';
+  $('#evalstatus').innerHTML=head+(lines.length?'<br><span style="opacity:.75">'+lines.map(esc).join('<br>')+'</span>':'');
+}
+function evalTable(list){
+  if(!list.length){
+    $('#evaltable').innerHTML='<div class="empty"><b>No eval runs recorded yet</b>Load a model, pick a task, and press <b>Run task</b>. Each run is graded by that task&rsquo;s own verifier command on this machine.</div>';
+    return;
+  }
+  $('#evaltable').innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr>'
+    +'<th>Task</th><th>Model</th><th>Result</th><th>Turns</th><th>Time</th><th>When</th>'
+    +'</tr></thead><tbody>'+list.map(r=>'<tr>'
+      +'<td><b>'+esc(r.task)+'</b>'+(r.error?'<br><span class="hint">'+esc(r.error)+'</span>':'')+'</td>'
+      +'<td>'+esc(r.model||'—')+'</td>'
+      +'<td>'+(r.passed?'<span class="tag ok">pass</span>':'<span class="tag err">fail</span>')+'</td>'
+      +'<td>'+(r.turns||0)+'</td>'
+      +'<td>'+(r.seconds||0)+'s</td>'
+      +'<td class="hint">'+esc(ago(r.ts))+'</td></tr>').join('')+'</tbody></table></div>';
+}
+async function loadEval(){
+  try{
+    const d=await api('/api/eval/tasks');
+    const sel=$('#evaltask');
+    if(!(d.tasks||[]).length){
+      sel.innerHTML='<option value="">no tasks manifest</option>';
+      evalTable([]);
+      $('#evaltable').innerHTML='<div class="empty"><b>No eval tasks found</b>Write a manifest to <code>'+esc(d.manifest||'')+'</code> or set <code>eval_tasks</code> in config.json. See eval_bench.py for the record shape.</div>';
+      return;
+    }
+    const cur=sel.value;
+    sel.innerHTML=d.tasks.map(t=>'<option value="'+esc(t.id)+'">'+esc(t.id)+(t.language?' · '+esc(t.language):'')+'</option>').join('');
+    if(cur&&d.tasks.some(t=>t.id===cur))sel.value=cur;
+    evalTable(d.results||[]);
+    paintEvalStatus(d.progress);
+    if(d.progress&&d.progress.running)startEvalPoll();
+  }catch(e){}
+}
+function startEvalPoll(){
+  if(EVALPOLL)return;
+  EVALPOLL=setInterval(async()=>{
+    try{
+      const p=await api('/api/eval/status');
+      paintEvalStatus(p);
+      if(!p.running){clearInterval(EVALPOLL);EVALPOLL=null;await loadEval();
+        const d=await api('/api/eval/results');
+        const last=(d||[])[0];
+        if(last)toast(last.passed?'Eval passed: '+last.task:'Eval failed: '+last.task,last.passed?'ok':'err',6000);
+      }
+    }catch(e){clearInterval(EVALPOLL);EVALPOLL=null}
+  },1500);
+}
+$('#evalrun').addEventListener('click',async()=>{
+  const b=$('#evalrun');const id=$('#evaltask').value;
+  if(!id){toast('No eval task selected','err');return}
+  b.disabled=true;const old=b.textContent;b.textContent='Running…';
+  try{
+    await post('/api/eval/run',{task_id:id});
+    toast('Eval started: '+id,'ok',4000);
+    startEvalPoll();
+  }catch(e){toast('Eval failed to start: '+e.message,'err',9000)}
+  b.disabled=false;b.textContent=old;
+});
+$('#evalclear').addEventListener('click',async()=>{
+  if(!await confirmDlg('Clear eval results','Remove all saved eval results?','Clear',true))return;
+  try{await api('/api/eval/results',{method:'DELETE'});loadEval();toast('Eval history cleared','ok')}
   catch(e){toast('Failed: '+e.message,'err')}
 });
 
@@ -10690,7 +10853,7 @@ loadModels().then(()=>{pollStatus(true);pollTelemetry();}).catch(e=>toast('Panel
 loadChatList();
 (async()=>{const s=localStorage.getItem('ic.cid');
   if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
-refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
+refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
 </script>
 </body></html>"""

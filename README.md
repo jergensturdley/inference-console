@@ -132,7 +132,9 @@ builds never receive flags they'd reject.
 - **Telemetry**: live tok/s (generation & prefill), KV-cache fill, active
   parallel slots, idle auto-unload watchdog
 - **Benchmarks**: one-click `standard` / `code` / `short` suites with saved
-  history for comparison
+  history for comparison (throughput, not correctness)
+- **Private coding eval**: real tasks from your own repos, graded by each task's
+  own test command, scored per model next to the benchmarks
 - **Chat**: sampling controls, edit & regenerate, Markdown/JSON export,
   backed by whichever engine is up
 - **Coding-agent registry**: writes the running model into omp, pi, opencode,
@@ -144,6 +146,20 @@ builds never receive flags they'd reject.
 - **Panel restart**: Settings > Panel process, or the command palette, re-execs
   the panel in place. Same PID, engines keep serving, and the tab reconnects
   itself
+
+## Private coding eval
+
+Throughput says nothing about whether a model can actually fix code. The eval tab
+runs real tasks taken from your own repositories: the checkout holds the tests that
+describe a fix, the production hunks are reversed, and the task's verifier command is
+the grade. The active model gets the failing output, reads files, emits edits, and is
+re-run until it passes or runs out of turns. Tests are read-only; a write to a test
+path or outside the repo is refused.
+
+Manifests live at `~/.local/share/inference-console/evals/tasks.json` (override with
+`eval_tasks`). `evals/README.md` has the record shape, `evals/tasks.example.json` is a
+template, and `eval_max_turns` / `eval_verifier_timeout` control the loop. Each task
+needs its own toolchain on the box; a missing one fails that task's setup step.
 
 ## Layout
 
@@ -158,8 +174,10 @@ tests/test_panel_agents.py        coding-agent config writers
 tests/test_panel_restart.py       panel restart, argv rebuild, session mirror
 tests/test_panel_maya.py          Maya discovery, start/stop, telemetry parsing
 tests/test_optimizer_agent.py     advisor, auto-tune, memory, provider presets
+tests/test_eval_bench.py          eval registry, break/verify, edit protocol, guards
+tests/test_panel_eval_api.py      eval HTTP surface incl. the threaded run
 ~/.config/inference-console/      config.json
-~/.local/share/inference-console/ runtime state (logs, benchmarks, chats, agent/, sessions.json)
+~/.local/share/inference-console/ runtime state (logs, benchmarks, chats, agent/, evals/, sessions.json)
 ```
 
 ## Tests
