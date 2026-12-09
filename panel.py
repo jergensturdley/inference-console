@@ -16,7 +16,7 @@ import httpx
 import yaml
 import remote_engines
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -3337,7 +3337,27 @@ def login_page(request: Request):
     tok = request.cookies.get(SESSION_COOKIE)
     if tok and _sessions.get(tok, 0) > time.time():
         return RedirectResponse(_safe_next(request.query_params.get("next")), status_code=302)
-    return HTMLResponse(content=LOGIN_HTML, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(content=LOGIN_PAGE, headers={"Cache-Control": "no-store"})
+
+# The sign-in page's own CSS/JS must load while signed out; every other asset stays behind
+# the session like the page that uses it.
+PUBLIC_ASSETS = frozenset({"/static/login.css", "/static/login.js"})
+_ASSET_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
+
+@app.get("/static/{name}")
+def static_asset(name: str, request: Request):
+    if name not in STATIC_ASSETS:   # only files a page shell links; no directory lookups
+        raise HTTPException(404, "not found")
+    data, ver = STATIC_ASSETS[name]
+    etag = f'"{ver}"'
+    # A ?v= that matches the content hash never changes, so it can be cached for good;
+    # anything else revalidates against the ETag.
+    cache = ("private, max-age=31536000, immutable" if request.query_params.get("v") == ver
+             else "no-cache")
+    headers = {"Cache-Control": cache, "ETag": etag, "X-Content-Type-Options": "nosniff"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=data, media_type=_ASSET_TYPES[Path(name).suffix], headers=headers)
 
 @app.post("/api/login")
 def api_login(b: LoginBody, request: Request):
@@ -3424,7 +3444,7 @@ async def _auth_gate(request: Request, call_next):
         return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
     tok = request.cookies.get(SESSION_COOKIE)
     ok = tok is not None and _sessions.get(tok, 0) > time.time()
-    if ok or request.url.path in ("/login", "/api/login"):
+    if ok or request.url.path in ("/login", "/api/login") or request.url.path in PUBLIC_ASSETS:
         return await call_next(request)
     if request.url.path.startswith("/api/"):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
@@ -6911,7 +6931,7 @@ app.router.on_shutdown.append(lastgood.WATCHER.stop)
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTMLResponse(content=HTML, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+    return HTMLResponse(content=INDEX_PAGE, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 HTML, INDEX_PAGE = _web_page("index.html")
 
