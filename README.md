@@ -15,7 +15,8 @@ venv/bin/pip install -r requirements.txt
 ./venv/bin/python panel.py            # then open http://127.0.0.1:8817
 ```
 
-Login uses the host account's sudo password. When a session expires, the page
+Login uses the host account's password: a `sudo -S` check on Linux, PAM
+`chkpasswd` on macOS (Touch ID setups make `sudo -S` hang). When a session expires, the page
 returns to the sign-in screen instead of quietly freezing on stale data. For
 always-on operation, install the systemd user unit in `deploy/` and run
 `systemctl --user enable --now inference-console.service` (manages the panel at
@@ -72,6 +73,44 @@ so there is never a silent OOM.
   experts), masked API key forwarding, and register-in-coding-agents support.
   Paths are configurable via `maya_dir` / `maya_rocm_path`.
 
+## Requests tab and proxy
+
+A second listener (`proxy.py`) gives clients one stable OpenAI-compatible base
+URL, `http://127.0.0.1:8800/v1`, whichever engine is serving. It forwards
+`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`,
+`/v1/models` and Anthropic `/v1/messages`, adds the engine's API key server
+side, routes by the request's `model` field (router mode and remote engines
+included), and queues requests while an engine is still loading. The Requests
+tab shows the queue and an inspector with TTFT, prefill/decode tok/s, cached
+tokens and draft acceptance per request; bodies are captured only when
+`capture_bodies` is on, and only in memory.
+
+Settings live under `proxy` in `config.json`: `enabled` (default on), `port`
+(8800), `bind` (empty = `127.0.0.1`), `require_key`, `queue_timeout_s`,
+`capture_bodies`. To reach it from the LAN or tailnet, set `bind` to `0.0.0.0`
+**and** a `require_key`: without one, anyone who can reach the port can use
+your models, and the Requests tab warns about it.
+
+## Remote engines
+
+The Remote tab (`remote_engines.py`) watches `llama-server` instances on other
+hosts (health, props, slots, metrics), with optional SSH unit control. Healthy
+hosts become chat targets, benchmark targets and proxy backends. Hosts live
+under `remote_engines.hosts` in `config.json` (base URL, API key, priority,
+enabled). A host with an `rpc_endpoint` (a ggml `rpc-server`, `host:port`)
+adds an experimental `--rpc` option to the llama.cpp launch dialog; it is off
+unless ticked per launch, and usually slower than local over a LAN.
+
+## Router mode
+
+The llama.cpp tab has a router mode card (`router_mode.py`): `llama-server`
+runs without `-m`, reads a generated `--models-preset` INI built from your
+saved launch profiles, and loads and unloads models on demand. Chat, bench,
+eval and the proxy route by model name. Settings under `router`: `enabled`,
+`models_max` (1), `memory_margin_mb` (`auto` = fit estimator headroom),
+`autoload`, `stop_timeout`. Needs a build whose `--help` lists
+`--models-preset`.
+
 ## Optimization agent
 
 A hybrid agent (`optimizer_agent.py`) that tunes any of the four engines:
@@ -99,6 +138,20 @@ A hybrid agent (`optimizer_agent.py`) that tunes any of the four engines:
   provider is set.
 - **Speculation tuning**: picks `--model-draft` / draft-length flags when a
   draft or MTP GGUF sits beside the model, and can recommend HF draft models.
+- **Chat with the agent**: it acts on the selected model and asks when the
+  target is ambiguous, confirms before any stop or relaunch, and takes sizes
+  such as "8k context" literally. Free-form questions go to the LLM layer
+  (150 s timeout for slow local models); replies render as Markdown.
+- **Measured VRAM budget** (`vram_budget.py`): fit checks use real usage
+  (`nvidia-smi --query-compute-apps` on NVIDIA, sysfs/fdinfo on AMD) and count
+  only the panel's own engines as reclaimable, so a GPU shared with another
+  process is not overcommitted. The agent and the Models fit badges use the
+  same number. MoE models are sized from the GGUF tensor table
+  (`gguf_tensors.py`), with a `--no-kv-offload` rung when KV does not fit.
+- **Commentary gate**: when the LLM layer falls back to the local engine,
+  models below `agent_llm_local_min_params_b` (7) or
+  `agent_llm_local_min_file_gb` (4) give no launch commentary, since small
+  models make up advice.
 - **Thermal guard** (`thermal_guard.py`): graduated escalation, alert-only or
   auto-acting. Level 1 ramps fans and trims the GPU power cap, Level 2
   checkpoints and downshifts to a cooler profile, Level 3 is an emergency
@@ -113,13 +166,40 @@ CLI preview:
 - Context, offload (`-ngl`), threads, flash attention, KV quant (`-ctk`/`-ctv`),
   `--parallel`, batches, `--n-cpu-moe`, `--mlock`, `--no-mmap`, free-form extra flags
 - Speculative decoding: `--model-draft` with `--draft-max`/`--draft-min`;
-  MTP/draft GGUFs sitting beside the model are auto-detected
+  MTP/draft GGUFs sitting beside the model are auto-detected (MTP heads use
+  `draft-mtp` with 3 draft tokens, counted in the VRAM budget)
 - `-ot` tensor overrides, `--tensor-split`, `--threads-batch`, `--keep`, `--jinja`
 - One-click optimizer with `balanced` / `speed` / `max_ctx` / `low_vram` targets
   (`speed` enables speculation when a draft file exists)
 
+An **Advanced** group adds the rest of the server knobs: reasoning budget,
+chat template and template file (with a preview), server tools, cache reuse,
+prompt cache RAM, context checkpoints, unified KV, slot save path, idle sleep,
+fit margin and fit ctx, `--swa-full`, `--no-kv-offload`, `--no-webui`. The
+dialog, and the running server, export the config as a bash script, systemd
+unit, `docker run` line or `--models-preset` INI section. Knobs and `--rpc`
+are kept on relaunch, and every launch path (llama.cpp, Avalon, Maya, Strata)
+is refused during a thermal lockout.
+
 Every flag is gated on what the binary advertises in `--help`, so older
 builds never receive flags they'd reject.
+
+## Last-good configs, A/B and notifications
+
+- **Last-good** (`lastgood.py`): a benchmark that succeeds on a healthy engine
+  records the launch as last-good for (engine, model, build), one click to
+  relaunch.
+- **A/B compare**: two configs (profile, last-good entry, checkpoint or the
+  current launch) benchmarked on the same server, median and range per metric
+  with a within-noise marker; the original launch is restored afterwards.
+- **Regression check**: when the llama-server build changes and
+  `lastgood.auto_regress_check` is on, the panel offers (never runs on its
+  own) a re-bench of recent last-good configs and flags drops over 10%.
+- **HF fit ranking** (`hf_rank.py`): Hugging Face quants are labeled fits in
+  VRAM, hybrid (experts in RAM) or too big, with a pick per goal.
+- **Notifications** (`notify.py`): Telegram, ntfy or a webhook, configured
+  under `notify`, for downloads, tune and eval results, thermal levels,
+  engine crashes and regressions.
 
 ## Model library
 
@@ -135,7 +215,8 @@ builds never receive flags they'd reject.
 ## Day to day
 
 - **Workbench UI**: left-rail workbench with a top command bar and command
-  palette (**⌘K / Ctrl+K**), tabbed engine views with per-tab state
+  palette (**⌘K / Ctrl+K**), tabbed engine views with per-tab state. Keys
+  **1-9** open tabs in sidebar order, **0** opens Settings
 - **Telemetry**: live tok/s (generation & prefill), KV-cache fill, active
   parallel slots, idle auto-unload watchdog
 - **Benchmarks**: one-click `standard` / `code` / `short` suites with saved
@@ -175,6 +256,16 @@ panel.py                          the app and inline HTML UI
 optimizer_agent.py                hybrid engine-config optimization agent
 agent_memory.py                   agent presets, checkpoints, persistent memory
 thermal_guard.py                  graduated GPU thermal & VRAM guard
+proxy.py                          stable /v1 proxy and request inspector
+remote_engines.py                 remote llama-server hosts and --rpc
+router_mode.py                    llama.cpp router mode (--models-preset)
+launch_knobs.py                   advanced launch knobs, slots, config export
+lastgood.py                       last-good configs, A/B, regression check
+hf_rank.py                        HF quant ranking by VRAM fit
+notify.py                         Telegram / ntfy / webhook notifications
+vram_budget.py                    measured per-process VRAM budget
+gguf_tensors.py                   GGUF tensor table and MoE weight split
+pam_check.py                      macOS PAM password check
 deploy/inference-console.service  systemd user unit
 tests/test_panel_metrics.py       stubbed unit tests
 tests/test_panel_agents.py        coding-agent config writers
