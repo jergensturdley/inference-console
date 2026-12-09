@@ -377,6 +377,12 @@ def extra_args(profile: dict, caps: dict) -> list[str]:
         if ssp:
             args += [flags["slot_save_path"], ssp]
         elif caps.get("slot_save_default"):
+            # llama-server rejects a missing directory and exits, so a fresh install
+            # could not launch anything until the user saved a slot by hand.
+            try:
+                slot_dir().mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
             args += [flags["slot_save_path"], str(slot_dir())]
     return args
 

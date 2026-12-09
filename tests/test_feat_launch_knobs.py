@@ -97,6 +97,15 @@ def test_parse_help_flags_and_lists(caps):
     assert caps["slot_save_default"] is True
 
 
+def test_default_slot_save_path_creates_the_directory(caps, tmp_path, monkeypatch):
+    """llama-server exits on a missing --slot-save-path dir: a fresh install must create it."""
+    monkeypatch.setitem(lk.DEPS, "app_dir", str(tmp_path / "app"))
+    assert not lk.slot_dir().exists()
+    args = lk.extra_args({}, caps)
+    i = args.index("--slot-save-path")
+    assert args[i + 1] == str(lk.slot_dir()) and lk.slot_dir().is_dir()
+
+
 def test_parse_help_old_build_uses_old_spellings_and_skips_removed(old_caps):
     f = old_caps["lk_flags"]
     assert f["device_draft"] == "--device-draft"
