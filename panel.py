@@ -949,6 +949,8 @@ def _redact_cmd(text: str) -> str:
     these strings, so masking is safe at every exposure point."""
     return _SECRET_ARG_RE.sub(r"\1***", text)
 
+import router_mode   # noqa: E402  F3 router mode (multi-model llama-server)
+
 class ServerManager:
     def __init__(self):
         self.proc = None
@@ -970,6 +972,8 @@ class ServerManager:
         mins = int(CFG.get("idle_unload_min", 0) or 0)
         if mins <= 0 or not self.info:
             self._idle_tok = None
+            return
+        if self.info.get("mode") == "router":   # the router unloads models itself (LRU)
             return
         st = self.status()
         if not st.get("running"):
@@ -1243,7 +1247,7 @@ class ServerManager:
             alive = (self.proc and self.proc.poll() is None) or _pid_alive(pid)
             if alive:
                 idle_sec = int(max(0, time.time() - self.last_active))
-                return {
+                return router_mode.annotate_status(i, {
                     "running": True, "pid": pid, "alias": i.get("alias"), "model": i.get("model"),
                     "port": i.get("port"), "preset": i.get("preset"), "ctx": i.get("ctx"),
                     "host": i.get("host") or _host_from_cmd(i.get("cmd", "")),
@@ -1255,7 +1259,7 @@ class ServerManager:
                     "idle_unload_min": idle_min,
                     "idle_remaining_s": max(0, idle_min * 60 - idle_sec) if idle_min > 0 else None,
                     "ready": self._health(i["port"], timeout=1.0), "adopted": i.get("adopted", False),
-                }
+                })
             self.log("server pid %s exited" % pid)
             self._record_exit(i)
             self.info = {}
@@ -1282,7 +1286,7 @@ class ServerManager:
                 out["last_exit"] = self.last_exit
             return out
         idle_sec = int(max(0, time.time() - self.last_active))
-        return {
+        return router_mode.annotate_status(i, {
             "running": True, "pid": i.get("pid"), "alias": i.get("alias"), "model": i.get("model"),
             "port": i.get("port"), "preset": i.get("preset"), "ctx": i.get("ctx"),
             "host": i.get("host") or _host_from_cmd(i.get("cmd", "")),
@@ -1294,7 +1298,7 @@ class ServerManager:
             "idle_unload_min": idle_min,
             "idle_remaining_s": max(0, idle_min * 60 - idle_sec) if idle_min > 0 else None,
             "ready": self._health(i["port"], timeout=1.0), "adopted": i.get("adopted", False),
-        }
+        })
 
     def build_args(self, model: str, preset: str = "auto", extra_args: str = "",
                    ctx: int | None = None, ngl: int | None = None, threads: int | None = None,
@@ -1418,7 +1422,15 @@ class ServerManager:
     def start(self, model, preset="auto", extra_args="", ctx=None, ngl=None, threads=None,
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
-              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True):
+              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True,
+              router=False):
+        if router:   # F3: llama-server --models-preset instead of -m
+            return self._start_router(model, save_profile, dict(
+                preset=preset, extra_args=extra_args, ctx=ctx, ngl=ngl, threads=threads, fa=fa,
+                ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch, ncmoe=ncmoe,
+                mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
+                draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
+                jinja=jinja))
         if preset not in ("cpu-only",) and not str(preset).startswith("igpu"):
             busy = _gpu_busy("llama")
             if busy:
@@ -1497,7 +1509,64 @@ class ServerManager:
         return self.status()
 
     @_engine_locked
+    def _start_router(self, model: str = "", save_profile: bool = True, opts: dict | None = None):
+        """Router mode launch (F3): same lock, GPU and thermal guards as start(); `model`, if
+        given, gets its profile saved and load-on-startup in the generated preset."""
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
+        busy = _gpu_busy("llama")
+        if busy:
+            raise HTTPException(409, f"Stop {busy} first — this model needs its GPU VRAM.")
+        if model and not Path(model).exists():
+            raise HTTPException(404, f"model not found: {model}")
+        if self.status()["running"]:
+            self.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc)
+        self.proc = None
+        if model:
+            if save_profile and opts:
+                profs = _read_json(LAUNCH_PROFILES_PATH, {})
+                profs[model] = {**opts, "updated_at": time.time()}
+                _write_json(LAUNCH_PROFILES_PATH, profs)
+            mmeta = _read_json(MODEL_META_PATH, {"pins": [], "recents": {}})
+            mmeta.setdefault("recents", {})[model] = time.time()
+            _write_json(MODEL_META_PATH, mmeta)
+        base_port = int(CFG.get("port_base", 8830) or 8830)
+        port = next((p for p in range(base_port, base_port + 10) if not self._port_busy(p)), None)
+        if port is None:
+            raise HTTPException(500, "no free child port")
+        binary = CFG.get("server_binary", BIN)
+        args = router_mode.prepare_launch(binary, port, model_server_host(), model)
+        cmd_str = shlex.join(args)
+        self.log("starting router: " + cmd_str)
+        log_fh = _open_engine_log(LLAMA_LOG_PATH)
+        try:
+            self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+        except FileNotFoundError:
+            raise HTTPException(503, f"llama-server binary not found at {args[0]} — check Settings")
+        finally:
+            log_fh.close()
+        self.last_exit = None
+        self._idle_tok = None
+        self.last_active = time.time()
+        self.last_tok_s = self.last_prompt_s = 0.0
+        self._start_follower(LLAMA_LOG_PATH, 0, self.proc, self.proc.pid)
+        self.info = {"pid": self.proc.pid, "port": port, "alias": "router", "model": "",
+                     "mode": "router", "preset": "router", "ctx": None,
+                     "preset_file": str(router_mode.preset_path()),
+                     "host": _host_from_cmd(cmd_str), "cmd": _redact_cmd(cmd_str),
+                     "log": str(LLAMA_LOG_PATH), "started_at": time.time(), "adopted": False}
+        self._save_state()
+        return self.status()
+
+    @_engine_locked
     def restart(self):
+        if self.info.get("mode") == "router":
+            self.stop()
+            return {"restarted": True, "status": self.start("", router=True)}
         st = self.status()
         if not st.get("running") or not st.get("model"):
             return {"restarted": False, "reason": "not running"}
@@ -3992,7 +4061,7 @@ def _bench_long_prompt(n_tokens: int) -> str:
         i += 1
     return "".join(parts) + "\nReply with the single word OK."
 
-def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool) -> dict:
+def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool, model: str | None = None) -> dict:
     """One streamed completion. A random nonce prefix defeats prefix/prompt caching so every
     run pays the full prefill; llama-server based engines also get cache_prompt=false."""
     payload = {
@@ -4004,6 +4073,8 @@ def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool) -> di
     }
     if no_cache:
         payload["cache_prompt"] = False
+    if model:   # router mode routes by the body's model field
+        payload["model"] = model
     t_start = time.perf_counter()
     t_first = None
     gen_chars = 0
@@ -4056,6 +4127,7 @@ def api_benchmark_run(b: BenchRunBody):
             raise HTTPException(409, f"{eng} is not ready — cannot benchmark it")
         raise HTTPException(409, "No server ready — load a model or start Avalon first")
     port, key = tgt
+    rmodel = router_mode.model_for(port)
     cur = _current_llm()
     alias = cur[0] if cur else "model"
     source = cur[4] if cur else "panel"
@@ -4064,6 +4136,8 @@ def api_benchmark_run(b: BenchRunBody):
     srv = MGR.status()
     model_path = srv.get("model", "") if source == "panel" else str(_avalon_target().get("model") or "")
     preset = srv.get("preset", "avalon") if source == "panel" else (SMGR.status().get("profile") or "avalon")
+    if rmodel:
+        alias, model_path = rmodel, (router_mode.path_for(rmodel) or model_path)
 
     prompt_txt = BENCH_PROMPTS.get(b.prompt_key, BENCH_PROMPTS["standard"])
     max_toks = max(32, min(512, int(b.max_tokens or 160)))
@@ -4076,8 +4150,8 @@ def api_benchmark_run(b: BenchRunBody):
     t_all = time.perf_counter()
     try:
         if b.warmup:
-            _bench_request(port, headers, prompt_txt, 16, no_cache=no_cache)   # discarded
-        samples = [_bench_request(port, headers, prompt_txt, max_toks, no_cache=no_cache)
+            _bench_request(port, headers, prompt_txt, 16, no_cache=no_cache, model=rmodel)   # discarded
+        samples = [_bench_request(port, headers, prompt_txt, max_toks, no_cache=no_cache, model=rmodel)
                    for _ in range(n_runs)]
     except Exception as e:
         raise HTTPException(502, f"Benchmark request failed: {e}")
@@ -4092,7 +4166,7 @@ def api_benchmark_run(b: BenchRunBody):
     if b.prefill_tokens and int(b.prefill_tokens) > 0:
         n_pf = max(256, min(8192, int(b.prefill_tokens)))
         try:
-            pf = _bench_request(port, headers, _bench_long_prompt(n_pf), 1, no_cache=no_cache)
+            pf = _bench_request(port, headers, _bench_long_prompt(n_pf), 1, no_cache=no_cache, model=rmodel)
             prefill = {"prefill_long_tps": pf["prompt_s"], "prefill_long_tokens": pf["prompt_toks"],
                        "prefill_long_ttft_ms": pf["ttft_ms"]}
         except Exception as e:   # e.g. ctx smaller than the probe: keep the short-prompt result
@@ -5052,6 +5126,9 @@ def _current_llm(prefer: str | None = None):
         return (alias or fallback_alias), port, (ctx or fallback_ctx), key, source
 
     m = MGR.status()
+    if want("panel") and m.get("running") and m.get("mode") == "router":
+        rid = router_mode.model_for(m["port"]) or m.get("alias")
+        return rid, m["port"], (router_mode.ctx_for(rid) or int(CFG.get("ctx", 8192) or 8192)), "", "panel"
     if want("panel") and m.get("running") and m["port"] != AVALON_PORT:
         return from_server(m.get("alias"), m["port"], m.get("pid"), _proc_ctx(m.get("pid")), "", "panel")
     a = SMGR.status()
@@ -5661,6 +5738,7 @@ def api_start(b: StartBody):
         draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
         ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
         jinja=b.jinja, save_profile=b.save_profile,
+        router=router_mode.enabled(),
     )
 
 @app.post("/api/server/stop")
@@ -6161,10 +6239,12 @@ def _eval_chat(messages, max_tokens=4096):
     port, key = tgt
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     MGR.touch()
+    rmodel = router_mode.model_for(port)
     with httpx.Client(timeout=httpx.Timeout(60.0, read=1800.0)) as c:
         r = c.post(f"http://127.0.0.1:{port}/v1/chat/completions", headers=headers,
                    json={"messages": messages, "max_tokens": int(max_tokens),
-                         "temperature": 0.2, "stream": False})
+                         "temperature": 0.2, "stream": False,
+                         **({"model": rmodel} if rmodel else {})})
         r.raise_for_status()
         j = r.json()
     return ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
@@ -6603,6 +6683,9 @@ async def api_chat(req: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "expected a JSON object body")
     body.setdefault("stream", True)
+    rmodel = await run_in_threadpool(router_mode.model_for, port, body.get("model"))
+    if rmodel:   # router mode: the body's model must be a router-known id
+        body["model"] = rmodel
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     client = httpx.AsyncClient(timeout=None)
@@ -6615,6 +6698,40 @@ async def api_chat(req: Request):
         finally:
             await client.aclose()
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+# ---------------------------------------------------------------- router mode (F3)
+def _router_argv(path: str, prof: dict) -> list:
+    """Single-model argv for one library entry, built by the same builder as a normal launch."""
+    keys = ("preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv", "parallel",
+            "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft", "draft_max", "draft_min",
+            "ot", "tensor_split", "tbatch", "keep", "jinja")
+    return MGR.build_args(path, **{k: prof[k] for k in keys if prof.get(k) is not None})[0]
+
+def _router_estimate(m: dict, prof: dict, vit: dict, srv_running: bool) -> dict:
+    return estimate_vram(
+        m, ctx=int(prof.get("ctx") or CFG.get("ctx", 8192) or 8192),
+        ngl=99 if prof.get("ngl") is None else int(prof["ngl"]),
+        ctk=prof.get("ctk") or "f16", ctv=prof.get("ctv") or "f16",
+        parallel=int(prof.get("parallel") or 1), preset=prof.get("preset") or "auto",
+        ncmoe=int(prof.get("ncmoe") or 0), vit=vit, srv_running=srv_running)
+
+def _router_bind():
+    # Lambdas resolve panel globals at call time, so tests can monkeypatch them.
+    router_mode.bind(
+        cfg=lambda: CFG, save_cfg=lambda: _save_config_secure(),
+        atomic_write=lambda p, d: _atomic_write(p, d), app_dir=APP_DIR,
+        models=lambda: scan_models()["models"],
+        profiles=lambda: _read_json(LAUNCH_PROFILES_PATH, {}),
+        model_meta=lambda: _read_json(MODEL_META_PATH, {"pins": [], "recents": {}}),
+        caps=lambda: bin_caps(CFG.get("server_binary", BIN)),
+        binary=lambda: CFG.get("server_binary", BIN),
+        argv=lambda p, prof: _router_argv(p, prof), vitals=lambda: vitals(),
+        estimate=lambda *a: _router_estimate(*a),
+        info=lambda: MGR.info, start=lambda model: MGR.start(model or "", router=True),
+    )
+
+_router_bind()
+app.include_router(router_mode.router)
 
 # ---------------------------------------------------------------- UI
 @app.get("/", response_class=HTMLResponse)
