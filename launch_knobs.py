@@ -217,7 +217,8 @@ def _flag_live(help_txt: str, flag: str) -> bool:
     (same rule as panel.bin_caps)."""
     lines = help_txt.splitlines()
     for i, ln in enumerate(lines):
-        head = re.split(r"\s{2,}", ln.strip(), maxsplit=1)[0]
+        # short aliases are padded ("-kvu,  --kv-unified"): keep the alias list together
+        head = re.split(r"\s{2,}", re.sub(r",\s+", ", ", ln.strip()), maxsplit=1)[0]
         if re.search(r"(?:^|[\s,])" + re.escape(flag) + r"(?![\w-])", head):
             entry = ln
             if i + 1 < len(lines) and not lines[i + 1].lstrip().startswith("-"):
