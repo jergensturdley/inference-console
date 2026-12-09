@@ -265,6 +265,81 @@ def test_discover_running_only_adopts_configured_binary(tmp_path, monkeypatch):
     assert sorted(c["port"] for c in found) == [8831, 8833]
 
 
+
+def test_discover_running_adopts_other_build_on_llama_port(tmp_path, monkeypatch):
+    """A systemd llama-server from another llama.cpp build is adopted when it listens on a
+    llama port (port_base or llama_port), never on other ports and never Avalon's build."""
+    root = tmp_path / "proc"
+    root.mkdir()
+    (root / "stat").write_text("btime 1700000000\n")
+    conf = tmp_path / "panel/bin/llama-server"
+    other = tmp_path / "llama-b12977/llama-server"
+    avalon = tmp_path / "avalon/build/bin/llama-server"
+    for b in (conf, other, avalon):
+        b.parent.mkdir(parents=True, exist_ok=True)
+        b.write_bytes(b"ELF")
+
+    def proc(pid, binary, port):
+        argv = [str(binary), "-m", "/m/x.gguf", "--host", "0.0.0.0", "--port", str(port)]
+        d = _fake_proc(root, pid, cmdline=b"\0".join(a.encode() for a in argv) + b"\0")
+        os.symlink(str(binary), d / "exe")
+
+    proc(201, other, 8080)    # llama_port: adopted
+    proc(202, other, 8830)    # port_base: adopted
+    proc(203, other, 8832)    # some other port: not ours
+    proc(204, avalon, 8080)   # Avalon's build never counts, even on a llama port
+    proc(205, conf, 8835)     # configured binary: any port, as before
+    monkeypatch.setattr(panel, "_PROC_ROOT", str(root))
+    monkeypatch.setattr(panel, "AVALON_BIN", str(avalon))
+    monkeypatch.setitem(panel.CFG, "server_binary", str(conf))
+    monkeypatch.setitem(panel.CFG, "port_base", 8830)
+    monkeypatch.setitem(panel.CFG, "llama_port", 8080)
+    found = {c["pid"]: c for c in panel.ServerManager._discover_running()}
+    assert sorted(found) == [201, 202, 205]
+    assert found[201]["external"] is True and found[201]["host"] == "0.0.0.0"
+    assert found[202]["external"] is True
+    assert found[205]["external"] is False
+
+    monkeypatch.setitem(panel.CFG, "llama_port", 0)   # unset: only port_base for other builds
+    assert sorted(c["pid"] for c in panel.ServerManager._discover_running()) == [202, 205]
+
+
+def test_external_adoption_keeps_identity_and_is_never_idle_stopped(mgr_env, tmp_path, monkeypatch):
+    """An adopted other-build server records PID-reuse identity, survives the idle watchdog,
+    and a state file whose start time no longer matches is discarded on reload."""
+    root = tmp_path / "proc"
+    (root / "sys/kernel/random").mkdir(parents=True)
+    (root / "sys/kernel/random/boot_id").write_text("boot-A\n")
+    pid = os.getpid()
+    _fake_proc(root, pid, starttime="4242",
+               cmdline=b"/opt/llama-b12977/llama-server\0-m\0/m/q.gguf\0--port\08080\0")
+    monkeypatch.setattr(panel, "_PROC_ROOT", str(root))
+    cand = {"pid": pid, "port": 8080, "model": "/m/q.gguf", "alias": "q", "preset": "dense-gpu",
+            "host": "0.0.0.0", "started_at": time.time(), "external": True}
+    monkeypatch.setattr(panel.ServerManager, "_discover_running", staticmethod(lambda: [cand]))
+    monkeypatch.setattr(panel.ServerManager, "_health", staticmethod(lambda port, timeout=1.5: True))
+    monkeypatch.setattr(panel.MGR, "telemetry", lambda port: {})
+    st = panel.MGR.status()
+    assert st["running"] is True and st["adopted"] is True and st["pid"] == pid
+    assert panel.MGR.info["external"] is True
+    saved = json.loads(panel.STATE_PATH.read_text())
+    assert saved["starttime"] == "4242" and saved["boot_id"] == "boot-A"
+    assert saved["cmd_marker"] == "llama-server" and saved["external"] is True
+
+    stopped = []
+    monkeypatch.setattr(panel.MGR, "stop", lambda: stopped.append(1) or {"stopped": True})
+    monkeypatch.setitem(panel.CFG, "idle_unload_min", 1)
+    panel.MGR.last_active = time.time() - 3600
+    panel.MGR._idle_tick()
+    assert stopped == [], "only an explicit Stop may end a server started outside the panel"
+
+    saved["starttime"] = "4243"              # PID reused by a newer process
+    panel.STATE_PATH.write_text(json.dumps(saved))
+    monkeypatch.setattr(panel.ServerManager, "_discover_running", staticmethod(lambda: []))
+    assert panel.ServerManager().info == {}
+    assert not panel.STATE_PATH.exists()
+
+
 # ---------------------------------------------------------------- 4. identity on adoption
 @pytest.fixture
 def ident_proc(tmp_path, monkeypatch):

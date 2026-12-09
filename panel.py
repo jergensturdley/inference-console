@@ -260,6 +260,20 @@ def _proc_cmdline(pid) -> str | None:
     except (OSError, ValueError, TypeError):
         return None
 
+def _llama_ports() -> set:
+    """Ports a llama-server from another build may be adopted on: port_base (where the panel
+    launches its own server) plus the optional llama_port setting. Never Avalon's port."""
+    ports = set()
+    for key, dflt in (("port_base", 8830), ("llama_port", 0)):
+        try:
+            v = int(CFG.get(key, dflt) or dflt)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            ports.add(v)
+    ports.discard(8086)   # AVALON_PORT (defined later in this module)
+    return ports
+
 def _proc_identity(pid, marker: str) -> dict:
     """What a state file stores so a later load can tell its process from a reused PID."""
     return {"boot_id": _boot_id(), "starttime": _proc_starttime(pid), "cmd_marker": marker}
@@ -1114,6 +1128,8 @@ class ServerManager:
             return
         if self.info.get("mode") == "router":   # the router unloads models itself (LRU)
             return
+        if self.info.get("external"):   # another build's server: only an explicit Stop ends it
+            return
         st = self.status()
         if not st.get("running"):
             return
@@ -1185,11 +1201,16 @@ class ServerManager:
     @staticmethod
     def _discover_running():
         """Find every running llama-server process via /proc; parse model, port, preset.
-        Only the configured server binary counts, and never Avalon's port: Avalon's fork is
-        also named llama-server, and adopting it here let llama.cpp Stop kill Avalon."""
+        A process counts if it is the configured server binary, or if it is some other
+        llama-server build listening on a llama port (port_base or the optional
+        llama_port setting), e.g. a systemd unit started from another llama.cpp
+        build. Never Avalon's port or Avalon's build: Avalon's fork is also named
+        llama-server, and adopting it here let llama.cpp Stop kill Avalon."""
         if not Path(_PROC_ROOT).is_dir():
             return []
         want_bin = os.path.realpath(str(CFG.get("server_binary") or BIN))
+        avalon_bin = os.path.realpath(AVALON_BIN)
+        llama_ports = _llama_ports()
         clk = os.sysconf("SC_CLK_TCK") or 100
         btime = 0
         try:
@@ -1237,8 +1258,13 @@ class ServerManager:
             except OSError:
                 exe = ""
             a0 = argv[0] if os.path.isabs(argv[0]) else ""
-            if want_bin not in {os.path.realpath(p) for p in (exe, a0) if p}:
-                continue
+            bins = {os.path.realpath(p) for p in (exe, a0) if p}
+            external = False
+            if want_bin not in bins:
+                # Another llama.cpp build: only on a llama port, and never Avalon's build.
+                if port not in llama_ports or avalon_bin in bins:
+                    continue
+                external = True
             if ot:
                 preset = "moe-split"
             elif mmproj:
@@ -1259,7 +1285,7 @@ class ServerManager:
                 pass
             out.append({"pid": int(pdir.name), "port": port, "model": model,
                         "alias": Path(model).stem, "preset": preset, "host": host,
-                        "started_at": started_at})
+                        "started_at": started_at, "external": external})
         return out
 
     def log(self, line):
@@ -1416,6 +1442,10 @@ class ServerManager:
                              "preset": cand["preset"], "host": cand.get("host", "127.0.0.1"),
                              "started_at": cand["started_at"],
                              "adopted": True}
+                if cand.get("external"):
+                    # Started outside the panel from another build: only an explicit Stop
+                    # ends it (the idle watchdog leaves it alone).
+                    self.info["external"] = True
                 self.last_active = time.time()
                 self._save_state()
                 self.log("adopted running server pid=%s port=%s model=%s (discovered)"
