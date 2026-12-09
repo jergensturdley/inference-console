@@ -880,7 +880,11 @@ class OptimizerAgent:
         ncmoe: int = 0,
         vit: dict[str, Any] | None = None,
         engine: str = "llama",
+        **extra: Any,
     ) -> dict[str, Any]:
+        # extra: no_kv_offload / ubatch / reclaim_pids, forwarded only when set so hosts
+        # with an older estimate_vram signature keep working.
+        fwd = {k: v for k, v in extra.items() if v not in (None, False, (), [], 0)}
         est = dict(
             self.host.estimate_vram(
                 model_meta,
@@ -892,6 +896,7 @@ class OptimizerAgent:
                 preset=preset,
                 ncmoe=ncmoe,
                 vit=vit,
+                **fwd,
             )
         )
         cal = self.store.get_vram_calibration(
@@ -1183,75 +1188,86 @@ class OptimizerAgent:
         if constraints.get("parallel"):
             parallel = max(1, min(8, int(constraints["parallel"])))
 
+        # A process outside the panel already serving this very file is what this plan would
+        # replace, so its VRAM is reclaimable for the plan (and the reply says so).
+        replaced = self._external_servers_of(meta, vit)
+        reclaim = tuple(p["pid"] for p in replaced)
+        caps_ncmoe = bool(caps.get("n_cpu_moe") or caps.get("ncmoe"))
+        base_preset = "vision" if is_vl else "dense-gpu"
+
+        def est(**kw: Any) -> dict[str, Any]:
+            args = dict(ctx=ctx, ngl=99, ctk=ctk, ctv=ctv, parallel=parallel, preset=base_preset,
+                        vit=vit, engine="llama", reclaim_pids=reclaim, ubatch=ubatch)
+            args.update(kw)
+            return self.calibrated_estimate_vram(meta, **args)
+
         # Compute effective VRAM budget accounting for optional user headroom
-        base_fit = self.calibrated_estimate_vram(
-            meta, ctx=ctx, ngl=99, ctk=ctk, ctv=ctv, parallel=parallel,
-            preset="vision" if is_vl else "dense-gpu", vit=vit, engine="llama",
-        )
+        base_fit = est()
         extra_headroom = int(constraints.get("vram_headroom_mb") or 0)
         usable_vram = max(512, base_fit.get("usable_mb", 8192) - extra_headroom)
+        if base_fit.get("vram_budget"):
+            # Measured budget: never inflate it to a 512 MB floor the GPU does not have.
+            usable_vram = max(0, base_fit.get("usable_mb", 0) - extra_headroom)
         avail_ram_mb = max(
             1024.0,
             (float((vit.get("mem") or {}).get("total_gb") or 32) - float((vit.get("mem") or {}).get("used_gb") or 8)) * 1024.0,
         )
 
-        moe_info = analyze_moe_mechanics(
-            meta,
-            usable_vram_mb=usable_vram,
-            avail_ram_mb=avail_ram_mb,
-            kv_vram_mb=float(base_fit.get("kv_vram_mb") or 0),
-            compute_mb=float(base_fit.get("compute_vram_mb") or 400),
-        )
-
-        notes: list[str] = list(moe_info.get("notes") or [])
+        notes: list[str] = []
+        budget_txt = base_fit.get("budget_breakdown")
+        if budget_txt:
+            notes.append("VRAM budget (measured): " + budget_txt
+                         + (f", minus {extra_headroom} MB you asked to keep free" if extra_headroom else "") + ".")
+        for p in replaced:
+            notes.append(
+                f"pid {p['pid']} ({p.get('name') or 'process'}) already serves this file outside the panel and holds "
+                f"{p.get('used_mb', 0):,} MB; this plan is sized as a replacement for it. The panel does not manage that "
+                f"process, so stop it yourself before applying, because launching next to it would not fit.")
         ngl = 99
         ncmoe = 0
-        preset = "vision" if is_vl else "dense-gpu"
+        no_kv_offload = False
+        preset = base_preset
 
         if is_moe:
-            if moe_info["strategy"] == "moe_full_gpu":
-                preset = "vision" if is_vl else "dense-gpu"
-                ncmoe = 0
-            else:
-                # Prefer --n-cpu-moe if the binary supports it so spare VRAM can hold hot experts
-                if caps.get("n_cpu_moe") and moe_info.get("recommended_ncmoe", 0) < blocks:
-                    preset = "vision" if is_vl else "dense-gpu"
-                    ncmoe = int(moe_info["recommended_ncmoe"])
-                else:
-                    preset = "moe-split"
-                    ncmoe = 0
-                phys_threads = max(8, min(24, max(4, cores - 2)))
+            moe_info = self._plan_moe(meta, est, usable_vram, avail_ram_mb, blocks, caps_ncmoe, ctx, ctk, ctv)
+            notes.extend(moe_info.get("notes") or [])
+            ncmoe = int(moe_info.get("recommended_ncmoe") or 0)
+            no_kv_offload = bool(moe_info.get("no_kv_offload"))
+            if moe_info["strategy"] != "moe_full_gpu" and not caps_ncmoe:
+                preset, ncmoe = "moe-split", 0      # -ot ".ffn_.*_exps.=CPU": all experts in RAM
+            phys_threads = max(8, min(24, max(4, cores - 2))) if moe_info["strategy"] != "moe_full_gpu" else phys_threads
         else:
-            # Dense model fit adjustment
-            fit_now = self.calibrated_estimate_vram(
-                meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, engine="llama"
+            moe_info = analyze_moe_mechanics(
+                meta, usable_vram_mb=usable_vram, avail_ram_mb=avail_ram_mb,
+                kv_vram_mb=float(base_fit.get("kv_vram_mb") or 0),
+                compute_mb=float(base_fit.get("compute_vram_mb") or 400),
             )
+            # Dense model fit adjustment
+            fit_now = est(ngl=ngl, preset=preset)
             if fit_now["total_vram_mb"] > usable_vram:
                 if (ctk, ctv) != ("q8_0", "q4_0"):
                     ctk, ctv = "q8_0", "q4_0"
                     notes.append("Switched KV cache to Q8_0/Q4_0 to fit inside VRAM budget.")
-                fit_now = self.calibrated_estimate_vram(
-                    meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, engine="llama"
-                )
+                fit_now = est(ngl=ngl, preset=preset, ctk=ctk, ctv=ctv)
             if fit_now["total_vram_mb"] > usable_vram and goal != "max_context" and not constraints.get("ctx"):
-                while ctx > 4096 and self.calibrated_estimate_vram(
-                    meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, engine="llama"
-                )["total_vram_mb"] > usable_vram:
+                while ctx > 4096 and est(ngl=ngl, preset=preset, ctk=ctk, ctv=ctv, ctx=ctx)["total_vram_mb"] > usable_vram:
                     ctx //= 2
                 notes.append(f"Scaled context window to {ctx:,} tokens to preserve full GPU offload.")
-            fit_now = self.calibrated_estimate_vram(
-                meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, engine="llama"
-            )
+            fit_now = est(ngl=ngl, preset=preset, ctk=ctk, ctv=ctv, ctx=ctx)
             if fit_now["total_vram_mb"] > usable_vram and blocks > 0:
                 for cand in range(blocks, -1, -1):
-                    if self.calibrated_estimate_vram(
-                        meta, ctx=ctx, ngl=cand, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, engine="llama"
-                    )["total_vram_mb"] <= usable_vram:
+                    if est(ngl=cand, preset=preset, ctk=ctk, ctv=ctv, ctx=ctx)["total_vram_mb"] <= usable_vram:
                         ngl = cand
                         break
                 else:
                     ngl = 0
                 notes.append(f"Partial GPU offload: {ngl}/{blocks} layers on GPU, rest in system RAM.")
+            fit_now = est(ngl=ngl, preset=preset, ctk=ctk, ctv=ctv, ctx=ctx)
+            notes.extend(self._dense_reasoning(meta, fit_now, ngl, blocks, ctx, ctk, ctv, goal, native_ctx, constraints))
+            moe_info["gpu_hot_path_mb"] = fit_now["total_vram_mb"]
+            moe_info["feasible"] = fit_now["total_vram_mb"] <= usable_vram or ngl < blocks
+            moe_info["strategy"] = "dense_full_gpu" if ngl >= blocks else "dense_partial_offload"
+            moe_info["notes"] = notes[-1:]
 
         # Respect binary capabilities (doc-grounded flag gating!)
         fa = "on" if caps.get("flash_attn", True) else "auto"
@@ -1268,12 +1284,17 @@ class OptimizerAgent:
             d = self.host.find_draft(meta["path"])
             if d:
                 draft = d
-                notes.append(f"Auto-detected draft/MTP model ({Path(d).name}) for speculative decoding.")
+                if re.search(r"mtp", Path(d).name, re.I):
+                    # An MTP head predicts a few tokens ahead; drafting 16 made llama.cpp reject
+                    # most of them (70 of 841 accepted, 3.9 vs 10.8 tok/s on a 35B-A3B).
+                    draft_max = 3
+                    notes.append(f"Auto-detected MTP head ({Path(d).name}): speculative decoding with "
+                                 "--spec-type draft-mtp, drafting 3 tokens at a time.")
+                else:
+                    notes.append(f"Auto-detected draft model ({Path(d).name}) for speculative decoding.")
 
-        final_fit = self.calibrated_estimate_vram(
-            meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel,
-            preset=preset, ncmoe=ncmoe, vit=vit, engine="llama",
-        )
+        final_fit = est(ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, preset=preset, ncmoe=ncmoe,
+                        no_kv_offload=no_kv_offload)
 
         cfg = {
             "model": meta["path"],
@@ -1293,6 +1314,26 @@ class OptimizerAgent:
             "jinja": "on",
             "extra_args": "",
         }
+        if no_kv_offload:
+            # launch_knobs emits --no-kv-offload only when this build's --help lists it.
+            cfg["knobs"] = {"no_kv_offload": True}
+        if draft:
+            # llama.cpp offloads the whole draft by default; size it against what the plan left.
+            try:
+                draft_mb = round(Path(draft).stat().st_size / 1048576.0)
+            except OSError:
+                draft_mb = 0
+            room = 0.85 * usable_vram - float(final_fit.get("total_vram_mb") or 0)
+            if draft_mb and draft_mb + 128 <= room:
+                final_fit = dict(final_fit)
+                final_fit["total_vram_mb"] = int(final_fit["total_vram_mb"]) + draft_mb + 128
+                final_fit["draft_vram_mb"] = draft_mb + 128
+                notes.append(f"The draft (~{draft_mb:,} MB) fits on the GPU beside the plan.")
+            elif draft_mb:
+                cfg.setdefault("knobs", {})["gpu_layers_draft"] = "0"
+                notes.append(f"The draft (~{draft_mb:,} MB) does not fit beside the plan "
+                             f"({max(0, round(room)):,} MB left in the comfortable band), so it runs from system RAM "
+                             "(-ngld 0); speculation still helps when the main model is the slower part.")
 
         return {
             "engine": "llama",
@@ -1305,6 +1346,199 @@ class OptimizerAgent:
             "notes": notes,
             "docs_consulted": self.docs.lookup("llama", "moe" if is_moe else goal)["guides"],
         }
+
+    def _external_servers_of(self, meta: dict[str, Any], vit: dict[str, Any]) -> list[dict[str, Any]]:
+        """GPU processes the panel does not manage that serve this same model file."""
+        procs = ((vit.get("gpu") or {}).get("procs")) or []
+        if not procs:
+            return []
+        own = set()
+        for mgr in (self.host.mgr, self.host.smgr):
+            try:
+                st = mgr.status() or {}
+                if st.get("running") and st.get("pid"):
+                    own.add(int(st["pid"]))
+            except Exception:
+                pass
+        want = set()
+        for p in [meta.get("path")] + [sh.get("path") for sh in (meta.get("shards") or [])]:
+            if p:
+                want.add(str(p))
+                try:
+                    want.add(str(Path(p).resolve()))
+                except OSError:
+                    pass
+        out = []
+        for pr in procs:
+            mp = str(pr.get("model") or "")
+            if not mp or pr.get("pid") in own or not pr.get("used_mb"):
+                continue
+            try:
+                rp = str(Path(mp).resolve())
+            except OSError:
+                rp = mp
+            if mp in want or rp in want:
+                out.append(pr)
+        return out
+
+    def _plan_moe(
+        self, meta: dict[str, Any], est: Callable[..., dict[str, Any]], usable: float, avail_ram_mb: float,
+        blocks: int, caps_ncmoe: bool, ctx: int, ctk: str, ctv: str,
+    ) -> dict[str, Any]:
+        """Placement ladder for an MoE model, each rung sized by the estimator:
+        1. everything on the GPU;
+        2. routed experts of the first N layers in system RAM (--n-cpu-moe N), N as small as fits;
+        3. as 2, plus the KV cache in system RAM (--no-kv-offload) when the attention weights fit
+           but the KV cache does not fit beside them.
+        Plans must first fit the comfortable band (85% of usable, the Models tab's "Comfortably
+        fits"); only if none does is a tight plan (<=100%) accepted."""
+        experts = int(meta.get("experts") or 0)
+        experts_used = int(meta.get("experts_used") or 0)
+        n = max(1, blocks)
+        band = 0.85 * usable
+        cache: dict[tuple[int, bool], dict[str, Any]] = {}
+
+        def fit(ncm: int, nkvo: bool) -> dict[str, Any]:
+            key = (ncm, nkvo)
+            if key not in cache:
+                cache[key] = est(ncmoe=ncm, no_kv_offload=nkvo)
+            return cache[key]
+
+        def smallest_ncmoe(nkvo: bool, limit: float) -> int | None:
+            if fit(n, nkvo)["total_vram_mb"] > limit:
+                return None
+            if fit(0, nkvo)["total_vram_mb"] <= limit:
+                return 0
+            if not caps_ncmoe:
+                return n      # no --n-cpu-moe: all experts move together (-ot exps=CPU)
+            lo, hi = 1, n
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if fit(mid, nkvo)["total_vram_mb"] <= limit:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            return lo
+
+        choice = None
+        for limit in (band, usable):
+            for nkvo in (False, True):
+                ncm = smallest_ncmoe(nkvo, limit)
+                if ncm is not None:
+                    choice = (ncm, nkvo)
+                    break
+            if choice:
+                break
+        feasible = choice is not None
+        ncm, nkvo = choice if choice else (n, True)
+        plan = fit(ncm, nkvo)
+        hot_all_cpu = fit(n, nkvo)
+        # The KV-on-GPU alternative to compare against keeps every expert in RAM, so the
+        # comparison isolates the KV cache.
+        kv_gpu_alt = fit(n, False)
+
+        MB = 1048576.0
+        src = plan.get("weights_source") or "file size"
+        size_mb = float(meta.get("size") or 0) / MB
+        per_layer = (hot_all_cpu.get("expert_staging_mb") or 0)
+        notes: list[str] = []
+        exp_mb = max(0.0, size_mb - float(fit(n, nkvo).get("weights_vram_mb") or 0))
+        head = (f"MoE model, {experts_used or '?'} of {experts or '?'} experts active per token. "
+                f"Weights {round(size_mb):,} MB in total; ")
+        if src == "gguf tensor table":
+            gpu_w = round(float(hot_all_cpu.get("weights_vram_mb") or 0))
+            head += (f"from the GGUF tensor table, the GPU hot path (attention, norms, router, shared experts, "
+                     f"output head) is {gpu_w:,} MB and routed experts plus input embeddings are "
+                     f"{round(exp_mb):,} MB that can sit in system RAM.")
+        else:
+            head += "the tensor table was unreadable, so the hot path uses a file-size estimate (~24% of weights)."
+        notes.append(head)
+
+        def pct(t: float) -> int:
+            return round(100 * t / max(1.0, usable))
+
+        tot = plan["total_vram_mb"]
+        if ncm == 0:
+            notes.append(f"Everything fits on the GPU: about {tot:,} MB of {round(usable):,} MB usable ({pct(tot)}%), "
+                         "so no experts are offloaded and generation runs at full GPU speed.")
+        elif ncm >= n:
+            notes.append(f"All routed experts stay in system RAM (--n-cpu-moe {n}, same as --cpu-moe); "
+                         f"the CPU reads only the {experts_used or 'few'} active experts per token. "
+                         f"Prompt batches stage one layer of experts on the GPU at a time (~{round(per_layer):,} MB).")
+        else:
+            rest = n - ncm
+            notes.append(f"Experts of the first {ncm} of {n} layers stay in system RAM (--n-cpu-moe {ncm}); the "
+                         f"experts of the last {rest} layer{'s' if rest != 1 else ''} use spare VRAM, which speeds up "
+                         "generation over --cpu-moe.")
+        kv_mb = plan.get("kv_total_mb") or 0
+        if nkvo:
+            alt = kv_gpu_alt["total_vram_mb"]
+            why = ("over the budget" if alt > usable else
+                   f"a tight fit ({pct(alt)}%) with no margin for compute buffers or other GPU users")
+            notes.append(
+                f"KV cache in system RAM (--no-kv-offload): {ctx:,} tokens of {ctk}/{ctv} KV is ~{kv_mb:,} MB. "
+                f"Keeping it on the GPU would need ~{alt:,} MB of {round(usable):,} MB usable, {why}; with it in RAM "
+                f"the attention weights fit at ~{tot:,} MB ({pct(tot)}%). Cost: attention reads the cache from system "
+                f"RAM, so generation and prompt processing are slower, and the gap grows as the context fills. "
+                f"A smaller context or q4_0 KV would let the cache move back to the GPU.")
+        else:
+            notes.append(f"KV cache on the GPU: {ctx:,} tokens of {ctk}/{ctv} KV is ~{kv_mb:,} MB.")
+        notes.append(
+            f"Estimated GPU footprint: weights {plan.get('weights_vram_mb', 0):,} MB + KV {plan.get('kv_vram_mb', 0):,} MB + "
+            f"compute {plan.get('compute_vram_mb', 0):,} MB = {tot:,} MB of {round(usable):,} MB usable ({pct(tot)}%)."
+            + ("" if feasible else " That is over budget."))
+        cold_mb = max(0.0, float(plan.get("total_ram_mb") or 0))
+        if cold_mb > max(avail_ram_mb, 1024.0):
+            notes.append(f"Weights and KV kept in RAM (~{round(cold_mb):,} MB) exceed free system RAM "
+                         f"({round(avail_ram_mb):,} MB); expect paging, or pick a smaller quant.")
+        if not feasible:
+            notes.append(f"Even with every expert and the KV cache in system RAM the GPU part needs ~{hot_all_cpu['total_vram_mb']:,} MB, "
+                         f"more than the {round(usable):,} MB usable. Reduce context, pick a smaller quant, or free VRAM.")
+        strategy = "moe_full_gpu" if ncm == 0 else ("moe_full_cpu_experts" if ncm >= n else "moe_partial_cpu_experts")
+        return {
+            "is_moe": True,
+            "feasible": feasible,
+            "strategy": strategy,
+            "kv_placement": "system_ram" if nkvo else "gpu",
+            "no_kv_offload": nkvo,
+            "experts": experts,
+            "experts_used": experts_used,
+            "active_expert_ratio": round(experts_used / experts, 4) if experts and experts_used else None,
+            "total_weights_mb": round(size_mb),
+            "weights_source": src,
+            "gpu_hot_path_mb": hot_all_cpu["total_vram_mb"],
+            "plan_vram_mb": tot,
+            "kv_on_gpu_alternative_mb": kv_gpu_alt["total_vram_mb"],
+            "cpu_cold_experts_mb": round(exp_mb),
+            "gpu_expert_layers": max(0, n - ncm),
+            "recommended_ncmoe": ncm,
+            "usable_vram_mb": round(usable),
+            "notes": notes,
+        }
+
+    def _dense_reasoning(
+        self, meta: dict[str, Any], fit: dict[str, Any], ngl: int, blocks: int, ctx: int, ctk: str, ctv: str,
+        goal: str, native_ctx: int, constraints: dict[str, Any],
+    ) -> list[str]:
+        usable = max(1, int(fit.get("usable_mb") or 1))
+        tot = int(fit.get("total_vram_mb") or 0)
+        out = []
+        if ngl >= blocks:
+            out.append(f"Dense model: every weight is used for every token, so all {blocks} layers go on the GPU "
+                       f"(-ngl 99); nothing is read from system RAM while generating.")
+        out.append(f"GPU footprint: weights {fit.get('weights_vram_mb', 0):,} MB + KV {fit.get('kv_vram_mb', 0):,} MB "
+                   f"({ctx:,} tokens, {ctk}/{ctv}) + compute {fit.get('compute_vram_mb', 0):,} MB = {tot:,} MB "
+                   f"of {usable:,} MB usable ({round(100 * tot / usable)}%).")
+        if constraints.get("ctx"):
+            why = "the size you asked for"
+        elif constraints.get("min_ctx"):
+            why = "your minimum"
+        else:
+            why = f"the {goal.replace('_', ' ')} default"
+        if native_ctx and ctx >= native_ctx:
+            why += f", which is the {native_ctx:,} tokens the model was trained for"
+        out.append(f"Context {ctx:,}: {why}.")
+        return out
 
     def _advise_avalon(
         self,
@@ -3658,6 +3892,12 @@ class OptimizerAgent:
             parts.append(f"-ngl {cfg.get('ngl')}")
         if int(cfg.get("ncmoe") or 0):
             parts.append(f"--n-cpu-moe {cfg.get('ncmoe')}")
+        elif cfg.get("preset") == "moe-split":
+            parts.append("experts in RAM (-ot exps=CPU)")
+        if (cfg.get("knobs") or {}).get("no_kv_offload"):
+            parts.append("--no-kv-offload")
+        if str((cfg.get("knobs") or {}).get("gpu_layers_draft", "")) == "0":
+            parts.append("-ngld 0")
         if cfg.get("threads"):
             parts.append(f"{cfg.get('threads')} threads")
         if cfg.get("ctk") or cfg.get("ctv"):
@@ -4023,7 +4263,10 @@ class OptimizerAgent:
             try:
                 rec = self.advise(engine=engine, goal=goal, model=model, constraints=constraints, user_prompt=msg, use_llm=True)
                 body = f"**{engine.upper()} recommendation ({rec['goal']})** for `{rec['model_key']}`:\n" \
-                    + "\n".join(f"- {n}" for n in rec.get("notes", [])[:5])
+                    + "\n".join(f"- {n}" for n in rec.get("notes", [])[:10])
+                if engine == "llama" and (rec.get("moe") or {}).get("feasible") is False:
+                    body += "\n- **This does not fit the current VRAM budget**, even with the offloads above."
+
                 if engine == "llama" and rec.get("config"):
                     fit = rec.get("fit") or {}
                     body += f"\n- Proposed launch: {self._cfg_summary(rec['config'])}"
