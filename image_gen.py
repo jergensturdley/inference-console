@@ -37,6 +37,9 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+
+import image_a1111
+import image_progress
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -54,7 +57,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.()+-]{0,95}$")
 # ComfyUI file names and subfolders as they come back in /history outputs
 FILE_RE = re.compile(r"^[^/\\\x00]{1,255}$")
 SUBFOLDER_RE = re.compile(r"^(?!.*\.\.)[^\\\x00]{0,255}$")
-VIEW_TYPES = ("output", "temp", "input")
+VIEW_TYPES = ("output", "temp", "input")      # ComfyUI; A1111 hosts serve "local" files
 MODEL_FOLDERS = ("checkpoints", "diffusion_models", "loras", "vae", "text_encoders")
 
 # Frontend-only node types: never sent to the server.
@@ -83,6 +86,10 @@ def setup(*, get_cfg, save_cfg, data_dir: Path, atomic_write=None):
     DEPS.save_cfg = save_cfg
     DEPS.data_dir = Path(data_dir)
     DEPS.atomic_write = atomic_write
+    image_a1111.setup(Path(data_dir))
+
+
+KINDS = {"comfyui": "ComfyUI", image_a1111.KIND: image_a1111.LABEL}
 
 
 # ---------------------------------------------------------------- config
@@ -99,8 +106,10 @@ def _norm_host(h: dict) -> dict:
         "id": str(h.get("id") or ""),
         "name": str(h.get("name") or h.get("id") or ""),
         "base_url": str(h.get("base_url") or ""),
-        "kind": "comfyui",
+        "kind": h.get("kind") if h.get("kind") in KINDS else "comfyui",
         "enabled": h.get("enabled", True) is not False,
+        "previews": h.get("previews", True) is not False,
+        "auth": str(h.get("auth") or ""),
     }
 
 
@@ -252,34 +261,235 @@ def _spec_order(spec: dict) -> list[tuple[str, list]]:
     return out
 
 
+DYNAMIC_COMBO = "COMFY_DYNAMICCOMBO_V3"
+
+
 def _is_widget(cfg) -> bool:
     typ = cfg[0] if isinstance(cfg, (list, tuple)) and cfg else cfg
-    return isinstance(typ, list) or typ in ("INT", "FLOAT", "STRING", "BOOLEAN", "COMBO")
+    if _opts(cfg).get("forceInput"):          # socket only, no widget slot
+        return False
+    return isinstance(typ, list) or typ in ("INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", DYNAMIC_COMBO)
+
+
+def _dyn_option(cfg, key) -> list[tuple[str, list]]:
+    """Inputs a V3 dynamic combo adds for the selected option (required, then optional)."""
+    for opt in _opts(cfg).get("options") or []:
+        if isinstance(opt, dict) and opt.get("key") == key:
+            ins = opt.get("inputs") or {}
+            return [(k, v) for sect in ("required", "optional") for k, v in (ins.get(sect) or {}).items()]
+    return []
+
+
+def _spec_map(spec: dict, inputs: dict) -> dict:
+    """Every input of a node by API name, dynamic combo children as 'parent.child' for the
+    option currently selected in `inputs`."""
+    out: dict = {}
+
+    def walk(items, prefix):
+        for name, cfg in items:
+            full = prefix + name
+            out[full] = cfg
+            typ = cfg[0] if isinstance(cfg, (list, tuple)) and cfg else cfg
+            if typ == DYNAMIC_COMBO and not isinstance(inputs.get(full), list):
+                walk(_dyn_option(cfg, inputs.get(full)), full + ".")
+    walk(_spec_order(spec), "")
+    return out
+
 
 
 def _opts(cfg) -> dict:
     return cfg[1] if isinstance(cfg, (list, tuple)) and len(cfg) > 1 and isinstance(cfg[1], dict) else {}
 
 
+WIDGET_TYPES = ("INT", "FLOAT", "STRING", "BOOLEAN", "COMBO")
+CONTROL_VALUES = ("fixed", "increment", "decrement", "randomize")
+SUBGRAPH_IN, SUBGRAPH_OUT = -10, -20
+MAX_SUBGRAPH_DEPTH = 16
+
+
+def _norm_link(l):
+    """[id, origin, origin_slot, target, target_slot, type] from either serialisation."""
+    if isinstance(l, list) and len(l) >= 5:
+        return [l[0], l[1], l[2], l[3], l[4], l[5] if len(l) > 5 else None]
+    if isinstance(l, dict) and "id" in l:
+        return [l["id"], l.get("origin_id"), l.get("origin_slot"), l.get("target_id"), l.get("target_slot"), l.get("type")]
+    return None
+
+
+def _subgraph_defs(ui: dict) -> dict:
+    out: dict = {}
+    stack = [ui]
+    while stack:
+        g = stack.pop()
+        for sg in (g.get("definitions") or {}).get("subgraphs") or []:
+            if isinstance(sg, dict) and sg.get("id") and sg["id"] not in out:
+                out[sg["id"]] = sg
+                stack.append(sg)
+    return out
+
+
+def _instance_overrides(inst: dict, sg: dict) -> tuple[dict, dict]:
+    """Values set on a subgraph instance: ({sg input index: value}, {(inner id, widget): value}).
+
+    Two serialisations exist: newer frontends list `properties.proxyWidgets` ([inner id or
+    "-1" for a subgraph input, widget name]) with matching `widgets_values`; others store one
+    value per widget-typed subgraph input, in input order. Anything that does not line up
+    exactly is ignored, so the inner widget values apply (what ComfyUI shows by default).
+    """
+    wv = inst.get("widgets_values")
+    if not isinstance(wv, list) or not wv:
+        return {}, {}
+    sg_inputs = sg.get("inputs") or []
+    by_name = {si.get("name"): i for i, si in enumerate(sg_inputs)}
+    proxy = (inst.get("properties") or {}).get("proxyWidgets")
+    if isinstance(proxy, list) and proxy:
+        if len(proxy) != len(wv):
+            return {}, {}
+        to_input, to_inner = {}, {}
+        for entry, val in zip(proxy, wv):
+            if not (isinstance(entry, list) and len(entry) == 2) or entry[1] == "control_after_generate":
+                continue
+            src, name = str(entry[0]), entry[1]
+            if src == "-1":
+                if name in by_name:
+                    to_input[by_name[name]] = val
+            else:
+                to_inner[(src, name)] = val
+        return to_input, to_inner
+    widget_idx = [i for i, si in enumerate(sg_inputs) if si.get("type") in WIDGET_TYPES or isinstance(si.get("type"), list)]
+    vals = list(wv)
+    if len(vals) != len(widget_idx):   # drop seed control values ("randomize") saved after INT inputs
+        vals = [v for j, v in enumerate(vals) if not (v in CONTROL_VALUES and j and isinstance(vals[j - 1], int))]
+    if len(vals) != len(widget_idx):
+        return {}, {}
+    return dict(zip(widget_idx, vals)), {}
+
+
+def _expand_instance(inst: dict, sg: dict, nodes: dict, links: dict):
+    """Replace one subgraph instance with its inner nodes (ids '<instance>:<inner>')."""
+    iid = str(inst["id"])
+    pre = iid + ":"
+    sg_name = sg.get("name") or "subgraph"
+    sg_inputs = sg.get("inputs") or []
+    ov_in, ov_inner = _instance_overrides(inst, sg)
+    inner_ids = set()
+    for n in sg.get("nodes") or []:
+        if not isinstance(n, dict) or "id" not in n:
+            continue
+        c = copy.deepcopy(n)
+        c["id"] = pre + str(n["id"])
+        c["_ic_sg"] = sg_name if not n.get("_ic_sg") else f"{sg_name} › {n['_ic_sg']}"
+        for i in c.get("inputs") or []:
+            if i.get("link") is not None:
+                i["link"] = f"{iid}/{i['link']}"
+        for o in c.get("outputs") or []:
+            o["links"] = [f"{iid}/{x}" for x in (o.get("links") or [])]
+        if inst.get("mode") == MODE_MUTED:
+            c["mode"] = MODE_MUTED
+        nodes[c["id"]] = c
+        inner_ids.add(c["id"])
+    for (src, name), val in ov_inner.items():
+        tgt = nodes.get(pre + src)
+        if tgt is not None:
+            tgt.setdefault("_ic_overrides", {})[name] = val
+            tgt.setdefault("_ic_exposed", {}).setdefault(name, None)
+    proxy = (inst.get("properties") or {}).get("proxyWidgets") or []
+    for entry in proxy if isinstance(proxy, list) else []:
+        if isinstance(entry, list) and len(entry) == 2 and str(entry[0]) != "-1" and entry[1] != "control_after_generate":
+            tgt = nodes.get(pre + str(entry[0]))
+            if tgt is not None:
+                tgt.setdefault("_ic_exposed", {}).setdefault(entry[1], None)
+    inst_in = {i.get("name"): i for i in inst.get("inputs") or []}
+    out_map: dict = {}
+    for raw in sg.get("links") or []:
+        l = _norm_link(raw)
+        if l is None:
+            continue
+        lid = f"{iid}/{l[0]}"
+        o, os_, t, ts, typ = l[1], l[2], l[3], l[4], l[5]
+        if o == SUBGRAPH_IN:
+            sgi = sg_inputs[os_] if isinstance(os_, int) and 0 <= os_ < len(sg_inputs) else None
+            if t == SUBGRAPH_OUT:      # input wired straight through to an output
+                pi = inst_in.get(sgi.get("name")) if sgi else None
+                if pi and pi.get("link") in links:
+                    out_map[ts] = (links[pi["link"]][1], links[pi["link"]][2])
+                continue
+            tgt = nodes.get(pre + str(t))
+            if tgt is None or sgi is None:
+                continue
+            tins = tgt.get("inputs") or []
+            tin = tins[ts] if isinstance(ts, int) and 0 <= ts < len(tins) else None
+            name = tin.get("name") if tin else None
+            pi = inst_in.get(sgi.get("name"))
+            if pi and pi.get("link") is not None and pi["link"] in links:
+                pl = links[pi["link"]]
+                links[lid] = [lid, pl[1], pl[2], tgt["id"], ts, typ]
+            else:
+                if tin is not None:
+                    tin["link"] = None
+                if name and os_ in ov_in:
+                    tgt.setdefault("_ic_overrides", {})[name] = ov_in[os_]
+            if name:
+                tgt.setdefault("_ic_exposed", {})[name] = sgi.get("label")
+        elif t == SUBGRAPH_OUT:
+            out_map[ts] = (pre + str(o), os_)
+        else:
+            links[lid] = [lid, pre + str(o), os_, pre + str(t), ts, typ]
+    for i in inst.get("inputs") or []:
+        if i.get("link") in links and links[i["link"]][3] == inst["id"]:
+            del links[i["link"]]
+    for k, pl in list(links.items()):
+        if pl[1] == inst["id"]:
+            m = out_map.get(pl[2])
+            if m is None:
+                del links[k]
+            else:
+                pl[1], pl[2] = m
+    del nodes[inst["id"]]
+
+
+def flatten_subgraphs(ui: dict) -> dict:
+    """Inline every active subgraph instance (recursively). Muted instances drop out, bypassed
+    instances stay as a bypassed node so their inputs pass through by type."""
+    defs = _subgraph_defs(ui)
+    if not defs or not any(isinstance(n, dict) and n.get("type") in defs for n in ui.get("nodes") or []):
+        return ui
+    nodes = {n["id"]: copy.deepcopy(n) for n in ui.get("nodes") or [] if isinstance(n, dict) and "id" in n}
+    links = {}
+    for raw in ui.get("links") or []:
+        l = _norm_link(raw)
+        if l is not None:
+            links[l[0]] = l
+    for _ in range(MAX_SUBGRAPH_DEPTH):
+        todo = [n for n in nodes.values() if n.get("type") in defs and n.get("mode") not in (MODE_MUTED, MODE_BYPASS)]
+        if not todo:
+            break
+        for n in todo:
+            _expand_instance(n, defs[n["type"]], nodes, links)
+    else:
+        raise ConvertError("subgraphs are nested too deeply (or recursive)")
+    for n in list(nodes.values()):     # inactive instances: keep for bypass routing, mark virtual
+        if n.get("type") in defs:
+            n["_ic_subgraph_instance"] = True
+    return {"nodes": list(nodes.values()), "links": list(links.values())}
+
+
 def ui_to_api(ui: dict, info: dict) -> dict:
     """Convert a ComfyUI UI-format workflow (the editor's save format) to an API prompt.
 
-    Handles muted and bypassed nodes, Reroute chains, legacy PrimitiveNode widgets, notes and
-    widgets converted to inputs. Subgraphs are refused with a clear message.
+    Handles subgraphs (flattened first; ids become '<instance>:<inner>' like ComfyUI's own
+    export), muted and bypassed nodes, Reroute chains, legacy PrimitiveNode widgets, notes and
+    widgets converted to inputs.
     """
     if not isinstance(ui, dict) or not isinstance(ui.get("nodes"), list):
         raise ConvertError("not a ComfyUI workflow (no nodes list)")
-    subgraphs = {sg.get("id") for sg in (ui.get("definitions") or {}).get("subgraphs") or []}
+    ui = flatten_subgraphs(ui)
     nodes = {n["id"]: n for n in ui["nodes"] if isinstance(n, dict) and "id" in n}
-    if subgraphs and any(n.get("type") in subgraphs for n in nodes.values()):
-        raise ConvertError("this workflow uses subgraphs, which the panel cannot flatten yet. "
-                           "In ComfyUI use Workflow > Export (API) and import that file here.")
     links: dict = {}
-    for l in ui.get("links") or []:
-        if isinstance(l, list) and len(l) >= 5:
+    for raw in ui.get("links") or []:
+        l = _norm_link(raw)
+        if l is not None:
             links[l[0]] = (l[1], l[2])                       # id -> (src node, src slot)
-        elif isinstance(l, dict) and "id" in l:
-            links[l["id"]] = (l.get("origin_id"), l.get("origin_slot"))
 
     def resolve(link_id, depth=0):
         """(src node id, slot) after skipping reroutes and bypassed nodes; None = no source."""
@@ -308,7 +518,7 @@ def ui_to_api(ui: dict, info: dict) -> dict:
     api: dict = {}
     for nid, n in nodes.items():
         typ = n.get("type")
-        if typ in VIRTUAL_NODES or n.get("mode") in (MODE_MUTED, MODE_BYPASS):
+        if typ in VIRTUAL_NODES or n.get("mode") in (MODE_MUTED, MODE_BYPASS) or n.get("_ic_subgraph_instance"):
             continue
         spec = info.get(typ)
         if spec is None:
@@ -318,25 +528,43 @@ def ui_to_api(ui: dict, info: dict) -> dict:
         named = wv if isinstance(wv, dict) else None             # some custom nodes save a dict
         wv = [] if named is not None else list(wv or [])
         inputs: dict = {}
-        for name, cfg in _spec_order(spec):
-            widget = _is_widget(cfg)
-            src = resolve(linked[name]) if name in linked else None
-            if widget and named is None and wv:
-                val = wv.pop(0)
-                if _opts(cfg).get("control_after_generate") and wv and wv[0] in (
-                        "fixed", "increment", "decrement", "randomize"):
-                    wv.pop(0)
-            elif named is not None and name in named:
-                val = named[name]
-            else:
-                val = None
-            if isinstance(src, tuple):
-                inputs[name] = [src[0], src[1]]
-            elif widget and val is not None:
-                inputs[name] = val
+        ov = n.get("_ic_overrides") or {}
+
+        def walk(items, prefix, n=n, linked=linked, wv=wv, named=named, inputs=inputs, ov=ov, nid=nid):
+            for name, cfg in items:
+                full = prefix + name
+                widget = _is_widget(cfg)
+                src = resolve(linked[full]) if full in linked else None
+                if widget and named is None and wv:
+                    val = wv.pop(0)
+                    if _opts(cfg).get("control_after_generate") and wv and wv[0] in CONTROL_VALUES:
+                        wv.pop(0)
+                elif named is not None and full in named:
+                    val = named[full]
+                else:
+                    val = None
+                if widget and full in ov and ov[full] is not None:
+                    val = ov[full]
+                if isinstance(src, tuple):
+                    inputs[full] = [src[0], src[1]]
+                elif widget and val is not None:
+                    inputs[full] = val
+                typ = cfg[0] if isinstance(cfg, (list, tuple)) and cfg else cfg
+                if typ == DYNAMIC_COMBO and not isinstance(src, tuple):
+                    walk(_dyn_option(cfg, val), full + ".")
+
+        walk(_spec_order(spec), "")
+        # Linked sockets the schema does not list up front (V3 autogrow inputs such as 'images.image0').
+        for name, link in linked.items():
+            if name not in inputs:
+                src = resolve(link)
+                if isinstance(src, tuple):
+                    inputs[name] = [src[0], src[1]]
         entry = {"class_type": typ, "inputs": inputs}
         if n.get("title"):
             entry["_meta"] = {"title": n["title"]}
+        if n.get("_ic_sg"):
+            entry["_ic"] = {"sg": n["_ic_sg"], "exposed": dict(n.get("_ic_exposed") or {})}
         api[str(nid)] = entry
     if not api:
         raise ConvertError("the workflow has no runnable nodes")
@@ -346,7 +574,8 @@ def ui_to_api(ui: dict, info: dict) -> dict:
 # ---------------------------------------------------------------- form fields
 SAMPLER_KEYS = ("seed", "noise_seed", "steps", "cfg", "sampler_name", "scheduler", "denoise")
 SIZE_KEYS = ("width", "height", "batch_size")
-MAIN_KEYS = {"seed", "noise_seed", "steps", "width", "height", "batch_size"}
+MAIN_KEYS = {"seed", "noise_seed", "steps", "width", "height", "batch_size", "aspect_ratio", "megapixels"}
+PRIMITIVE_NODES = {"PrimitiveInt", "PrimitiveFloat", "PrimitiveString", "PrimitiveStringMultiline", "PrimitiveBoolean"}
 
 
 def _neg_sources(api: dict) -> set[str]:
@@ -362,9 +591,11 @@ def _neg_sources(api: dict) -> set[str]:
         if nid in seen or nid not in api:
             continue
         seen.add(nid)
+        if api[nid]["class_type"] == "ConditioningZeroOut":     # zeroes whatever it is given
+            continue
         out.add(nid)
         for k, v in api[nid]["inputs"].items():
-            if isinstance(v, list) and k in ("conditioning", "conditioning_1", "conditioning_2", "text"):
+            if isinstance(v, list) and k in ("conditioning", "conditioning_1", "conditioning_2", "text", "value"):
                 stack.append(v[0])
     return out
 
@@ -374,18 +605,53 @@ def _title(api: dict, nid: str) -> str:
     return (n.get("_meta") or {}).get("title") or n["class_type"]
 
 
+def _consumer_names(api: dict) -> dict[str, set]:
+    """node id -> set of input names its outputs feed (to name primitive nodes by their use)."""
+    out: dict[str, set] = {}
+    for node in api.values():
+        for name, v in node["inputs"].items():
+            if isinstance(v, list) and len(v) == 2:
+                out.setdefault(str(v[0]), set()).add(name)
+    return out
+
+
+def _sort_key(k: str):
+    parts = k.split(":")
+    return (0, tuple(int(p) for p in parts)) if all(p.isdigit() for p in parts) else (1, (k,))
+
+
+_ACRONYMS = {"llm": "LLM", "vae": "VAE", "cfg": "CFG", "lora": "LoRA", "clip": "CLIP", "mtp": "MTP", "id": "ID"}
+
+
+def _pretty(name: str) -> str:
+    name = name.rsplit(".", 1)[-1]
+    words = re.sub(r"_\d+$", "", name).replace("_", " ").split()
+    if not words:
+        return name
+    out = [_ACRONYMS.get(w.lower(), w) for w in words]
+    if out[0] == words[0]:
+        out[0] = out[0][:1].upper() + out[0][1:]
+    return " ".join(out)
+
+
 def fields(api: dict, info: dict) -> list[dict]:
     """Editable inputs of an API prompt, grouped for a plain form.
 
-    group: prompt (text), main (seed/steps/size), model (model files and LoRA strengths),
-    image (LoadImage), advanced (other sampler knobs), other (every remaining widget).
+    group: prompt (text), image (LoadImage), main (seed/steps/size), options (inputs a subgraph
+    author exposed that fit no other group), model (model files and LoRA strengths), advanced
+    (other sampler knobs), other (every remaining top-level widget), internal (widgets inside a
+    subgraph that its author did not expose).
     """
     negs = _neg_sources(api)
+    consumers = _consumer_names(api)
     out: list[dict] = []
-    for nid in sorted(api, key=lambda k: (int(k) if k.isdigit() else 10**9, k)):
+    for nid in sorted(api, key=_sort_key):
         node = api[nid]
         spec = info.get(node["class_type"]) or {}
-        specs = dict(_spec_order(spec))
+        specs = _spec_map(spec, node["inputs"])
+        ic = node.get("_ic") or {}
+        exposed = ic.get("exposed") or {}
+        inner = bool(ic.get("sg"))
         for name, val in node["inputs"].items():
             if isinstance(val, list):
                 continue
@@ -393,9 +659,13 @@ def fields(api: dict, info: dict) -> list[dict]:
             if cfg is None:
                 continue
             typ = cfg[0] if isinstance(cfg, (list, tuple)) and cfg else cfg
+            if typ == DYNAMIC_COMBO:        # switching options changes the input set: keep as saved
+                continue
             o = _opts(cfg)
             f = {"key": f"{nid}.{name}", "node": nid, "input": name, "node_title": _title(api, nid),
                  "class_type": node["class_type"], "value": val}
+            if inner:
+                f["subgraph"] = ic["sg"]
             if isinstance(typ, list) or typ == "COMBO":
                 f["type"] = "combo"
                 f["choices"] = typ if isinstance(typ, list) else (o.get("options") or [])
@@ -410,25 +680,44 @@ def fields(api: dict, info: dict) -> list[dict]:
                 f["type"] = "bool"
             else:
                 continue
-            if node["class_type"] == "LoadImage" and name == "image":
-                f["group"], f["label"], f["type"] = "image", _title(api, nid), "image"
-            elif f["type"] == "text":
+            # A primitive node is named after what it feeds (PrimitiveInt -> width).
+            role_name = name
+            if node["class_type"] in PRIMITIVE_NODES:
+                used = consumers.get(nid) or set()
+                if len(used) == 1:
+                    role_name = next(iter(used))
+                elif used and {re.sub(r"_\d+$", "", u) for u in used} & MAIN_KEYS and len({re.sub(r"_\d+$", "", u) for u in used}) == 1:
+                    role_name = re.sub(r"_\d+$", "", next(iter(used)))
+            if node["class_type"] in PRIMITIVE_NODES and f["type"] == "string" and role_name in ("text", "prompt"):
+                f["type"] = "text"
+            label_x = exposed.get(name)
+            nice = _pretty(label_x) if label_x else None
+            if inner and name not in exposed:
+                f["group"] = "internal"
+                f["label"] = f"{_title(api, nid)} · {name.replace('_', ' ')}"
+            elif node["class_type"] == "LoadImage" and name == "image":
+                f["group"], f["label"], f["type"] = "image", nice or _title(api, nid), "image"
+            elif f["type"] == "text" and (node["class_type"] in PRIMITIVE_NODES or "TextEncode" in node["class_type"]
+                                          or name in ("text", "prompt", "positive", "negative")):
                 neg = nid in negs
                 f["group"] = "prompt"
                 f["role"] = "negative" if neg else "positive"
-                f["label"] = ("Negative prompt" if neg else "Prompt") if _title(api, nid) == node["class_type"] \
-                    else _title(api, nid)
-            elif name in MAIN_KEYS:
+                default = "Negative prompt" if neg else "Prompt"
+                f["label"] = _title(api, nid) if _title(api, nid) != node["class_type"] else (nice or default)
+            elif role_name in MAIN_KEYS:
                 f["group"] = "main"
-                f["label"] = "Seed" if name in ("seed", "noise_seed") else name.replace("_", " ").capitalize()
-                if name in ("seed", "noise_seed"):
+                f["label"] = "Seed" if role_name in ("seed", "noise_seed") else (nice or _pretty(role_name))
+                if role_name in ("seed", "noise_seed"):
                     f["role"] = "seed"
-            elif name in SAMPLER_KEYS or name in ("shift", "guidance"):
+            elif role_name in SAMPLER_KEYS or role_name in ("shift", "guidance"):
                 f["group"] = "advanced"
-                f["label"] = f"{name.replace('_', ' ')} ({_title(api, nid)})"
-            elif (name.endswith("_name") and f["type"] == "combo") or name.startswith("strength_"):
+                f["label"] = f"{(nice or role_name).replace('_', ' ')} ({_title(api, nid)})"
+            elif (role_name.endswith("_name") and f["type"] == "combo") or role_name.startswith("strength_"):
                 f["group"] = "model"
-                f["label"] = f"{_title(api, nid)} · {name.replace('_', ' ')}"
+                f["label"] = f"{_title(api, nid)} · {(nice or role_name).replace('_', ' ')}"
+            elif inner:
+                f["group"] = "options"
+                f["label"] = nice or (_title(api, nid) if _title(api, nid) != node["class_type"] else _pretty(name))
             else:
                 f["group"] = "other"
                 f["label"] = f"{_title(api, nid)} · {name.replace('_', ' ')}"
@@ -498,7 +787,7 @@ def _panel_path(name: str) -> Path:
     return _wf_dir() / f"{name}.json"
 
 
-def list_workflows(h: dict) -> dict:
+def list_workflows(h: dict, refresh_templates: bool = False) -> dict:
     user, err = [], None
     try:
         raw = _json(h, "GET", "/api/userdata?dir=workflows&recurse=true&split=false")
@@ -506,13 +795,183 @@ def list_workflows(h: dict) -> dict:
     except HTTPException as e:
         err = e.detail
     panel = sorted(p.stem for p in _wf_dir().glob("*.json"))
+    tpl = templates(h, refresh=refresh_templates)
     return {"user": [{"id": "user:" + p, "name": p[:-5]} for p in user],
             "panel": [{"id": "panel:" + p, "name": p} for p in panel],
+            "templates": [{"id": "template:" + t["name"], "name": t["title"], "ready": t.get("ready", False),
+                           "status": t.get("status") or ("ready" if t.get("ready") else "download"),
+                           "substitutes": t.get("substitutes") or {},
+                           "category": t.get("category"), "description": t.get("description"),
+                           "missing_models": t.get("missing_models") or [], "missing_nodes": t.get("missing_nodes") or []}
+                          for t in tpl["items"]],
+            "templates_state": tpl["state"], "templates_error": tpl["error"],
             "user_error": err}
+
+
+TEMPLATE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+TEMPLATE_TTL = 600.0
+MODELS_TTL = 60.0
+_tpl_cache: dict[str, dict] = {}
+_models_cache: dict[str, tuple[float, dict]] = {}
+
+
+def _walk_nodes(ui: dict):
+    """Active nodes of a UI workflow: skips muted/bypassed nodes and descends only into the
+    subgraphs that active instances use (a template's bypassed alternative is not required)."""
+    defs = _subgraph_defs(ui)
+    stack, seen = [(ui.get("nodes") or [], 0)], set()
+    while stack:
+        nodes, depth = stack.pop()
+        for n in nodes:
+            if not isinstance(n, dict) or n.get("mode") in (MODE_MUTED, MODE_BYPASS):
+                continue
+            yield n
+            t = n.get("type")
+            if t in defs and depth < MAX_SUBGRAPH_DEPTH and (t, depth) not in seen:
+                seen.add((t, depth))
+                stack.append((defs[t].get("nodes") or [], depth + 1))
+
+
+def required_models(ui) -> list[dict]:
+    """Model files a UI workflow declares (node properties.models, as ComfyUI templates ship)."""
+    out, seen = [], set()
+    if not isinstance(ui, dict) or is_api_format(ui):
+        return out
+    for n in _walk_nodes(ui):
+        for m in (n.get("properties") or {}).get("models") or []:
+            if isinstance(m, dict) and m.get("name") and m.get("directory"):
+                k = (m["directory"], m["name"])
+                if k not in seen:
+                    seen.add(k)
+                    out.append({"name": m["name"], "directory": m["directory"], "url": m.get("url")})
+    return out
+
+
+def installed_models(h: dict, folders) -> dict[str, set]:
+    key = h["base_url"]
+    with _lock:
+        hit = _models_cache.get(key)
+        cache = dict(hit[1]) if hit and time.monotonic() - hit[0] < MODELS_TTL else {}
+    for f in folders:
+        if f not in cache:
+            try:
+                cache[f] = set(_json(h, "GET", f"/models/{quote(f, safe='')}"))
+            except HTTPException:
+                cache[f] = set()
+    with _lock:
+        _models_cache[key] = (time.monotonic(), cache)
+    return cache
+
+
+_PRECISION = re.compile(r"^(fp\d+|bf16|int\d+|nvfp4|mxfp4|e\dm\dfn|scaled|mixed|convrot|gguf|q\d.*|"
+                        r"safetensors|ckpt|pt|pth|bin|gptq|w\d+a\d+|distilled)$")
+
+
+def model_family(name: str) -> tuple:
+    """Name tokens before the first precision/format token: 'krea2_turbo_fp8_scaled' -> (krea2, turbo)."""
+    base = name.rsplit("/", 1)[-1].lower()
+    base = re.sub(r"\.(safetensors|ckpt|pt|pth|bin|gguf|sft)$", "", base)
+    out = []
+    for t in re.split(r"[_\-.\s]+", base):
+        if not t:
+            continue
+        if _PRECISION.match(t):
+            break
+        out.append(t)
+    return tuple(out)
+
+
+def model_alternative(name: str, installed) -> str | None:
+    """An installed file of the same model family (another precision or format), if any."""
+    fam = model_family(name)
+    if len(fam) < 2:
+        return None
+    cands = sorted(x for x in installed if isinstance(x, str) and model_family(x) == fam)
+    return cands[0] if cands else None
+
+
+def missing_models(h: dict, ui) -> list[dict]:
+    req = required_models(ui)
+    if not req:
+        return []
+    have = installed_models(h, {m["directory"] for m in req})
+    out = []
+    for m in req:
+        inst = have.get(m["directory"], set())
+        if m["name"] not in inst:
+            out.append({**m, "alternative": model_alternative(m["name"], inst)})
+    return out
+
+
+def _template_candidates(index) -> list[dict]:
+    out, seen = [], set()
+    for cat in index if isinstance(index, list) else []:
+        if not isinstance(cat, dict) or cat.get("type") != "image":
+            continue
+        for t in cat.get("templates") or []:
+            name = t.get("name") if isinstance(t, dict) else None
+            if (not name or name in seen or not TEMPLATE_RE.match(name) or name.startswith("api_")
+                    or t.get("openSource") is False or t.get("requiresCustomNodes")
+                    or t.get("mediaType", "image") != "image"):
+                continue
+            seen.add(name)
+            out.append({"name": name, "title": t.get("title") or name, "description": (t.get("description") or "")[:300],
+                        "category": cat.get("title")})
+    return out
+
+
+def _scan_templates(h: dict, entry: dict):
+    try:
+        index = _json(h, "GET", "/templates/index.json")
+        info = object_info(h)
+        cands = _template_candidates(index)
+
+        def one(t):
+            try:
+                ui = _json(h, "GET", f"/templates/{t['name']}.json")
+            except HTTPException as e:
+                return {**t, "ready": False, "error": str(e.detail)[:200]}
+            defs = _subgraph_defs(ui) if isinstance(ui, dict) else {}
+            types = {n.get("type") for n in _walk_nodes(ui)} if isinstance(ui, dict) else set()
+            missing_nodes = sorted(x for x in types if x and x not in info and x not in VIRTUAL_NODES and x not in defs)
+            miss = missing_models(h, ui) if isinstance(ui, dict) else []
+            status = "download" if missing_nodes or any(not m["alternative"] for m in miss) else "subs" if miss else "ready"
+            return {**t, "ready": status == "ready", "status": status, "missing_nodes": missing_nodes,
+                    "missing_models": [m["name"] for m in miss],
+                    "substitutes": {m["name"]: m["alternative"] for m in miss if m["alternative"]}}
+
+        import concurrent.futures as cf
+        with cf.ThreadPoolExecutor(max_workers=16) as ex:
+            items = list(ex.map(one, cands))
+        entry.update(items=items, state="done", at=time.monotonic(), error=None)
+    except HTTPException as e:
+        entry.update(state="error", error=str(e.detail), at=time.monotonic())
+    except Exception as e:   # never let a scan thread die silently
+        entry.update(state="error", error=f"{type(e).__name__}: {e}"[:300], at=time.monotonic())
+
+
+def templates(h: dict, refresh: bool = False) -> dict:
+    """Official ComfyUI image templates with a readiness check (models + nodes installed).
+
+    Scans in the background (one request per template); callers get the last result plus
+    state 'scanning' until it finishes."""
+    key = h["base_url"]
+    with _lock:
+        entry = _tpl_cache.get(key)
+        stale = entry is None or refresh or (entry["state"] != "scanning" and time.monotonic() - entry["at"] > TEMPLATE_TTL)
+        if stale and not (entry and entry["state"] == "scanning"):
+            entry = {"state": "scanning", "items": (entry or {}).get("items") or [], "at": time.monotonic(), "error": None}
+            _tpl_cache[key] = entry
+            threading.Thread(target=_scan_templates, args=(h, entry), daemon=True, name="image-templates").start()
+        return {"state": entry["state"], "items": list(entry["items"]), "error": entry["error"]}
 
 
 def load_workflow(h: dict, wf_id: str):
     src, _, name = (wf_id or "").partition(":")
+    if src == "template":
+        if not TEMPLATE_RE.match(name):
+            raise HTTPException(400, "invalid template name")
+        return _json(h, "GET", f"/templates/{name}.json")
     if src == "user":
         if not name.endswith(".json") or ".." in name or name.startswith("/"):
             raise HTTPException(400, "invalid workflow path")
@@ -522,7 +981,7 @@ def load_workflow(h: dict, wf_id: str):
         if not p.exists():
             raise HTTPException(404, "workflow not found")
         return json.loads(p.read_text())
-    raise HTTPException(400, "workflow id must start with user: or panel:")
+    raise HTTPException(400, "workflow id must start with user:, panel: or template:")
 
 
 def to_api(h: dict, wf) -> tuple[dict, dict]:
@@ -552,6 +1011,19 @@ def _outputs(entry: dict) -> list[dict]:
 
 
 def job_status(h: dict, prompt_id: str) -> dict:
+    st = _job_status(h, prompt_id)
+    w = watcher(h, create=False)
+    snap = w.snapshot(prompt_id) if w else None
+    if snap and st["state"] in ("running", "queued", "unknown"):
+        # ComfyUI drops a prompt from /queue a moment before /history has it: the websocket
+        # already knows it ran, so report it as still running instead of "unknown"
+        if st["state"] == "unknown" and (snap["started"] or snap["finished"]):
+            st["state"] = "running"
+        st["progress"] = snap
+    return st
+
+
+def _job_status(h: dict, prompt_id: str) -> dict:
     hist = _json(h, "GET", f"/history/{quote(prompt_id, safe='')}")
     if isinstance(hist, dict) and prompt_id in hist:
         e = hist[prompt_id]
@@ -587,8 +1059,30 @@ def job_status(h: dict, prompt_id: str) -> dict:
     return {"state": "unknown", "outputs": []}
 
 
+_watchers: dict[str, "image_progress.Watcher"] = {}
+
+
+def watcher(h: dict, create: bool = True):
+    """The websocket progress watcher for a ComfyUI host (None when unavailable)."""
+    if not image_progress.available():
+        return None
+    key = h["id"] + "|" + h["base_url"]
+    with _lock:
+        w = _watchers.get(key)
+        if w is None and create:
+            w = _watchers[key] = image_progress.Watcher(h["base_url"])
+        return w
+
+
 def submit(h: dict, api: dict) -> dict:
-    r = _req(h, "POST", "/prompt", json={"prompt": _strip_meta(api), "client_id": "inference-console-" + uuid.uuid4().hex[:8]})
+    """POST /prompt. With a live websocket watcher the job is queued under its client id (so
+    progress and previews reach the panel) and asks for latent previews."""
+    w = watcher(h) if h.get("previews", True) else None
+    live = bool(w and w.ensure())
+    body = {"prompt": _strip_meta(api), "client_id": w.client_id if live else "inference-console-" + uuid.uuid4().hex[:8]}
+    if live:
+        body["extra_data"] = {"preview_method": "auto"}
+    r = _req(h, "POST", "/prompt", json=body)
     try:
         body = r.json()
     except ValueError:
@@ -604,7 +1098,9 @@ def submit(h: dict, api: dict) -> dict:
         raise HTTPException(422, "; ".join(x for x in lines if x)[:1200])
     if not body.get("prompt_id"):
         raise HTTPException(502, f"{h['name']}: /prompt returned no prompt_id")
-    return {"prompt_id": body["prompt_id"], "number": body.get("number")}
+    if live:
+        w.track(body["prompt_id"], api)
+    return {"prompt_id": body["prompt_id"], "number": body.get("number"), "live": live}
 
 
 # ---------------------------------------------------------------- API
@@ -615,14 +1111,20 @@ class HostBody(BaseModel):
     name: str | None = None
     base_url: str | None = None
     enabled: bool | None = None
+    kind: str | None = None            # comfyui | a1111
+    auth: str | None = None            # a1111 --api-auth "user:password"; None = keep, "" = clear
+    previews: bool | None = None       # comfyui: live latent previews over the websocket
 
 
 class TestBody(BaseModel):
     base_url: str
+    kind: str = "comfyui"
+    auth: str | None = None
+    id: str | None = None              # reuse the stored auth when auth is omitted
 
 
 class GenerateBody(BaseModel):
-    workflow: str | None = None        # user:<path> | panel:<name>
+    workflow: str | None = None        # user:<path> | panel:<name> | template:<name> | builtin:txt2img
     api: dict | None = None            # or an inline API prompt
     values: dict = {}
     runs: int = 1                      # queue N prompts
@@ -640,7 +1142,34 @@ class FreeBody(BaseModel):
 
 
 def public_host(h: dict, status: dict | None = None) -> dict:
-    return {**h, "status": status}
+    out = {k: v for k, v in h.items() if k != "auth"}
+    out["has_auth"] = bool(h.get("auth"))
+    out["kind_label"] = KINDS.get(h.get("kind"), "ComfyUI")
+    out["status"] = status
+    return out
+
+
+def _is_a1(h: dict) -> bool:
+    return h.get("kind") == image_a1111.KIND
+
+
+def _probe_host(h: dict) -> dict:
+    if not h["enabled"]:
+        return {"reachable": False, "disabled": True}
+    return image_a1111.probe(h) if _is_a1(h) else probe(h["base_url"])
+
+
+def _check_kind(kind: str | None) -> str:
+    if kind not in KINDS:
+        raise HTTPException(400, f"kind must be one of {', '.join(KINDS)}")
+    return kind
+
+
+def _check_auth(auth: str) -> str:
+    auth = auth.strip()
+    if auth and (":" not in auth or len(auth) > 256 or any(c in auth for c in "\r\n")):
+        raise HTTPException(400, "auth must be user:password")
+    return auth
 
 
 @router.get("")
@@ -648,17 +1177,24 @@ def api_list(probe_hosts: bool = True):
     hs = hosts()
     if not probe_hosts:
         return {"hosts": [public_host(h) for h in hs]}
-    return {"hosts": [public_host(h, probe(h["base_url"]) if h["enabled"] else {"reachable": False, "disabled": True})
-                      for h in hs]}
+    import concurrent.futures as cf
+    with cf.ThreadPoolExecutor(max_workers=max(1, min(8, len(hs)))) as ex:
+        sts = list(ex.map(_probe_host, hs))
+    return {"hosts": [public_host(h, st) for h, st in zip(hs, sts)], "progress_available": image_progress.available()}
 
 
 @router.post("")
 def api_add(b: HostBody):
     url = norm_base_url(b.base_url or "")
+    kind = _check_kind(b.kind or "comfyui")
     if any(h["base_url"] == url for h in hosts()):
-        raise HTTPException(409, "that ComfyUI server is already added")
-    name = (b.name or "").strip()[:64] or (urlsplit(url).hostname or "ComfyUI")
-    h = {"id": _new_id(name, url), "name": name, "base_url": url, "enabled": b.enabled is not False}
+        raise HTTPException(409, "that server is already added")
+    name = (b.name or "").strip()[:64] or (urlsplit(url).hostname or KINDS[kind])
+    h = {"id": _new_id(name, url), "name": name, "base_url": url, "enabled": b.enabled is not False, "kind": kind}
+    if b.previews is not None:
+        h["previews"] = b.previews
+    if kind == image_a1111.KIND and b.auth:
+        h["auth"] = _check_auth(b.auth)
     raw = [x for x in (_section().get("hosts") or []) if isinstance(x, dict)]
     _store_hosts(raw + [h])
     return public_host(_norm_host(h))
@@ -673,8 +1209,16 @@ def api_edit(host_id: str, b: HostBody):
     if b.base_url is not None:
         url = norm_base_url(b.base_url)
         if any(h["base_url"] == url and h["id"] != host_id for h in hosts()):
-            raise HTTPException(409, "that ComfyUI server is already added")
+            raise HTTPException(409, "that server is already added")
         cur["base_url"] = url
+    if b.kind is not None:
+        cur["kind"] = _check_kind(b.kind)
+    if b.auth is not None:
+        cur["auth"] = _check_auth(b.auth)
+        if not cur["auth"]:
+            cur.pop("auth")
+    if b.previews is not None:
+        cur["previews"] = b.previews
     if b.name is not None:
         cur["name"] = b.name.strip()[:64] or cur.get("name") or host_id
     if b.enabled is not None:
@@ -694,12 +1238,18 @@ def api_delete(host_id: str):
 
 @router.post("/test")
 def api_test(b: TestBody):
-    return probe(norm_base_url(b.base_url))
+    url, kind = norm_base_url(b.base_url), _check_kind(b.kind)
+    if kind == image_a1111.KIND:
+        auth = _check_auth(b.auth) if b.auth is not None else ((get_host(b.id) or {}).get("auth", "") if b.id else "")
+        return image_a1111.probe({"id": "_test", "name": url, "base_url": url, "auth": auth})
+    return probe(url)
 
 
 @router.get("/{host_id}/models")
 def api_models(host_id: str):
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        return image_a1111.models(h)
     folders = _json(h, "GET", "/models")
     out = {}
     for f in MODEL_FOLDERS:
@@ -712,17 +1262,35 @@ def api_models(host_id: str):
 
 
 @router.get("/{host_id}/workflows")
-def api_workflows(host_id: str):
-    return list_workflows(_host_or_404(host_id))
+def api_workflows(host_id: str, refresh: bool = False):
+    h = _host_or_404(host_id)
+    if _is_a1(h):
+        return {"builtin": [{"id": image_a1111.WORKFLOW_ID, "name": "Text to image"}], "user": [], "panel": [],
+                "templates": [], "templates_state": "none", "templates_error": None, "user_error": None}
+    return list_workflows(h, refresh_templates=refresh)
 
 
 @router.get("/{host_id}/form")
 def api_form(host_id: str, workflow: str, refresh: bool = False):
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        if workflow != image_a1111.WORKFLOW_ID:
+            raise HTTPException(400, f"{KINDS[h['kind']]} hosts only offer {image_a1111.WORKFLOW_ID}")
+        _, flds = image_a1111.form(h)
+        return {"workflow": workflow, "fields": flds, "outputs": ["p"], "missing_models": []}
     if refresh:
         object_info(h, refresh=True)
-    api, info = to_api(h, load_workflow(h, workflow))
-    return {"workflow": workflow, "fields": fields(api, info),
+        with _lock:
+            _models_cache.pop(h["base_url"], None)
+    wf = load_workflow(h, workflow)
+    api, info = to_api(h, wf)
+    flds = fields(api, info)
+    for f in flds:      # a model the workflow names but this server lacks: suggest the installed sibling
+        if f["type"] == "combo" and f.get("choices") and f["value"] not in f["choices"] and isinstance(f["value"], str):
+            alt = model_alternative(f["value"], f["choices"])
+            if alt:
+                f["suggested"] = alt
+    return {"workflow": workflow, "fields": flds, "missing_models": missing_models(h, wf),
             "outputs": [k for k, v in api.items() if (info.get(v["class_type"]) or {}).get("output_node")]}
 
 
@@ -731,15 +1299,22 @@ def api_generate(host_id: str, b: GenerateBody):
     h = _host_or_404(host_id)
     if not h["enabled"]:
         raise HTTPException(409, f"{h['name']} is disabled")
-    if b.api is not None:
-        api, info = to_api(h, b.api)
-    elif b.workflow:
-        api, info = to_api(h, load_workflow(h, b.workflow))
+    if _is_a1(h):
+        if b.api is not None or (b.workflow or image_a1111.WORKFLOW_ID) != image_a1111.WORKFLOW_ID:
+            raise HTTPException(400, f"{KINDS[h['kind']]} hosts only offer {image_a1111.WORKFLOW_ID}")
+        api, flds = image_a1111.form(h)
+        do_submit = image_a1111.submit
     else:
-        raise HTTPException(400, "pass a workflow id or an api prompt")
-    if not any((info.get(v["class_type"]) or {}).get("output_node") for v in api.values()):
-        raise HTTPException(422, "the workflow has no output node (add a Save Image or Preview Image node)")
-    flds = fields(api, info)
+        if b.api is not None:
+            api, info = to_api(h, b.api)
+        elif b.workflow:
+            api, info = to_api(h, load_workflow(h, b.workflow))
+        else:
+            raise HTTPException(400, "pass a workflow id or an api prompt")
+        if not any((info.get(v["class_type"]) or {}).get("output_node") for v in api.values()):
+            raise HTTPException(422, "the workflow has no output node (add a Save Image or Preview Image node)")
+        flds = fields(api, info)
+        do_submit = submit
     api = apply_values(api, b.values, flds)
     runs = max(1, min(MAX_RUNS, int(b.runs or 1)))
     seeds = [f for f in flds if f.get("role") == "seed"]
@@ -750,12 +1325,12 @@ def api_generate(host_id: str, b: GenerateBody):
         for f in seeds:
             base = int(cur[f["node"]]["inputs"][f["input"]])
             hi = min(int(f.get("max", SEED_MAX)), SEED_MAX)
-            if b.randomize_seed:
+            if b.randomize_seed or base < 0:          # -1 = "random" on A1111
                 val = fresh.setdefault(base, random.randint(0, hi))
             else:
                 val = (base + i) % (hi + 1)
             cur[f["node"]]["inputs"][f["input"]] = val
-        res = submit(h, cur)
+        res = do_submit(h, cur)
         res["seeds"] = {f["key"]: cur[f["node"]]["inputs"][f["input"]] for f in seeds}
         jobs.append(res)
     return {"jobs": jobs}
@@ -765,12 +1340,29 @@ def api_generate(host_id: str, b: GenerateBody):
 def api_job(host_id: str, prompt_id: str):
     if not re.match(r"^[A-Za-z0-9-]{1,64}$", prompt_id):
         raise HTTPException(400, "invalid prompt id")
-    return job_status(_host_or_404(host_id), prompt_id)
+    h = _host_or_404(host_id)
+    return image_a1111.job_status(h, prompt_id) if _is_a1(h) else job_status(h, prompt_id)
+
+
+@router.get("/{host_id}/jobs/{prompt_id}/preview")
+def api_job_preview(host_id: str, prompt_id: str):
+    """Newest latent preview of a running job (from the websocket watcher)."""
+    h = _host_or_404(host_id)
+    if _is_a1(h):
+        pv = image_a1111.preview(h, prompt_id)
+    else:
+        w = watcher(h, create=False)
+        pv = w.preview(prompt_id) if w else None
+    if pv is None:
+        raise HTTPException(404, "no preview yet")
+    return Response(pv[0], media_type=pv[1], headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/{host_id}/history")
 def api_history(host_id: str, limit: int = 24):
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        return {"items": image_a1111.history(h, max(1, min(200, limit)))}
     hist = _json(h, "GET", f"/history?max_items={max(1, min(200, limit))}")
     items = []
     for pid, e in (hist or {}).items():
@@ -788,6 +1380,12 @@ def api_history(host_id: str, limit: int = 24):
 @router.get("/{host_id}/view")
 def api_view(host_id: str, filename: str, subfolder: str = "", type: str = "output"):
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        if type != "local":
+            raise HTTPException(400, "invalid file reference")
+        data, ctype = image_a1111.view(h, filename)
+        return Response(data, media_type=ctype, headers={"Cache-Control": "private, max-age=86400",
+                                                         "X-Content-Type-Options": "nosniff"})
     if not FILE_RE.match(filename) or filename in (".", "..") or not SUBFOLDER_RE.match(subfolder) \
             or subfolder.startswith("/") or type not in VIEW_TYPES:
         raise HTTPException(400, "invalid file reference")
@@ -807,6 +1405,8 @@ def api_view(host_id: str, filename: str, subfolder: str = "", type: str = "outp
 async def api_upload(host_id: str, request: Request, filename: str):
     """Raw image body -> ComfyUI input/ (for LoadImage). Returns the stored name."""
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        raise HTTPException(400, "image inputs are only supported on ComfyUI hosts")
     if not FILE_RE.match(filename) or not re.search(r"\.(png|jpe?g|webp|gif|bmp)$", filename, re.I):
         raise HTTPException(400, "filename must be a png/jpg/webp/gif/bmp file name")
     data = await request.body()
@@ -826,6 +1426,8 @@ async def api_upload(host_id: str, request: Request, filename: str):
 @router.post("/{host_id}/interrupt")
 def api_interrupt(host_id: str, prompt_id: str | None = None):
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        return {"ok": image_a1111.interrupt(h, prompt_id)}
     if prompt_id:   # drop it from the pending queue too (no-op when it is already running)
         _req(h, "POST", "/queue", json={"delete": [prompt_id]})
     r = _req(h, "POST", "/interrupt", json={"prompt_id": prompt_id} if prompt_id else {})
@@ -835,6 +1437,9 @@ def api_interrupt(host_id: str, prompt_id: str | None = None):
 @router.post("/{host_id}/free")
 def api_free(host_id: str, b: FreeBody):
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        image_a1111.free(h)
+        return {"ok": True}
     r = _req(h, "POST", "/free", json={"unload_models": b.unload_models, "free_memory": b.free_memory})
     if r.status_code >= 400:
         raise HTTPException(502, f"{h['name']}: /free HTTP {r.status_code}")
@@ -845,6 +1450,8 @@ def api_free(host_id: str, b: FreeBody):
 def api_import(host_id: str, b: ImportBody):
     """Store a workflow panel-side. Accepts UI format or Export (API) format; validated first."""
     h = _host_or_404(host_id)
+    if _is_a1(h):
+        raise HTTPException(400, "workflows can only be imported into ComfyUI hosts")
     if len(json.dumps(b.workflow)) > MAX_IMPORT:
         raise HTTPException(413, "workflow too large")
     api, info = to_api(h, b.workflow)

@@ -1,0 +1,1424 @@
+{
+"id": "08988737-a544-4ab1-99fb-22d67b7c36e3",
+"revision": 0,
+"last_node_id": 50,
+"last_link_id": 86,
+"nodes": [
+{
+"id": 29,
+"type": "SaveImage",
+"mode": 0,
+"inputs": [
+{
+"name": "images",
+"type": "IMAGE",
+"link": 44
+}
+],
+"outputs": [
+{
+"name": "images",
+"type": "IMAGE",
+"links": null
+}
+],
+"properties": {},
+"widgets_values": [
+"Krea2_turbo"
+]
+},
+{
+"id": 30,
+"type": "b0e5ca93-2731-42b9-8e0a-d28ea851ff81",
+"mode": 0,
+"inputs": [
+{
+"label": "prompt_enhance",
+"name": "value_1",
+"type": "BOOLEAN",
+"widget": {
+"name": "value_1"
+},
+"link": null
+},
+{
+"label": "LLM_thinking_mode",
+"name": "thinking",
+"type": "BOOLEAN",
+"widget": {
+"name": "thinking"
+},
+"link": null
+},
+{
+"label": "LLM_max_token",
+"name": "max_length_1",
+"type": "INT",
+"widget": {
+"name": "max_length_1"
+},
+"link": null
+},
+{
+"label": "width",
+"name": "width_1",
+"type": "INT",
+"widget": {
+"name": "width_1"
+},
+"link": 85
+},
+{
+"label": "height",
+"name": "height_1",
+"type": "INT",
+"widget": {
+"name": "height_1"
+},
+"link": 86
+},
+{
+"label": "seed",
+"name": "seed_1",
+"type": "INT",
+"widget": {
+"name": "seed_1"
+},
+"link": null
+},
+{
+"label": "enable_lora",
+"name": "value_3",
+"type": "BOOLEAN",
+"widget": {
+"name": "value_3"
+},
+"link": null
+},
+{
+"label": "lora_name",
+"name": "lora_name_1",
+"type": "COMBO",
+"widget": {
+"name": "lora_name_1"
+},
+"link": null
+},
+{
+"label": "strength_model",
+"name": "strength_model_1",
+"type": "FLOAT",
+"widget": {
+"name": "strength_model_1"
+},
+"link": null
+},
+{
+"label": "lora_trigger_word",
+"name": "string_b_1",
+"type": "STRING",
+"widget": {
+"name": "string_b_1"
+},
+"link": null
+}
+],
+"outputs": [
+{
+"name": "IMAGE",
+"type": "IMAGE",
+"links": [
+44
+]
+}
+],
+"properties": {},
+"widgets_values": [
+"A high-resolution, surreal digital illustration showing a hu",
+true,
+false,
+512,
+1024,
+1024,
+594361197674106,
+false,
+"krea2_darkbrush.safetensors",
+0.8,
+"muted minimalist sketch style",
+"krea2_turbo_fp8_scaled.safetensors",
+"qwen3vl_4b_fp8_scaled.safetensors",
+"qwen_image_vae.safetensors"
+]
+},
+{
+"id": 49,
+"type": "ResolutionSelector",
+"mode": 0,
+"inputs": [],
+"outputs": [
+{
+"name": "width",
+"type": "INT",
+"links": [
+85
+]
+},
+{
+"name": "height",
+"type": "INT",
+"links": [
+86
+]
+}
+],
+"properties": {},
+"widgets_values": [
+"1:1 (Square)",
+1,
+8
+]
+}
+],
+"links": [
+[
+44,
+30,
+0,
+29,
+0,
+"IMAGE"
+],
+[
+85,
+49,
+0,
+30,
+3,
+"INT"
+],
+[
+86,
+49,
+1,
+30,
+4,
+"INT"
+]
+],
+"definitions": {
+"subgraphs": [
+{
+"id": "b0e5ca93-2731-42b9-8e0a-d28ea851ff81",
+"version": 1,
+"revision": 0,
+"name": "Text to Image (Krea-2 Turbo)",
+"inputNode": {
+"id": -10
+},
+"outputNode": {
+"id": -20
+},
+"inputs": [
+{
+"id": "b0f5c754-5322-440c-8c1c-ba732e910d33",
+"name": "value",
+"type": "STRING",
+"linkIds": [
+45
+]
+},
+{
+"id": "47b0e74d-ef80-4423-a7a6-9bd1673092bb",
+"name": "value_1",
+"type": "BOOLEAN",
+"linkIds": [
+46
+],
+"label": "prompt_enhance"
+},
+{
+"id": "bece097f-5c57-4aeb-9113-16499634a69c",
+"name": "thinking",
+"type": "BOOLEAN",
+"linkIds": [
+73
+],
+"label": "LLM_thinking_mode"
+},
+{
+"id": "9b4edd63-9421-47d9-8c41-5a44510fcba9",
+"name": "max_length_1",
+"type": "INT",
+"linkIds": [
+74
+],
+"label": "LLM_max_token"
+},
+{
+"id": "2a2c225e-95ca-4c45-ab19-5072a890b064",
+"name": "width_1",
+"type": "INT",
+"linkIds": [
+75
+],
+"label": "width"
+},
+{
+"id": "acdd37ed-8b29-4b6d-8d6a-51aacaaefc73",
+"name": "height_1",
+"type": "INT",
+"linkIds": [
+76
+],
+"label": "height"
+},
+{
+"id": "08bcb3eb-ae87-41cc-b695-d1f934f05e35",
+"name": "seed_1",
+"type": "INT",
+"linkIds": [
+77
+],
+"label": "seed"
+},
+{
+"id": "c7f9b617-8ef0-4b9e-944d-b85f01c7a9be",
+"name": "value_3",
+"type": "BOOLEAN",
+"linkIds": [
+78
+],
+"label": "enable_lora"
+},
+{
+"id": "04ec0239-3e74-4a97-90b8-74e881e22e7e",
+"name": "lora_name_1",
+"type": "COMBO",
+"linkIds": [
+79
+],
+"label": "lora_name"
+},
+{
+"id": "61e23017-849c-4879-bbef-3801e2b75198",
+"name": "strength_model_1",
+"type": "FLOAT",
+"linkIds": [
+80
+],
+"label": "strength_model"
+},
+{
+"id": "9396dc65-64f2-4fb2-84d7-4a8fa853bd28",
+"name": "string_b_1",
+"type": "STRING",
+"linkIds": [
+81
+],
+"label": "lora_trigger_word"
+},
+{
+"id": "f4e9f716-afa5-48ca-a314-64f4659b0c99",
+"name": "unet_name",
+"type": "COMBO",
+"linkIds": [
+82
+]
+},
+{
+"id": "add6cb96-21da-41c2-9ef9-60dfe1cb7535",
+"name": "clip_name",
+"type": "COMBO",
+"linkIds": [
+83
+]
+},
+{
+"id": "81640110-5a4d-45c0-9d7c-59966875bf0f",
+"name": "vae_name",
+"type": "COMBO",
+"linkIds": [
+84
+]
+}
+],
+"outputs": [
+{
+"id": "e4073813-752d-4584-96b5-6e42eac355dd",
+"name": "IMAGE",
+"type": "IMAGE",
+"linkIds": [
+43
+],
+"localized_name": "IMAGE"
+}
+],
+"nodes": [
+{
+"id": 6,
+"type": "CLIPTextEncode",
+"mode": 0,
+"inputs": [
+{
+"name": "clip",
+"type": "CLIP",
+"link": 10
+},
+{
+"name": "text",
+"type": "STRING",
+"widget": {
+"name": "text"
+},
+"link": 72
+}
+],
+"outputs": [
+{
+"name": "CONDITIONING",
+"type": "CONDITIONING",
+"links": [
+4,
+13
+]
+}
+],
+"properties": {},
+"widgets_values": [
+"A high-resolution, surreal digital illustration showing a hu"
+]
+},
+{
+"id": 5,
+"type": "EmptyLatentImage",
+"mode": 0,
+"inputs": [
+{
+"name": "width",
+"type": "INT",
+"widget": {
+"name": "width"
+},
+"link": 75
+},
+{
+"name": "height",
+"type": "INT",
+"widget": {
+"name": "height"
+},
+"link": 76
+}
+],
+"outputs": [
+{
+"name": "LATENT",
+"type": "LATENT",
+"links": [
+2
+]
+}
+],
+"properties": {},
+"widgets_values": [
+1024,
+1024,
+1
+]
+},
+{
+"id": 3,
+"type": "KSampler",
+"mode": 0,
+"inputs": [
+{
+"name": "model",
+"type": "MODEL",
+"link": 30
+},
+{
+"name": "positive",
+"type": "CONDITIONING",
+"link": 4
+},
+{
+"name": "negative",
+"type": "CONDITIONING",
+"link": 14
+},
+{
+"name": "latent_image",
+"type": "LATENT",
+"link": 2
+},
+{
+"name": "seed",
+"type": "INT",
+"widget": {
+"name": "seed"
+},
+"link": 77
+}
+],
+"outputs": [
+{
+"name": "LATENT",
+"type": "LATENT",
+"links": [
+7
+]
+}
+],
+"properties": {},
+"widgets_values": [
+735915477938686,
+"randomize",
+8,
+1,
+"euler",
+"simple",
+1
+]
+},
+{
+"id": 8,
+"type": "VAEDecode",
+"mode": 0,
+"inputs": [
+{
+"name": "samples",
+"type": "LATENT",
+"link": 7
+},
+{
+"name": "vae",
+"type": "VAE",
+"link": 12
+}
+],
+"outputs": [
+{
+"name": "IMAGE",
+"type": "IMAGE",
+"links": [
+43
+]
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 10,
+"type": "UNETLoader",
+"mode": 0,
+"inputs": [
+{
+"name": "unet_name",
+"type": "COMBO",
+"widget": {
+"name": "unet_name"
+},
+"link": 82
+}
+],
+"outputs": [
+{
+"name": "MODEL",
+"type": "MODEL",
+"links": [
+16,
+28
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "krea2_turbo_fp8_scaled.safetensors",
+"url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_fp8_scaled.safetensors",
+"directory": "diffusion_models"
+}
+]
+},
+"widgets_values": [
+"krea2_turbo_fp8_scaled.safetensors",
+"default"
+]
+},
+{
+"id": 11,
+"type": "CLIPLoader",
+"mode": 0,
+"inputs": [
+{
+"name": "clip_name",
+"type": "COMBO",
+"widget": {
+"name": "clip_name"
+},
+"link": 83
+}
+],
+"outputs": [
+{
+"name": "CLIP",
+"type": "CLIP",
+"links": [
+10,
+18
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "qwen3vl_4b_fp8_scaled.safetensors",
+"url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+"directory": "text_encoders"
+}
+]
+},
+"widgets_values": [
+"qwen3vl_4b_fp8_scaled.safetensors",
+"krea2",
+"default"
+]
+},
+{
+"id": 12,
+"type": "VAELoader",
+"mode": 0,
+"inputs": [
+{
+"name": "vae_name",
+"type": "COMBO",
+"widget": {
+"name": "vae_name"
+},
+"link": 84
+}
+],
+"outputs": [
+{
+"name": "VAE",
+"type": "VAE",
+"links": [
+12
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "qwen_image_vae.safetensors",
+"url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/vae/qwen_image_vae.safetensors",
+"directory": "vae"
+}
+]
+},
+"widgets_values": [
+"qwen_image_vae.safetensors"
+]
+},
+{
+"id": 13,
+"type": "ConditioningZeroOut",
+"mode": 0,
+"inputs": [
+{
+"name": "conditioning",
+"type": "CONDITIONING",
+"link": 13
+}
+],
+"outputs": [
+{
+"name": "CONDITIONING",
+"type": "CONDITIONING",
+"links": [
+14
+]
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 15,
+"type": "LoraLoaderModelOnly",
+"mode": 0,
+"inputs": [
+{
+"name": "model",
+"type": "MODEL",
+"link": 16
+},
+{
+"name": "lora_name",
+"type": "COMBO",
+"widget": {
+"name": "lora_name"
+},
+"link": 79
+},
+{
+"name": "strength_model",
+"type": "FLOAT",
+"widget": {
+"name": "strength_model"
+},
+"link": 80
+}
+],
+"outputs": [
+{
+"name": "MODEL",
+"type": "MODEL",
+"links": [
+29
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "krea2_darkbrush.safetensors",
+"url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/loras/krea2_darkbrush.safetensors",
+"directory": "loras"
+}
+]
+},
+"widgets_values": [
+"krea2_darkbrush.safetensors",
+0.8
+]
+},
+{
+"id": 16,
+"type": "TextGenerate",
+"mode": 0,
+"inputs": [
+{
+"name": "clip",
+"type": "CLIP",
+"link": 18
+},
+{
+"name": "image",
+"type": "IMAGE",
+"link": null
+},
+{
+"name": "video",
+"type": "IMAGE",
+"link": null
+},
+{
+"name": "audio",
+"type": "AUDIO",
+"link": null
+},
+{
+"name": "prompt",
+"type": "STRING",
+"widget": {
+"name": "prompt"
+},
+"link": 19
+},
+{
+"name": "max_length",
+"type": "INT",
+"widget": {
+"name": "max_length"
+},
+"link": 74
+},
+{
+"name": "thinking",
+"type": "BOOLEAN",
+"widget": {
+"name": "thinking"
+},
+"link": 73
+}
+],
+"outputs": [
+{
+"name": "generated_text",
+"type": "STRING",
+"links": [
+33
+]
+}
+],
+"properties": {},
+"widgets_values": [
+"",
+512,
+"on",
+0.7,
+64,
+0.95,
+0.05,
+1.05,
+0,
+0,
+true,
+true
+]
+},
+{
+"id": 17,
+"type": "StringConcatenate",
+"mode": 0,
+"inputs": [
+{
+"name": "string_a",
+"type": "STRING",
+"widget": {
+"name": "string_a"
+},
+"link": 21
+},
+{
+"name": "string_b",
+"type": "STRING",
+"widget": {
+"name": "string_b"
+},
+"link": 22
+}
+],
+"outputs": [
+{
+"name": "STRING",
+"type": "STRING",
+"links": [
+19
+]
+}
+],
+"properties": {},
+"widgets_values": [
+"",
+"",
+""
+]
+},
+{
+"id": 18,
+"type": "PrimitiveStringMultiline",
+"mode": 0,
+"inputs": [],
+"outputs": [
+{
+"name": "STRING",
+"type": "STRING",
+"links": [
+21
+]
+}
+],
+"title": "Text String (System Prompt)",
+"properties": {},
+"widgets_values": [
+"You are an expert prompt engineer for text-to-image models. "
+]
+},
+{
+"id": 19,
+"type": "PrimitiveStringMultiline",
+"mode": 0,
+"inputs": [
+{
+"name": "value",
+"type": "STRING",
+"widget": {
+"name": "value"
+},
+"link": 45
+}
+],
+"outputs": [
+{
+"name": "STRING",
+"type": "STRING",
+"links": [
+22,
+34
+]
+}
+],
+"title": "Text String (User Prompt)",
+"properties": {},
+"widgets_values": [
+"A high-resolution, surreal digital illustration showing a hu"
+]
+},
+{
+"id": 20,
+"type": "PreviewAny",
+"mode": 0,
+"inputs": [
+{
+"name": "source",
+"type": "*",
+"link": 27
+}
+],
+"outputs": [
+{
+"name": "STRING",
+"type": "STRING",
+"links": [
+37,
+41
+]
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 21,
+"type": "ComfySwitchNode",
+"mode": 0,
+"inputs": [
+{
+"name": "on_false",
+"type": "STRING",
+"link": 34
+},
+{
+"name": "on_true",
+"type": "STRING",
+"link": 33
+},
+{
+"name": "switch",
+"type": "BOOLEAN",
+"widget": {
+"name": "switch"
+},
+"link": 32
+}
+],
+"outputs": [
+{
+"name": "output",
+"type": "STRING",
+"links": [
+27
+]
+}
+],
+"properties": {},
+"widgets_values": [
+false
+]
+},
+{
+"id": 22,
+"type": "ComfySwitchNode",
+"mode": 0,
+"inputs": [
+{
+"name": "on_false",
+"type": "MODEL",
+"link": 28
+},
+{
+"name": "on_true",
+"type": "MODEL",
+"link": 29
+},
+{
+"name": "switch",
+"type": "BOOLEAN",
+"widget": {
+"name": "switch"
+},
+"link": 31
+}
+],
+"outputs": [
+{
+"name": "output",
+"type": "MODEL",
+"links": [
+30
+]
+}
+],
+"title": "Switch (Model)",
+"properties": {},
+"widgets_values": [
+false
+]
+},
+{
+"id": 23,
+"type": "PrimitiveBoolean",
+"mode": 0,
+"inputs": [
+{
+"name": "value",
+"type": "BOOLEAN",
+"widget": {
+"name": "value"
+},
+"link": 78
+}
+],
+"outputs": [
+{
+"name": "BOOLEAN",
+"type": "BOOLEAN",
+"links": [
+31,
+42
+]
+}
+],
+"title": "Boolean (Enable LoRA?)",
+"properties": {},
+"widgets_values": [
+false
+]
+},
+{
+"id": 24,
+"type": "PrimitiveBoolean",
+"mode": 0,
+"inputs": [
+{
+"name": "value",
+"type": "BOOLEAN",
+"widget": {
+"name": "value"
+},
+"link": 46
+}
+],
+"outputs": [
+{
+"name": "BOOLEAN",
+"type": "BOOLEAN",
+"links": [
+32
+]
+}
+],
+"title": "Boolean (Refine Prompt?)",
+"properties": {},
+"widgets_values": [
+true
+]
+},
+{
+"id": 27,
+"type": "StringConcatenate",
+"mode": 0,
+"inputs": [
+{
+"name": "string_a",
+"type": "STRING",
+"widget": {
+"name": "string_a"
+},
+"link": 41
+},
+{
+"name": "string_b",
+"type": "STRING",
+"widget": {
+"name": "string_b"
+},
+"link": 81
+}
+],
+"outputs": [
+{
+"name": "STRING",
+"type": "STRING",
+"links": [
+38
+]
+}
+],
+"title": "Concatenate Text (LoRA Trigger Word)",
+"properties": {},
+"widgets_values": [
+"",
+"muted minimalist sketch style",
+", "
+]
+},
+{
+"id": 28,
+"type": "ComfySwitchNode",
+"mode": 0,
+"inputs": [
+{
+"name": "on_false",
+"type": "STRING",
+"link": 37
+},
+{
+"name": "on_true",
+"type": "STRING",
+"link": 38
+},
+{
+"name": "switch",
+"type": "BOOLEAN",
+"widget": {
+"name": "switch"
+},
+"link": 42
+}
+],
+"outputs": [
+{
+"name": "output",
+"type": "STRING",
+"links": [
+72
+]
+}
+],
+"properties": {},
+"widgets_values": [
+false
+]
+}
+],
+"links": [
+{
+"id": 10,
+"origin_id": 11,
+"origin_slot": 0,
+"target_id": 6,
+"target_slot": 0,
+"type": "CLIP"
+},
+{
+"id": 30,
+"origin_id": 22,
+"origin_slot": 0,
+"target_id": 3,
+"target_slot": 0,
+"type": "MODEL"
+},
+{
+"id": 4,
+"origin_id": 6,
+"origin_slot": 0,
+"target_id": 3,
+"target_slot": 1,
+"type": "CONDITIONING"
+},
+{
+"id": 14,
+"origin_id": 13,
+"origin_slot": 0,
+"target_id": 3,
+"target_slot": 2,
+"type": "CONDITIONING"
+},
+{
+"id": 2,
+"origin_id": 5,
+"origin_slot": 0,
+"target_id": 3,
+"target_slot": 3,
+"type": "LATENT"
+},
+{
+"id": 7,
+"origin_id": 3,
+"origin_slot": 0,
+"target_id": 8,
+"target_slot": 0,
+"type": "LATENT"
+},
+{
+"id": 12,
+"origin_id": 12,
+"origin_slot": 0,
+"target_id": 8,
+"target_slot": 1,
+"type": "VAE"
+},
+{
+"id": 13,
+"origin_id": 6,
+"origin_slot": 0,
+"target_id": 13,
+"target_slot": 0,
+"type": "CONDITIONING"
+},
+{
+"id": 16,
+"origin_id": 10,
+"origin_slot": 0,
+"target_id": 15,
+"target_slot": 0,
+"type": "MODEL"
+},
+{
+"id": 18,
+"origin_id": 11,
+"origin_slot": 0,
+"target_id": 16,
+"target_slot": 0,
+"type": "CLIP"
+},
+{
+"id": 19,
+"origin_id": 17,
+"origin_slot": 0,
+"target_id": 16,
+"target_slot": 4,
+"type": "STRING"
+},
+{
+"id": 21,
+"origin_id": 18,
+"origin_slot": 0,
+"target_id": 17,
+"target_slot": 0,
+"type": "STRING"
+},
+{
+"id": 22,
+"origin_id": 19,
+"origin_slot": 0,
+"target_id": 17,
+"target_slot": 1,
+"type": "STRING"
+},
+{
+"id": 27,
+"origin_id": 21,
+"origin_slot": 0,
+"target_id": 20,
+"target_slot": 0,
+"type": "STRING"
+},
+{
+"id": 34,
+"origin_id": 19,
+"origin_slot": 0,
+"target_id": 21,
+"target_slot": 0,
+"type": "STRING"
+},
+{
+"id": 33,
+"origin_id": 16,
+"origin_slot": 0,
+"target_id": 21,
+"target_slot": 1,
+"type": "STRING"
+},
+{
+"id": 32,
+"origin_id": 24,
+"origin_slot": 0,
+"target_id": 21,
+"target_slot": 2,
+"type": "BOOLEAN"
+},
+{
+"id": 28,
+"origin_id": 10,
+"origin_slot": 0,
+"target_id": 22,
+"target_slot": 0,
+"type": "MODEL"
+},
+{
+"id": 29,
+"origin_id": 15,
+"origin_slot": 0,
+"target_id": 22,
+"target_slot": 1,
+"type": "MODEL"
+},
+{
+"id": 31,
+"origin_id": 23,
+"origin_slot": 0,
+"target_id": 22,
+"target_slot": 2,
+"type": "BOOLEAN"
+},
+{
+"id": 41,
+"origin_id": 20,
+"origin_slot": 0,
+"target_id": 27,
+"target_slot": 0,
+"type": "STRING"
+},
+{
+"id": 37,
+"origin_id": 20,
+"origin_slot": 0,
+"target_id": 28,
+"target_slot": 0,
+"type": "STRING"
+},
+{
+"id": 38,
+"origin_id": 27,
+"origin_slot": 0,
+"target_id": 28,
+"target_slot": 1,
+"type": "STRING"
+},
+{
+"id": 42,
+"origin_id": 23,
+"origin_slot": 0,
+"target_id": 28,
+"target_slot": 2,
+"type": "BOOLEAN"
+},
+{
+"id": 43,
+"origin_id": 8,
+"origin_slot": 0,
+"target_id": -20,
+"target_slot": 0,
+"type": "IMAGE"
+},
+{
+"id": 45,
+"origin_id": -10,
+"origin_slot": 0,
+"target_id": 19,
+"target_slot": 0,
+"type": "STRING"
+},
+{
+"id": 46,
+"origin_id": -10,
+"origin_slot": 1,
+"target_id": 24,
+"target_slot": 0,
+"type": "BOOLEAN"
+},
+{
+"id": 72,
+"origin_id": 28,
+"origin_slot": 0,
+"target_id": 6,
+"target_slot": 1,
+"type": "STRING"
+},
+{
+"id": 73,
+"origin_id": -10,
+"origin_slot": 2,
+"target_id": 16,
+"target_slot": 6,
+"type": "BOOLEAN"
+},
+{
+"id": 74,
+"origin_id": -10,
+"origin_slot": 3,
+"target_id": 16,
+"target_slot": 5,
+"type": "INT"
+},
+{
+"id": 75,
+"origin_id": -10,
+"origin_slot": 4,
+"target_id": 5,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 76,
+"origin_id": -10,
+"origin_slot": 5,
+"target_id": 5,
+"target_slot": 1,
+"type": "INT"
+},
+{
+"id": 77,
+"origin_id": -10,
+"origin_slot": 6,
+"target_id": 3,
+"target_slot": 4,
+"type": "INT"
+},
+{
+"id": 78,
+"origin_id": -10,
+"origin_slot": 7,
+"target_id": 23,
+"target_slot": 0,
+"type": "BOOLEAN"
+},
+{
+"id": 79,
+"origin_id": -10,
+"origin_slot": 8,
+"target_id": 15,
+"target_slot": 1,
+"type": "COMBO"
+},
+{
+"id": 80,
+"origin_id": -10,
+"origin_slot": 9,
+"target_id": 15,
+"target_slot": 2,
+"type": "FLOAT"
+},
+{
+"id": 81,
+"origin_id": -10,
+"origin_slot": 10,
+"target_id": 27,
+"target_slot": 1,
+"type": "STRING"
+},
+{
+"id": 82,
+"origin_id": -10,
+"origin_slot": 11,
+"target_id": 10,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 83,
+"origin_id": -10,
+"origin_slot": 12,
+"target_id": 11,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 84,
+"origin_id": -10,
+"origin_slot": 13,
+"target_id": 12,
+"target_slot": 0,
+"type": "COMBO"
+}
+]
+}
+]
+},
+"version": 0.4
+}

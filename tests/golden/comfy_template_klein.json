@@ -1,0 +1,1667 @@
+{
+"id": "92112d97-bb64-4b44-86f2-ea5691ef8f6e",
+"revision": 0,
+"last_node_id": 79,
+"last_link_id": 157,
+"nodes": [
+{
+"id": 9,
+"type": "SaveImage",
+"mode": 0,
+"inputs": [
+{
+"name": "images",
+"type": "IMAGE",
+"link": 154
+}
+],
+"outputs": [],
+"properties": {},
+"widgets_values": [
+"Flux2-Klein"
+]
+},
+{
+"id": 78,
+"type": "SaveImage",
+"mode": 4,
+"inputs": [
+{
+"name": "images",
+"type": "IMAGE",
+"link": 156
+}
+],
+"outputs": [],
+"properties": {},
+"widgets_values": [
+"Flux2-Klein"
+]
+},
+{
+"id": 76,
+"type": "PrimitiveStringMultiline",
+"mode": 0,
+"inputs": [],
+"outputs": [
+{
+"name": "STRING",
+"type": "STRING",
+"links": [
+155,
+157
+]
+}
+],
+"title": "Prompt",
+"properties": {},
+"widgets_values": [
+"A hedgehog wearing a tiny party hat surrounded by confetti, "
+]
+},
+{
+"id": 75,
+"type": "7b34ab90-36f9-45ba-a665-71d418f0df18",
+"mode": 0,
+"inputs": [
+{
+"label": "prompt",
+"name": "text",
+"type": "STRING",
+"widget": {
+"name": "text"
+},
+"link": 155
+}
+],
+"outputs": [
+{
+"name": "IMAGE",
+"type": "IMAGE",
+"links": [
+154
+]
+}
+],
+"properties": {
+"proxyWidgets": [
+[
+"-1",
+"text"
+],
+[
+"-1",
+"value"
+],
+[
+"-1",
+"value_1"
+],
+[
+"-1",
+"unet_name"
+],
+[
+"-1",
+"clip_name"
+],
+[
+"-1",
+"vae_name"
+],
+[
+"73",
+"noise_seed"
+],
+[
+"73",
+"control_after_generate"
+]
+]
+},
+"widgets_values": []
+},
+{
+"id": 77,
+"type": "a67caa28-5f85-4917-8396-36004960dd30",
+"mode": 4,
+"inputs": [
+{
+"label": "prompt",
+"name": "text",
+"type": "STRING",
+"widget": {
+"name": "text"
+},
+"link": 157
+}
+],
+"outputs": [
+{
+"name": "IMAGE",
+"type": "IMAGE",
+"links": [
+156
+]
+}
+],
+"properties": {
+"proxyWidgets": [
+[
+"-1",
+"text"
+],
+[
+"-1",
+"value"
+],
+[
+"-1",
+"value_1"
+],
+[
+"-1",
+"unet_name"
+],
+[
+"-1",
+"clip_name"
+],
+[
+"-1",
+"vae_name"
+],
+[
+"73",
+"noise_seed"
+],
+[
+"73",
+"control_after_generate"
+]
+]
+},
+"widgets_values": []
+}
+],
+"links": [
+[
+154,
+75,
+0,
+9,
+0,
+"IMAGE"
+],
+[
+155,
+76,
+0,
+75,
+0,
+"STRING"
+],
+[
+156,
+77,
+0,
+78,
+0,
+"IMAGE"
+],
+[
+157,
+76,
+0,
+77,
+0,
+"STRING"
+]
+],
+"definitions": {
+"subgraphs": [
+{
+"id": "7b34ab90-36f9-45ba-a665-71d418f0df18",
+"version": 1,
+"revision": 0,
+"name": "Text to Image (FLUX.2 Klein 4B)",
+"inputNode": {
+"id": -10
+},
+"outputNode": {
+"id": -20
+},
+"inputs": [
+{
+"id": "765f2681-7227-4d56-b48b-73a758973d7c",
+"name": "value",
+"type": "INT",
+"linkIds": [
+155
+]
+},
+{
+"id": "6527c96e-0ca0-4afe-bd2f-149a80412736",
+"name": "value_1",
+"type": "INT",
+"linkIds": [
+157
+]
+},
+{
+"id": "ae713dbf-52cb-471a-807d-b12fa9acbb48",
+"name": "unet_name",
+"type": "COMBO",
+"linkIds": [
+159
+]
+},
+{
+"id": "f29f705e-e43a-4502-b231-a1eea93a1d69",
+"name": "clip_name",
+"type": "COMBO",
+"linkIds": [
+160
+]
+},
+{
+"id": "a954f490-386b-4367-9ea1-1b65913963a5",
+"name": "vae_name",
+"type": "COMBO",
+"linkIds": [
+161
+]
+},
+{
+"id": "7061147a-fb75-450d-8e97-c8be594a8e16",
+"name": "text",
+"type": "STRING",
+"linkIds": [
+162
+],
+"label": "prompt"
+}
+],
+"outputs": [
+{
+"id": "c5e7966d-07ed-4c9a-ad89-9d378a41ea7b",
+"name": "IMAGE",
+"type": "IMAGE",
+"linkIds": [
+153
+],
+"localized_name": "IMAGE"
+}
+],
+"nodes": [
+{
+"id": 61,
+"type": "KSamplerSelect",
+"mode": 0,
+"inputs": [],
+"outputs": [
+{
+"name": "SAMPLER",
+"type": "SAMPLER",
+"links": [
+144
+]
+}
+],
+"properties": {},
+"widgets_values": [
+"euler"
+]
+},
+{
+"id": 62,
+"type": "Flux2Scheduler",
+"mode": 0,
+"inputs": [
+{
+"name": "width",
+"type": "INT",
+"widget": {
+"name": "width"
+},
+"link": 137
+},
+{
+"name": "height",
+"type": "INT",
+"widget": {
+"name": "height"
+},
+"link": 138
+}
+],
+"outputs": [
+{
+"name": "SIGMAS",
+"type": "SIGMAS",
+"links": [
+145
+]
+}
+],
+"properties": {},
+"widgets_values": [
+20,
+1024,
+1024
+]
+},
+{
+"id": 63,
+"type": "CFGGuider",
+"mode": 0,
+"inputs": [
+{
+"name": "model",
+"type": "MODEL",
+"link": 139
+},
+{
+"name": "positive",
+"type": "CONDITIONING",
+"link": 140
+},
+{
+"name": "negative",
+"type": "CONDITIONING",
+"link": 141
+}
+],
+"outputs": [
+{
+"name": "GUIDER",
+"type": "GUIDER",
+"links": [
+143
+]
+}
+],
+"properties": {},
+"widgets_values": [
+5
+]
+},
+{
+"id": 64,
+"type": "SamplerCustomAdvanced",
+"mode": 0,
+"inputs": [
+{
+"name": "noise",
+"type": "NOISE",
+"link": 142
+},
+{
+"name": "guider",
+"type": "GUIDER",
+"link": 143
+},
+{
+"name": "sampler",
+"type": "SAMPLER",
+"link": 144
+},
+{
+"name": "sigmas",
+"type": "SIGMAS",
+"link": 145
+},
+{
+"name": "latent_image",
+"type": "LATENT",
+"link": 146
+}
+],
+"outputs": [
+{
+"name": "output",
+"type": "LATENT",
+"links": [
+147
+]
+},
+{
+"name": "denoised_output",
+"type": "LATENT",
+"links": []
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 65,
+"type": "VAEDecode",
+"mode": 0,
+"inputs": [
+{
+"name": "samples",
+"type": "LATENT",
+"link": 147
+},
+{
+"name": "vae",
+"type": "VAE",
+"link": 148
+}
+],
+"outputs": [
+{
+"name": "IMAGE",
+"type": "IMAGE",
+"links": [
+153
+]
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 66,
+"type": "EmptyFlux2LatentImage",
+"mode": 0,
+"inputs": [
+{
+"name": "width",
+"type": "INT",
+"widget": {
+"name": "width"
+},
+"link": 149
+},
+{
+"name": "height",
+"type": "INT",
+"widget": {
+"name": "height"
+},
+"link": 150
+}
+],
+"outputs": [
+{
+"name": "LATENT",
+"type": "LATENT",
+"links": [
+146
+]
+}
+],
+"properties": {},
+"widgets_values": [
+1024,
+1024,
+1
+]
+},
+{
+"id": 67,
+"type": "CLIPTextEncode",
+"mode": 0,
+"inputs": [
+{
+"name": "clip",
+"type": "CLIP",
+"link": 152
+}
+],
+"outputs": [
+{
+"name": "CONDITIONING",
+"type": "CONDITIONING",
+"links": [
+141
+]
+}
+],
+"title": "CLIP Text Encode (Negative Prompt)",
+"properties": {},
+"widgets_values": [
+""
+]
+},
+{
+"id": 68,
+"type": "PrimitiveInt",
+"mode": 0,
+"inputs": [
+{
+"name": "value",
+"type": "INT",
+"widget": {
+"name": "value"
+},
+"link": 155
+}
+],
+"outputs": [
+{
+"name": "INT",
+"type": "INT",
+"links": [
+137,
+149
+]
+}
+],
+"title": "Width",
+"properties": {},
+"widgets_values": [
+1024,
+"fixed"
+]
+},
+{
+"id": 69,
+"type": "PrimitiveInt",
+"mode": 0,
+"inputs": [
+{
+"name": "value",
+"type": "INT",
+"widget": {
+"name": "value"
+},
+"link": 157
+}
+],
+"outputs": [
+{
+"name": "INT",
+"type": "INT",
+"links": [
+138,
+150
+]
+}
+],
+"title": "Height",
+"properties": {},
+"widgets_values": [
+1024,
+"fixed"
+]
+},
+{
+"id": 73,
+"type": "RandomNoise",
+"mode": 0,
+"inputs": [],
+"outputs": [
+{
+"name": "NOISE",
+"type": "NOISE",
+"links": [
+142
+]
+}
+],
+"properties": {},
+"widgets_values": [
+0,
+"randomize"
+]
+},
+{
+"id": 70,
+"type": "UNETLoader",
+"mode": 0,
+"inputs": [
+{
+"name": "unet_name",
+"type": "COMBO",
+"widget": {
+"name": "unet_name"
+},
+"link": 159
+}
+],
+"outputs": [
+{
+"name": "MODEL",
+"type": "MODEL",
+"links": [
+139
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "flux-2-klein-base-4b.safetensors",
+"url": "https://huggingface.co/Comfy-Org/flux2-klein/resolve/main/split_files/diffusion_models/flux-2-klein-base-4b.safetensors",
+"directory": "diffusion_models"
+}
+]
+},
+"widgets_values": [
+"flux-2-klein-base-4b.safetensors",
+"default"
+]
+},
+{
+"id": 71,
+"type": "CLIPLoader",
+"mode": 0,
+"inputs": [
+{
+"name": "clip_name",
+"type": "COMBO",
+"widget": {
+"name": "clip_name"
+},
+"link": 160
+}
+],
+"outputs": [
+{
+"name": "CLIP",
+"type": "CLIP",
+"links": [
+151,
+152
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "qwen_3_4b.safetensors",
+"url": "https://huggingface.co/Comfy-Org/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors",
+"directory": "text_encoders"
+}
+]
+},
+"widgets_values": [
+"qwen_3_4b.safetensors",
+"flux2",
+"default"
+]
+},
+{
+"id": 72,
+"type": "VAELoader",
+"mode": 0,
+"inputs": [
+{
+"name": "vae_name",
+"type": "COMBO",
+"widget": {
+"name": "vae_name"
+},
+"link": 161
+}
+],
+"outputs": [
+{
+"name": "VAE",
+"type": "VAE",
+"links": [
+148
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "flux2-vae.safetensors",
+"url": "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors",
+"directory": "vae"
+}
+]
+},
+"widgets_values": [
+"flux2-vae.safetensors"
+]
+},
+{
+"id": 74,
+"type": "CLIPTextEncode",
+"mode": 0,
+"inputs": [
+{
+"name": "clip",
+"type": "CLIP",
+"link": 151
+},
+{
+"name": "text",
+"type": "STRING",
+"widget": {
+"name": "text"
+},
+"link": 162
+}
+],
+"outputs": [
+{
+"name": "CONDITIONING",
+"type": "CONDITIONING",
+"links": [
+140
+]
+}
+],
+"title": "CLIP Text Encode (Positive Prompt)",
+"properties": {},
+"widgets_values": [
+""
+]
+}
+],
+"links": [
+{
+"id": 137,
+"origin_id": 68,
+"origin_slot": 0,
+"target_id": 62,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 138,
+"origin_id": 69,
+"origin_slot": 0,
+"target_id": 62,
+"target_slot": 1,
+"type": "INT"
+},
+{
+"id": 139,
+"origin_id": 70,
+"origin_slot": 0,
+"target_id": 63,
+"target_slot": 0,
+"type": "MODEL"
+},
+{
+"id": 140,
+"origin_id": 74,
+"origin_slot": 0,
+"target_id": 63,
+"target_slot": 1,
+"type": "CONDITIONING"
+},
+{
+"id": 141,
+"origin_id": 67,
+"origin_slot": 0,
+"target_id": 63,
+"target_slot": 2,
+"type": "CONDITIONING"
+},
+{
+"id": 142,
+"origin_id": 73,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 0,
+"type": "NOISE"
+},
+{
+"id": 143,
+"origin_id": 63,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 1,
+"type": "GUIDER"
+},
+{
+"id": 144,
+"origin_id": 61,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 2,
+"type": "SAMPLER"
+},
+{
+"id": 145,
+"origin_id": 62,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 3,
+"type": "SIGMAS"
+},
+{
+"id": 146,
+"origin_id": 66,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 4,
+"type": "LATENT"
+},
+{
+"id": 147,
+"origin_id": 64,
+"origin_slot": 0,
+"target_id": 65,
+"target_slot": 0,
+"type": "LATENT"
+},
+{
+"id": 148,
+"origin_id": 72,
+"origin_slot": 0,
+"target_id": 65,
+"target_slot": 1,
+"type": "VAE"
+},
+{
+"id": 149,
+"origin_id": 68,
+"origin_slot": 0,
+"target_id": 66,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 150,
+"origin_id": 69,
+"origin_slot": 0,
+"target_id": 66,
+"target_slot": 1,
+"type": "INT"
+},
+{
+"id": 152,
+"origin_id": 71,
+"origin_slot": 0,
+"target_id": 67,
+"target_slot": 0,
+"type": "CLIP"
+},
+{
+"id": 151,
+"origin_id": 71,
+"origin_slot": 0,
+"target_id": 74,
+"target_slot": 0,
+"type": "CLIP"
+},
+{
+"id": 153,
+"origin_id": 65,
+"origin_slot": 0,
+"target_id": -20,
+"target_slot": 0,
+"type": "IMAGE"
+},
+{
+"id": 155,
+"origin_id": -10,
+"origin_slot": 0,
+"target_id": 68,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 157,
+"origin_id": -10,
+"origin_slot": 1,
+"target_id": 69,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 159,
+"origin_id": -10,
+"origin_slot": 2,
+"target_id": 70,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 160,
+"origin_id": -10,
+"origin_slot": 3,
+"target_id": 71,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 161,
+"origin_id": -10,
+"origin_slot": 4,
+"target_id": 72,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 162,
+"origin_id": -10,
+"origin_slot": 5,
+"target_id": 74,
+"target_slot": 1,
+"type": "STRING"
+}
+]
+},
+{
+"id": "a67caa28-5f85-4917-8396-36004960dd30",
+"version": 1,
+"revision": 0,
+"name": "Text to Image (FLUX.2 Klein 4B Distilled)",
+"inputNode": {
+"id": -10
+},
+"outputNode": {
+"id": -20
+},
+"inputs": [
+{
+"id": "765f2681-7227-4d56-b48b-73a758973d7c",
+"name": "value",
+"type": "INT",
+"linkIds": [
+155
+]
+},
+{
+"id": "6527c96e-0ca0-4afe-bd2f-149a80412736",
+"name": "value_1",
+"type": "INT",
+"linkIds": [
+157
+]
+},
+{
+"id": "ae713dbf-52cb-471a-807d-b12fa9acbb48",
+"name": "unet_name",
+"type": "COMBO",
+"linkIds": [
+159
+]
+},
+{
+"id": "f29f705e-e43a-4502-b231-a1eea93a1d69",
+"name": "clip_name",
+"type": "COMBO",
+"linkIds": [
+160
+]
+},
+{
+"id": "a954f490-386b-4367-9ea1-1b65913963a5",
+"name": "vae_name",
+"type": "COMBO",
+"linkIds": [
+161
+]
+},
+{
+"id": "7061147a-fb75-450d-8e97-c8be594a8e16",
+"name": "text",
+"type": "STRING",
+"linkIds": [
+162
+],
+"label": "prompt"
+}
+],
+"outputs": [
+{
+"id": "c5e7966d-07ed-4c9a-ad89-9d378a41ea7b",
+"name": "IMAGE",
+"type": "IMAGE",
+"linkIds": [
+153
+],
+"localized_name": "IMAGE"
+}
+],
+"nodes": [
+{
+"id": 61,
+"type": "KSamplerSelect",
+"mode": 0,
+"inputs": [],
+"outputs": [
+{
+"name": "SAMPLER",
+"type": "SAMPLER",
+"links": [
+144
+]
+}
+],
+"properties": {},
+"widgets_values": [
+"euler"
+]
+},
+{
+"id": 64,
+"type": "SamplerCustomAdvanced",
+"mode": 0,
+"inputs": [
+{
+"name": "noise",
+"type": "NOISE",
+"link": 142
+},
+{
+"name": "guider",
+"type": "GUIDER",
+"link": 143
+},
+{
+"name": "sampler",
+"type": "SAMPLER",
+"link": 144
+},
+{
+"name": "sigmas",
+"type": "SIGMAS",
+"link": 145
+},
+{
+"name": "latent_image",
+"type": "LATENT",
+"link": 146
+}
+],
+"outputs": [
+{
+"name": "output",
+"type": "LATENT",
+"links": [
+147
+]
+},
+{
+"name": "denoised_output",
+"type": "LATENT",
+"links": []
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 65,
+"type": "VAEDecode",
+"mode": 0,
+"inputs": [
+{
+"name": "samples",
+"type": "LATENT",
+"link": 147
+},
+{
+"name": "vae",
+"type": "VAE",
+"link": 148
+}
+],
+"outputs": [
+{
+"name": "IMAGE",
+"type": "IMAGE",
+"links": [
+153
+]
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 66,
+"type": "EmptyFlux2LatentImage",
+"mode": 0,
+"inputs": [
+{
+"name": "width",
+"type": "INT",
+"widget": {
+"name": "width"
+},
+"link": 149
+},
+{
+"name": "height",
+"type": "INT",
+"widget": {
+"name": "height"
+},
+"link": 150
+}
+],
+"outputs": [
+{
+"name": "LATENT",
+"type": "LATENT",
+"links": [
+146
+]
+}
+],
+"properties": {},
+"widgets_values": [
+1024,
+1024,
+1
+]
+},
+{
+"id": 68,
+"type": "PrimitiveInt",
+"mode": 0,
+"inputs": [
+{
+"name": "value",
+"type": "INT",
+"widget": {
+"name": "value"
+},
+"link": 155
+}
+],
+"outputs": [
+{
+"name": "INT",
+"type": "INT",
+"links": [
+137,
+149
+]
+}
+],
+"title": "Width",
+"properties": {},
+"widgets_values": [
+1024,
+"fixed"
+]
+},
+{
+"id": 69,
+"type": "PrimitiveInt",
+"mode": 0,
+"inputs": [
+{
+"name": "value",
+"type": "INT",
+"widget": {
+"name": "value"
+},
+"link": 157
+}
+],
+"outputs": [
+{
+"name": "INT",
+"type": "INT",
+"links": [
+138,
+150
+]
+}
+],
+"title": "Height",
+"properties": {},
+"widgets_values": [
+1024,
+"fixed"
+]
+},
+{
+"id": 73,
+"type": "RandomNoise",
+"mode": 0,
+"inputs": [],
+"outputs": [
+{
+"name": "NOISE",
+"type": "NOISE",
+"links": [
+142
+]
+}
+],
+"properties": {},
+"widgets_values": [
+432262096973490,
+"randomize"
+]
+},
+{
+"id": 70,
+"type": "UNETLoader",
+"mode": 0,
+"inputs": [
+{
+"name": "unet_name",
+"type": "COMBO",
+"widget": {
+"name": "unet_name"
+},
+"link": 159
+}
+],
+"outputs": [
+{
+"name": "MODEL",
+"type": "MODEL",
+"links": [
+139
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "flux-2-klein-4b.safetensors",
+"url": "https://huggingface.co/Comfy-Org/flux2-klein/resolve/main/split_files/diffusion_models/flux-2-klein-4b.safetensors",
+"directory": "diffusion_models"
+}
+]
+},
+"widgets_values": [
+"flux-2-klein-4b.safetensors",
+"default"
+]
+},
+{
+"id": 71,
+"type": "CLIPLoader",
+"mode": 0,
+"inputs": [
+{
+"name": "clip_name",
+"type": "COMBO",
+"widget": {
+"name": "clip_name"
+},
+"link": 160
+}
+],
+"outputs": [
+{
+"name": "CLIP",
+"type": "CLIP",
+"links": [
+151
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "qwen_3_4b.safetensors",
+"url": "https://huggingface.co/Comfy-Org/flux2-klein/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors",
+"directory": "text_encoders"
+}
+]
+},
+"widgets_values": [
+"qwen_3_4b.safetensors",
+"flux2",
+"default"
+]
+},
+{
+"id": 72,
+"type": "VAELoader",
+"mode": 0,
+"inputs": [
+{
+"name": "vae_name",
+"type": "COMBO",
+"widget": {
+"name": "vae_name"
+},
+"link": 161
+}
+],
+"outputs": [
+{
+"name": "VAE",
+"type": "VAE",
+"links": [
+148
+]
+}
+],
+"properties": {
+"models": [
+{
+"name": "flux2-vae.safetensors",
+"url": "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors",
+"directory": "vae"
+}
+]
+},
+"widgets_values": [
+"flux2-vae.safetensors"
+]
+},
+{
+"id": 63,
+"type": "CFGGuider",
+"mode": 0,
+"inputs": [
+{
+"name": "model",
+"type": "MODEL",
+"link": 139
+},
+{
+"name": "positive",
+"type": "CONDITIONING",
+"link": 140
+},
+{
+"name": "negative",
+"type": "CONDITIONING",
+"link": 164
+}
+],
+"outputs": [
+{
+"name": "GUIDER",
+"type": "GUIDER",
+"links": [
+143
+]
+}
+],
+"properties": {},
+"widgets_values": [
+1
+]
+},
+{
+"id": 76,
+"type": "ConditioningZeroOut",
+"mode": 0,
+"inputs": [
+{
+"name": "conditioning",
+"type": "CONDITIONING",
+"link": 163
+}
+],
+"outputs": [
+{
+"name": "CONDITIONING",
+"type": "CONDITIONING",
+"links": [
+164
+]
+}
+],
+"properties": {},
+"widgets_values": []
+},
+{
+"id": 74,
+"type": "CLIPTextEncode",
+"mode": 0,
+"inputs": [
+{
+"name": "clip",
+"type": "CLIP",
+"link": 151
+},
+{
+"name": "text",
+"type": "STRING",
+"widget": {
+"name": "text"
+},
+"link": 162
+}
+],
+"outputs": [
+{
+"name": "CONDITIONING",
+"type": "CONDITIONING",
+"links": [
+140,
+163
+]
+}
+],
+"title": "CLIP Text Encode (Positive Prompt)",
+"properties": {},
+"widgets_values": [
+""
+]
+},
+{
+"id": 62,
+"type": "Flux2Scheduler",
+"mode": 0,
+"inputs": [
+{
+"name": "width",
+"type": "INT",
+"widget": {
+"name": "width"
+},
+"link": 137
+},
+{
+"name": "height",
+"type": "INT",
+"widget": {
+"name": "height"
+},
+"link": 138
+}
+],
+"outputs": [
+{
+"name": "SIGMAS",
+"type": "SIGMAS",
+"links": [
+145
+]
+}
+],
+"properties": {},
+"widgets_values": [
+4,
+1024,
+1024
+]
+}
+],
+"links": [
+{
+"id": 137,
+"origin_id": 68,
+"origin_slot": 0,
+"target_id": 62,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 138,
+"origin_id": 69,
+"origin_slot": 0,
+"target_id": 62,
+"target_slot": 1,
+"type": "INT"
+},
+{
+"id": 139,
+"origin_id": 70,
+"origin_slot": 0,
+"target_id": 63,
+"target_slot": 0,
+"type": "MODEL"
+},
+{
+"id": 140,
+"origin_id": 74,
+"origin_slot": 0,
+"target_id": 63,
+"target_slot": 1,
+"type": "CONDITIONING"
+},
+{
+"id": 142,
+"origin_id": 73,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 0,
+"type": "NOISE"
+},
+{
+"id": 143,
+"origin_id": 63,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 1,
+"type": "GUIDER"
+},
+{
+"id": 144,
+"origin_id": 61,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 2,
+"type": "SAMPLER"
+},
+{
+"id": 145,
+"origin_id": 62,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 3,
+"type": "SIGMAS"
+},
+{
+"id": 146,
+"origin_id": 66,
+"origin_slot": 0,
+"target_id": 64,
+"target_slot": 4,
+"type": "LATENT"
+},
+{
+"id": 147,
+"origin_id": 64,
+"origin_slot": 0,
+"target_id": 65,
+"target_slot": 0,
+"type": "LATENT"
+},
+{
+"id": 148,
+"origin_id": 72,
+"origin_slot": 0,
+"target_id": 65,
+"target_slot": 1,
+"type": "VAE"
+},
+{
+"id": 149,
+"origin_id": 68,
+"origin_slot": 0,
+"target_id": 66,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 150,
+"origin_id": 69,
+"origin_slot": 0,
+"target_id": 66,
+"target_slot": 1,
+"type": "INT"
+},
+{
+"id": 151,
+"origin_id": 71,
+"origin_slot": 0,
+"target_id": 74,
+"target_slot": 0,
+"type": "CLIP"
+},
+{
+"id": 153,
+"origin_id": 65,
+"origin_slot": 0,
+"target_id": -20,
+"target_slot": 0,
+"type": "IMAGE"
+},
+{
+"id": 155,
+"origin_id": -10,
+"origin_slot": 0,
+"target_id": 68,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 157,
+"origin_id": -10,
+"origin_slot": 1,
+"target_id": 69,
+"target_slot": 0,
+"type": "INT"
+},
+{
+"id": 159,
+"origin_id": -10,
+"origin_slot": 2,
+"target_id": 70,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 160,
+"origin_id": -10,
+"origin_slot": 3,
+"target_id": 71,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 161,
+"origin_id": -10,
+"origin_slot": 4,
+"target_id": 72,
+"target_slot": 0,
+"type": "COMBO"
+},
+{
+"id": 162,
+"origin_id": -10,
+"origin_slot": 5,
+"target_id": 74,
+"target_slot": 1,
+"type": "STRING"
+},
+{
+"id": 163,
+"origin_id": 74,
+"origin_slot": 0,
+"target_id": 76,
+"target_slot": 0,
+"type": "CONDITIONING"
+},
+{
+"id": 164,
+"origin_id": 76,
+"origin_slot": 0,
+"target_id": 63,
+"target_slot": 2,
+"type": "CONDITIONING"
+}
+]
+}
+]
+},
+"version": 0.4
+}

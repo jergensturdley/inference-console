@@ -1188,10 +1188,10 @@
         <a class="btn sm hide" id="ig-open" target="_blank" rel="noopener" title="Open this ComfyUI server's own editor in a new tab">Open in ComfyUI ↗</a>
         <button class="btn sm hide" id="ig-free" title="Unload ComfyUI's models and free its VRAM (POST /free)">Free VRAM</button>
         <button class="btn sm hide" id="ig-edit">Edit server</button>
-        <button class="btn sm primary" id="ig-add">+ Add ComfyUI</button>
+        <button class="btn sm primary" id="ig-add">+ Add server</button>
       </div></div>
-    <p class="hint" id="ig-empty" style="margin:0">Runs workflows on a <a href="https://github.com/comfyanonymous/ComfyUI" target="_blank" rel="noopener">ComfyUI</a> server (this machine or another one on the LAN/tailnet).
-      Build workflows in ComfyUI, then pick them here: the panel turns each one into a plain form (prompt, seed, size, steps, models) and runs it. Add a server to start.</p>
+    <p class="hint" id="ig-empty" style="margin:0">Runs image generation on a <a href="https://github.com/comfyanonymous/ComfyUI" target="_blank" rel="noopener">ComfyUI</a> server, or on AUTOMATIC1111 / Forge / SD.Next (this machine or another one on the LAN/tailnet).
+      Build workflows in ComfyUI (or start from its official templates), then pick them here: the panel turns each one into a plain form (prompt, seed, size, steps, models) and runs it. Add a server to start.</p>
     <div class="kvs hide" id="ig-info"></div>
   </div>
 
@@ -1200,12 +1200,13 @@
       <div class="hd"><h2>Workflow</h2>
         <div class="meta">
           <button class="btn xs" id="ig-wfref" title="Reload the workflow list and node info from ComfyUI">Reload</button>
-          <label class="btn xs" for="ig-import" title="Import a ComfyUI workflow file (normal save or Export (API))">Import…</label>
+          <label class="btn xs" for="ig-import" id="ig-importlbl" title="Import a ComfyUI workflow file (normal save or Export (API))">Import…</label>
           <input type="file" id="ig-import" accept=".json,application/json" class="hide">
           <button class="btn xs danger hide" id="ig-wfdel" title="Delete this imported workflow from the panel">Delete</button>
         </div></div>
       <div class="field"><label for="ig-wf">Workflow</label><select id="ig-wf"></select>
-        <span class="hint" id="ig-wfhint">Workflows saved in ComfyUI appear automatically. Edit them there with <b>Open in ComfyUI</b>.</span></div>
+        <span class="hint" id="ig-wfhint">Workflows saved in ComfyUI appear automatically. Edit them there with <b>Open in ComfyUI</b>.</span>
+        <div class="kvs" id="ig-tplrow" style="margin-top:4px"><label class="switch"><input type="checkbox" id="ig-tplall"><span class="track"></span><span class="hint">Show templates that need downloads</span></label><span class="hint" id="ig-tplstate"></span></div></div>
       <div id="ig-form" style="margin-top:12px"></div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:14px">
         <button class="btn primary" id="ig-go" disabled>Generate</button>
@@ -1224,17 +1225,20 @@
 
   <dialog id="igdlg" closedby="closerequest" style="max-width:min(520px,95vw)">
     <div class="dlg-hd">
-      <h2 id="ig-dlgtitle">Add ComfyUI server</h2>
+      <h2 id="ig-dlgtitle">Add image server</h2>
       <button class="icon" data-close="igdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
     <form id="ig-hform">
       <div class="dlg-bd">
         <div class="form-grid">
-          <div class="field"><label for="ig-name">Name</label><input id="ig-name" type="text" maxlength="64" placeholder="e.g. omarchy"></div>
+          <div class="field"><label for="ig-kind">Server type</label><select id="ig-kind"><option value="comfyui">ComfyUI</option><option value="a1111">A1111 / Forge / SD.Next</option></select></div>
+          <div class="field"><label for="ig-name">Name</label><input id="ig-name" type="text" maxlength="64" placeholder="e.g. gpu-box"></div>
           <div class="field"><label for="ig-url">Base URL</label><input id="ig-url" type="text" required placeholder="e.g. http://192.168.1.50:8188"></div>
-          <div class="field" style="grid-column:1 / -1"><label class="switch"><input type="checkbox" id="ig-enabled" checked><span class="track"></span><span class="hint">Enabled</span></label></div>
+          <div class="field hide" id="ig-authf"><label for="ig-auth">API auth</label><input id="ig-auth" type="password" autocomplete="off" maxlength="256" placeholder="user:password (optional)"></div>
+          <div class="field" id="ig-prevf"><label class="switch"><input type="checkbox" id="ig-previews" checked><span class="track"></span><span class="hint">Live progress and previews</span></label></div>
+          <div class="field"><label class="switch"><input type="checkbox" id="ig-enabled" checked><span class="track"></span><span class="hint">Enabled</span></label></div>
         </div>
-        <p class="hint">ComfyUI must listen on an address the panel can reach (<code>--listen 0.0.0.0</code> for another machine). The panel only talks to its HTTP API; nothing on the server is changed.</p>
+        <p class="hint"><span id="ig-kindhint"></span> The panel only talks to the HTTP API; nothing on the server is changed.</p>
         <div id="ig-testres" class="hint" style="margin-top:10px"></div>
       </div>
       <div class="dlg-ft">

@@ -1,846 +1,1560 @@
 {
- "UNETLoader": {
-  "input": {
-   "required": {
-    "unet_name": [
-     [
-      "demo-turbo.safetensors",
-      "other-model.safetensors"
-     ]
-    ],
-    "weight_dtype": [
-     [
-      "default",
-      "fp8_e4m3fn",
-      "fp8_e4m3fn_fast",
-      "fp8_e5m2"
-     ],
-     {
-      "advanced": true
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "unet_name",
-    "weight_dtype"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "MODEL"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "MODEL"
-  ],
-  "name": "UNETLoader",
-  "display_name": "Load Diffusion Model",
-  "description": "",
-  "python_module": "nodes",
-  "category": "model/loaders",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "search_aliases": []
- },
- "CLIPLoader": {
-  "input": {
-   "required": {
-    "clip_name": [
-     [
-      "demo_te.safetensors"
-     ]
-    ],
-    "type": [
-     [
-      "stable_diffusion",
-      "stable_cascade",
-      "sd3",
-      "stable_audio",
-      "mochi",
-      "ltxv"
-     ]
-    ]
-   },
-   "optional": {
-    "device": [
-     [
-      "default",
-      "cpu"
-     ],
-     {
-      "advanced": true
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "clip_name",
-    "type"
-   ],
-   "optional": [
-    "device"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "CLIP"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "CLIP"
-  ],
-  "name": "CLIPLoader",
-  "display_name": "Load CLIP",
-  "description": "Recipes:\nsd: clip-l\nstable cascade: clip-g\nsd3: t5 xxl / clip-g / clip-l\nstable audio: t5 base\nmochi: t5 xxl\ncogvideox: t5 xxl (226-token padding)\ncosmos: old t5 xxl\nlumina2: gemma 2 2B\nwan: umt5 xxl\nhidream: llama-3.1 (Recommend) or t5\nomnigen2: qwen vl 2.5 3B\njoyimage: qwen3-vl 8B\nlens: gpt-oss-20b\npixeldit: gemma 2 2B elm\nminimax: MiniMax H3 Qwen3-VL or Music3 Qwen/RVQ\nflux3: qwen3-vl 4B\nfibo2: qwen3-vl 4B",
-  "python_module": "nodes",
-  "category": "model/loaders",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "search_aliases": []
- },
- "VAELoader": {
-  "input": {
-   "required": {
-    "vae_name": [
-     [
-      "demo_vae.safetensors"
-     ]
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "vae_name"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "VAE"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "VAE"
-  ],
-  "name": "VAELoader",
-  "display_name": "Load VAE",
-  "description": "",
-  "python_module": "nodes",
-  "category": "model/loaders",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "search_aliases": []
- },
- "ModelSamplingAuraFlow": {
-  "input": {
-   "required": {
-    "model": [
-     "MODEL"
-    ],
-    "shift": [
-     "FLOAT",
-     {
-      "default": 1.73,
-      "min": 0.0,
-      "max": 100.0,
-      "step": 0.01
-     }
-    ]
-   },
-   "optional": {
-    "sampling": [
-     [
-      "flow",
-      "img_to_img_velocity"
-     ],
-     {
-      "default": "flow",
-      "advanced": true
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "model",
-    "shift"
-   ],
-   "optional": [
-    "sampling"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "MODEL"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "MODEL"
-  ],
-  "name": "ModelSamplingAuraFlow",
-  "display_name": "ModelSamplingAuraFlow",
-  "description": "",
-  "python_module": "comfy_extras.nodes_model_advanced",
-  "category": "model/patch",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "search_aliases": []
- },
- "CLIPTextEncode": {
-  "input": {
-   "required": {
-    "text": [
-     "STRING",
-     {
-      "multiline": true,
-      "dynamicPrompts": true,
-      "tooltip": "The text to be encoded."
-     }
-    ],
-    "clip": [
-     "CLIP",
-     {
-      "tooltip": "The CLIP model used for encoding the text."
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "text",
-    "clip"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "CONDITIONING"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "CONDITIONING"
-  ],
-  "name": "CLIPTextEncode",
-  "display_name": "CLIP Text Encode (Prompt)",
-  "description": "Encodes a text prompt using a CLIP model into an embedding that can be used to guide the diffusion model towards generating specific images.",
-  "python_module": "nodes",
-  "category": "model/conditioning",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "output_tooltips": [
-   "A conditioning containing the embedded text used to guide the diffusion model."
-  ],
-  "search_aliases": [
-   "text",
-   "prompt",
-   "text prompt",
-   "positive prompt",
-   "negative prompt",
-   "encode text",
-   "text encoder",
-   "encode prompt"
-  ]
- },
- "EmptyLatentImage": {
-  "input": {
-   "required": {
-    "width": [
-     "INT",
-     {
-      "default": 1024,
-      "min": 16,
-      "max": 16384,
-      "step": 8,
-      "tooltip": "The width of the latent images in pixels."
-     }
-    ],
-    "height": [
-     "INT",
-     {
-      "default": 1024,
-      "min": 16,
-      "max": 16384,
-      "step": 8,
-      "tooltip": "The height of the latent images in pixels."
-     }
-    ],
-    "batch_size": [
-     "INT",
-     {
-      "default": 1,
-      "min": 1,
-      "max": 4096,
-      "tooltip": "The number of latent images in the batch."
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "width",
-    "height",
-    "batch_size"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "LATENT"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "LATENT"
-  ],
-  "name": "EmptyLatentImage",
-  "display_name": "Empty Latent Image",
-  "description": "Create a new batch of empty latent images to be denoised via sampling.",
-  "python_module": "nodes",
-  "category": "model/latent",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "output_tooltips": [
-   "The empty latent image batch."
-  ],
-  "search_aliases": [
-   "empty",
-   "empty latent",
-   "new latent",
-   "create latent",
-   "blank latent",
-   "blank"
-  ]
- },
- "KSampler": {
-  "input": {
-   "required": {
-    "model": [
-     "MODEL",
-     {
-      "tooltip": "The model used for denoising the input latent."
-     }
-    ],
-    "seed": [
-     "INT",
-     {
-      "default": 0,
-      "min": 0,
-      "max": 18446744073709551615,
-      "control_after_generate": true,
-      "tooltip": "The random seed used for creating the noise."
-     }
-    ],
-    "steps": [
-     "INT",
-     {
-      "default": 20,
-      "min": 1,
-      "max": 10000,
-      "tooltip": "The number of steps used in the denoising process."
-     }
-    ],
-    "cfg": [
-     "FLOAT",
-     {
-      "default": 8.0,
-      "min": 0.0,
-      "max": 100.0,
-      "step": 0.1,
-      "round": 0.01,
-      "tooltip": "The Classifier-Free Guidance scale balances creativity and adherence to the prompt. Higher values result in images more closely matching the prompt however too high values will negatively impact quality."
-     }
-    ],
-    "sampler_name": [
-     [
-      "euler",
-      "euler_cfg_pp",
-      "euler_ancestral",
-      "euler_ancestral_cfg_pp",
-      "heun",
-      "heunpp2",
-      "exp_heun_2_x0",
-      "exp_heun_2_x0_sde",
-      "dpm_2",
-      "dpm_2_ancestral",
-      "lms",
-      "dpm_fast",
-      "dpm_adaptive",
-      "dpmpp_2s_ancestral",
-      "dpmpp_2s_ancestral_cfg_pp",
-      "dpmpp_sde",
-      "dpmpp_sde_gpu",
-      "dpmpp_2m",
-      "dpmpp_2m_cfg_pp",
-      "dpmpp_2m_sde",
-      "dpmpp_2m_sde_gpu",
-      "dpmpp_2m_sde_heun",
-      "dpmpp_2m_sde_heun_gpu",
-      "dpmpp_3m_sde",
-      "dpmpp_3m_sde_gpu",
-      "ddpm",
-      "lcm",
-      "ipndm",
-      "ipndm_v",
-      "deis",
-      "cfgpp_ud10_ab",
-      "res_multistep",
-      "res_multistep_cfg_pp",
-      "res_multistep_ancestral",
-      "res_multistep_ancestral_cfg_pp",
-      "gradient_estimation",
-      "gradient_estimation_cfg_pp",
-      "er_sde",
-      "seeds_2",
-      "seeds_3",
-      "sa_solver",
-      "sa_solver_pece",
-      "ddim",
-      "uni_pc",
-      "uni_pc_bh2"
-     ],
-     {
-      "tooltip": "The algorithm used when sampling, this can affect the quality, speed, and style of the generated output."
-     }
-    ],
-    "scheduler": [
-     [
-      "simple",
-      "sgm_uniform",
-      "karras",
-      "exponential",
-      "ddim_uniform",
-      "beta",
-      "normal",
-      "linear_quadratic",
-      "kl_optimal"
-     ],
-     {
-      "tooltip": "The scheduler controls how noise is gradually removed to form the image."
-     }
-    ],
-    "positive": [
-     "CONDITIONING",
-     {
-      "tooltip": "The conditioning describing the attributes you want to include in the image."
-     }
-    ],
-    "negative": [
-     "CONDITIONING",
-     {
-      "tooltip": "The conditioning describing the attributes you want to exclude from the image."
-     }
-    ],
-    "latent_image": [
-     "LATENT",
-     {
-      "tooltip": "The latent image to denoise."
-     }
-    ],
-    "denoise": [
-     "FLOAT",
-     {
-      "default": 1.0,
-      "min": 0.0,
-      "max": 1.0,
-      "step": 0.01,
-      "tooltip": "The amount of denoising applied, lower values will maintain the structure of the initial image allowing for image to image sampling."
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "model",
-    "seed",
-    "steps",
-    "cfg",
-    "sampler_name",
-    "scheduler",
-    "positive",
-    "negative",
-    "latent_image",
-    "denoise"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "LATENT"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "LATENT"
-  ],
-  "name": "KSampler",
-  "display_name": "KSampler",
-  "description": "Uses the provided model, positive and negative conditioning to denoise the latent image.",
-  "python_module": "nodes",
-  "category": "model/sampling",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "output_tooltips": [
-   "The denoised latent."
-  ],
-  "search_aliases": [
-   "sampler",
-   "sample",
-   "generate",
-   "denoise",
-   "diffuse",
-   "txt2img",
-   "img2img"
-  ]
- },
- "VAEDecode": {
-  "input": {
-   "required": {
-    "samples": [
-     "LATENT",
-     {
-      "tooltip": "The latent to be decoded."
-     }
-    ],
-    "vae": [
-     "VAE",
-     {
-      "tooltip": "The VAE model used for decoding the latent."
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "samples",
-    "vae"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "IMAGE"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "IMAGE"
-  ],
-  "name": "VAEDecode",
-  "display_name": "VAE Decode",
-  "description": "Decodes latent images back into pixel space images.",
-  "python_module": "nodes",
-  "category": "model/latent",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "output_tooltips": [
-   "The decoded image."
-  ],
-  "search_aliases": [
-   "decode",
-   "decode latent",
-   "latent to image",
-   "render latent"
-  ]
- },
- "SaveImage": {
-  "input": {
-   "required": {
-    "images": [
-     "IMAGE",
-     {
-      "tooltip": "The images to save."
-     }
-    ],
-    "filename_prefix": [
-     "STRING",
-     {
-      "default": "ComfyUI",
-      "tooltip": "The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."
-     }
-    ]
-   },
-   "hidden": {
-    "prompt": "PROMPT",
-    "extra_pnginfo": "EXTRA_PNGINFO"
-   }
-  },
-  "input_order": {
-   "required": [
-    "images",
-    "filename_prefix"
-   ],
-   "hidden": [
-    "prompt",
-    "extra_pnginfo"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "IMAGE"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "images"
-  ],
-  "name": "SaveImage",
-  "display_name": "Save Image",
-  "description": "Saves the input images to your ComfyUI output directory.",
-  "python_module": "nodes",
-  "category": "image",
-  "output_node": true,
-  "has_intermediate_output": false,
-  "search_aliases": [
-   "save",
-   "save image",
-   "export image",
-   "output image",
-   "write image",
-   "download"
-  ],
-  "essentials_category": "Basics"
- },
- "LoadImage": {
-  "input": {
-   "required": {
-    "image": [
-     [
-      "example.png"
-     ],
-     {
-      "image_upload": true
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "image"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "IMAGE",
-   "MASK"
-  ],
-  "output_is_list": [
-   false,
-   false
-  ],
-  "output_name": [
-   "IMAGE",
-   "MASK"
-  ],
-  "name": "LoadImage",
-  "display_name": "Load Image",
-  "description": "",
-  "python_module": "nodes",
-  "category": "image",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "search_aliases": [
-   "load image",
-   "open image",
-   "import image",
-   "image input",
-   "upload image",
-   "read image",
-   "image loader"
-  ],
-  "essentials_category": "Basics"
- },
- "LoraLoaderModelOnly": {
-  "input": {
-   "required": {
-    "model": [
-     "MODEL"
-    ],
-    "lora_name": [
-     [
-      "demo_lora.safetensors"
-     ]
-    ],
-    "strength_model": [
-     "FLOAT",
-     {
-      "default": 1.0,
-      "min": -100.0,
-      "max": 100.0,
-      "step": 0.01
-     }
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "model",
-    "lora_name",
-    "strength_model"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "MODEL"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "MODEL"
-  ],
-  "name": "LoraLoaderModelOnly",
-  "display_name": "Load LoRA",
-  "description": "This LoRAs loader is used to modify the diffusion model, altering the way in which latents are denoised such as applying styles. Multiple LoRA nodes can be linked together.",
-  "python_module": "nodes",
-  "category": "model/loaders",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "output_tooltips": [
-   "The modified diffusion model.",
-   "The modified CLIP model."
-  ],
-  "search_aliases": [
-   "lora",
-   "load lora",
-   "apply lora",
-   "lora loader",
-   "lora model"
-  ],
-  "essentials_category": "Image Generation"
- },
- "VAEEncode": {
-  "input": {
-   "required": {
-    "pixels": [
-     "IMAGE"
-    ],
-    "vae": [
-     "VAE"
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "pixels",
-    "vae"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "LATENT"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "LATENT"
-  ],
-  "name": "VAEEncode",
-  "display_name": "VAE Encode",
-  "description": "",
-  "python_module": "nodes",
-  "category": "model/latent",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "search_aliases": [
-   "encode",
-   "encode image",
-   "image to latent"
-  ]
- },
- "PreviewImage": {
-  "input": {
-   "required": {
-    "images": [
-     "IMAGE"
-    ]
-   },
-   "hidden": {
-    "prompt": "PROMPT",
-    "extra_pnginfo": "EXTRA_PNGINFO"
-   }
-  },
-  "input_order": {
-   "required": [
-    "images"
-   ],
-   "hidden": [
-    "prompt",
-    "extra_pnginfo"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "IMAGE"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "images"
-  ],
-  "name": "PreviewImage",
-  "display_name": "Preview Image",
-  "description": "Preview the images without saving them to the ComfyUI output directory.",
-  "python_module": "nodes",
-  "category": "image",
-  "output_node": true,
-  "has_intermediate_output": false,
-  "search_aliases": [
-   "preview",
-   "preview image",
-   "show image",
-   "view image",
-   "display image",
-   "image viewer"
-  ],
-  "essentials_category": "Basics"
- },
- "ConditioningZeroOut": {
-  "input": {
-   "required": {
-    "conditioning": [
-     "CONDITIONING"
-    ]
-   }
-  },
-  "input_order": {
-   "required": [
-    "conditioning"
-   ]
-  },
-  "is_input_list": false,
-  "output": [
-   "CONDITIONING"
-  ],
-  "output_is_list": [
-   false
-  ],
-  "output_name": [
-   "CONDITIONING"
-  ],
-  "name": "ConditioningZeroOut",
-  "display_name": "Conditioning Zero Out",
-  "description": "",
-  "python_module": "nodes",
-  "category": "model/conditioning/transform",
-  "output_node": false,
-  "has_intermediate_output": false,
-  "search_aliases": [
-   "null conditioning",
-   "clear conditioning"
-  ]
- }
+"CFGGuider": {
+"input": {
+"required": {
+"model": [
+"MODEL",
+{}
+],
+"positive": [
+"CONDITIONING",
+{}
+],
+"negative": [
+"CONDITIONING",
+{}
+],
+"cfg": [
+"FLOAT",
+{
+"default": 8.0,
+"min": 0.0,
+"max": 100.0,
+"step": 0.1,
+"round": 0.01
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"positive",
+"negative",
+"cfg"
+]
+},
+"is_input_list": false,
+"output": [
+"GUIDER"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"GUIDER"
+],
+"output_matchtypes": null,
+"name": "CFGGuider",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"CLIPLoader": {
+"input": {
+"required": {
+"clip_name": [
+[
+"demo_te.safetensors",
+"qwen3vl_4b_fp8_scaled.safetensors",
+"qwen_3_4b.safetensors"
+]
+],
+"type": [
+[
+"stable_diffusion",
+"stable_cascade",
+"sd3",
+"stable_audio",
+"mochi",
+"ltxv",
+"pixart",
+"cosmos"
+]
+]
+},
+"optional": {
+"device": [
+[
+"default",
+"cpu"
+],
+{
+"advanced": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"clip_name",
+"type"
+],
+"optional": [
+"device"
+]
+},
+"is_input_list": false,
+"output": [
+"CLIP"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CLIP"
+],
+"name": "CLIPLoader",
+"output_node": false,
+"has_intermediate_output": false
+},
+"CLIPTextEncode": {
+"input": {
+"required": {
+"text": [
+"STRING",
+{
+"multiline": true,
+"dynamicPrompts": true
+}
+],
+"clip": [
+"CLIP",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"text",
+"clip"
+]
+},
+"is_input_list": false,
+"output": [
+"CONDITIONING"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CONDITIONING"
+],
+"name": "CLIPTextEncode",
+"output_node": false,
+"has_intermediate_output": false
+},
+"ComfySwitchNode": {
+"input": {
+"required": {
+"switch": [
+"BOOLEAN",
+{}
+]
+},
+"optional": {
+"on_false": [
+"COMFY_MATCHTYPE_V3",
+{
+"lazy": true,
+"template": {
+"template_id": "switch",
+"allowed_types": "*"
+}
+}
+],
+"on_true": [
+"COMFY_MATCHTYPE_V3",
+{
+"lazy": true,
+"template": {
+"template_id": "switch",
+"allowed_types": "*"
+}
+}
+]
+}
+},
+"input_order": {
+"required": [
+"switch"
+],
+"optional": [
+"on_false",
+"on_true"
+]
+},
+"is_input_list": false,
+"output": [
+"COMFY_MATCHTYPE_V3"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"output"
+],
+"output_matchtypes": [
+"switch"
+],
+"name": "ComfySwitchNode",
+"output_node": false,
+"deprecated": false,
+"experimental": true,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"ConditioningZeroOut": {
+"input": {
+"required": {
+"conditioning": [
+"CONDITIONING"
+]
+}
+},
+"input_order": {
+"required": [
+"conditioning"
+]
+},
+"is_input_list": false,
+"output": [
+"CONDITIONING"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CONDITIONING"
+],
+"name": "ConditioningZeroOut",
+"output_node": false,
+"has_intermediate_output": false
+},
+"EmptyFlux2LatentImage": {
+"input": {
+"required": {
+"width": [
+"INT",
+{
+"default": 1024,
+"min": 16,
+"max": 16384,
+"step": 16
+}
+],
+"height": [
+"INT",
+{
+"default": 1024,
+"min": 16,
+"max": 16384,
+"step": 16
+}
+],
+"batch_size": [
+"INT",
+{
+"default": 1,
+"min": 1,
+"max": 4096
+}
+]
+}
+},
+"input_order": {
+"required": [
+"width",
+"height",
+"batch_size"
+]
+},
+"is_input_list": false,
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"LATENT"
+],
+"output_matchtypes": null,
+"name": "EmptyFlux2LatentImage",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"EmptyLatentImage": {
+"input": {
+"required": {
+"width": [
+"INT",
+{
+"default": 1024,
+"min": 16,
+"max": 16384,
+"step": 8
+}
+],
+"height": [
+"INT",
+{
+"default": 1024,
+"min": 16,
+"max": 16384,
+"step": 8
+}
+],
+"batch_size": [
+"INT",
+{
+"default": 1,
+"min": 1,
+"max": 4096
+}
+]
+}
+},
+"input_order": {
+"required": [
+"width",
+"height",
+"batch_size"
+]
+},
+"is_input_list": false,
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"LATENT"
+],
+"name": "EmptyLatentImage",
+"output_node": false,
+"has_intermediate_output": false
+},
+"Flux2Scheduler": {
+"input": {
+"required": {
+"steps": [
+"INT",
+{
+"default": 20,
+"min": 1,
+"max": 4096
+}
+],
+"width": [
+"INT",
+{
+"default": 1024,
+"min": 16,
+"max": 16384,
+"step": 1
+}
+],
+"height": [
+"INT",
+{
+"default": 1024,
+"min": 16,
+"max": 16384,
+"step": 1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"steps",
+"width",
+"height"
+]
+},
+"is_input_list": false,
+"output": [
+"SIGMAS"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"SIGMAS"
+],
+"output_matchtypes": null,
+"name": "Flux2Scheduler",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"KSampler": {
+"input": {
+"required": {
+"model": [
+"MODEL",
+{}
+],
+"seed": [
+"INT",
+{
+"default": 0,
+"min": 0,
+"max": 18446744073709551615,
+"control_after_generate": true
+}
+],
+"steps": [
+"INT",
+{
+"default": 20,
+"min": 1,
+"max": 10000
+}
+],
+"cfg": [
+"FLOAT",
+{
+"default": 8.0,
+"min": 0.0,
+"max": 100.0,
+"step": 0.1,
+"round": 0.01
+}
+],
+"sampler_name": [
+[
+"euler",
+"euler_cfg_pp",
+"euler_ancestral",
+"euler_ancestral_cfg_pp",
+"heun",
+"heunpp2",
+"exp_heun_2_x0",
+"exp_heun_2_x0_sde",
+"dpm_2",
+"dpm_2_ancestral",
+"lms",
+"dpm_fast",
+"dpm_adaptive",
+"dpmpp_2s_ancestral",
+"dpmpp_2s_ancestral_cfg_pp",
+"dpmpp_sde",
+"dpmpp_sde_gpu",
+"dpmpp_2m",
+"dpmpp_2m_cfg_pp",
+"dpmpp_2m_sde",
+"dpmpp_2m_sde_gpu",
+"dpmpp_2m_sde_heun",
+"dpmpp_2m_sde_heun_gpu",
+"dpmpp_3m_sde",
+"dpmpp_3m_sde_gpu",
+"ddpm",
+"lcm",
+"ipndm",
+"ipndm_v",
+"deis",
+"cfgpp_ud10_ab",
+"res_multistep",
+"res_multistep_cfg_pp",
+"res_multistep_ancestral",
+"res_multistep_ancestral_cfg_pp",
+"gradient_estimation",
+"gradient_estimation_cfg_pp",
+"er_sde",
+"seeds_2",
+"seeds_3",
+"sa_solver",
+"sa_solver_pece",
+"ddim",
+"uni_pc",
+"uni_pc_bh2"
+],
+{}
+],
+"scheduler": [
+[
+"simple",
+"sgm_uniform",
+"karras",
+"exponential",
+"ddim_uniform",
+"beta",
+"normal",
+"linear_quadratic",
+"kl_optimal"
+],
+{}
+],
+"positive": [
+"CONDITIONING",
+{}
+],
+"negative": [
+"CONDITIONING",
+{}
+],
+"latent_image": [
+"LATENT",
+{}
+],
+"denoise": [
+"FLOAT",
+{
+"default": 1.0,
+"min": 0.0,
+"max": 1.0,
+"step": 0.01
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"seed",
+"steps",
+"cfg",
+"sampler_name",
+"scheduler",
+"positive",
+"negative",
+"latent_image",
+"denoise"
+]
+},
+"is_input_list": false,
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"LATENT"
+],
+"name": "KSampler",
+"output_node": false,
+"has_intermediate_output": false
+},
+"KSamplerSelect": {
+"input": {
+"required": {
+"sampler_name": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"euler",
+"euler_cfg_pp",
+"euler_ancestral",
+"euler_ancestral_cfg_pp",
+"heun",
+"heunpp2",
+"exp_heun_2_x0",
+"exp_heun_2_x0_sde",
+"dpm_2",
+"dpm_2_ancestral",
+"lms",
+"dpm_fast",
+"dpm_adaptive",
+"dpmpp_2s_ancestral",
+"dpmpp_2s_ancestral_cfg_pp",
+"dpmpp_sde",
+"dpmpp_sde_gpu",
+"dpmpp_2m",
+"dpmpp_2m_cfg_pp",
+"dpmpp_2m_sde",
+"dpmpp_2m_sde_gpu",
+"dpmpp_2m_sde_heun",
+"dpmpp_2m_sde_heun_gpu",
+"dpmpp_3m_sde",
+"dpmpp_3m_sde_gpu",
+"ddpm",
+"lcm",
+"ipndm",
+"ipndm_v",
+"deis",
+"cfgpp_ud10_ab",
+"res_multistep",
+"res_multistep_cfg_pp",
+"res_multistep_ancestral",
+"res_multistep_ancestral_cfg_pp",
+"gradient_estimation",
+"gradient_estimation_cfg_pp",
+"er_sde",
+"seeds_2",
+"seeds_3",
+"sa_solver",
+"sa_solver_pece",
+"ddim",
+"uni_pc",
+"uni_pc_bh2"
+]
+}
+]
+}
+},
+"input_order": {
+"required": [
+"sampler_name"
+]
+},
+"is_input_list": false,
+"output": [
+"SAMPLER"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"SAMPLER"
+],
+"output_matchtypes": null,
+"name": "KSamplerSelect",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"LoadImage": {
+"input": {
+"required": {
+"image": [
+[
+"example.png"
+],
+{
+"image_upload": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"image"
+]
+},
+"is_input_list": false,
+"output": [
+"IMAGE",
+"MASK"
+],
+"output_is_list": [
+false,
+false
+],
+"output_name": [
+"IMAGE",
+"MASK"
+],
+"name": "LoadImage",
+"output_node": false,
+"has_intermediate_output": false,
+"essentials_category": "Basics"
+},
+"LoraLoaderModelOnly": {
+"input": {
+"required": {
+"model": [
+"MODEL"
+],
+"lora_name": [
+[
+"demo_lora.safetensors"
+]
+],
+"strength_model": [
+"FLOAT",
+{
+"default": 1.0,
+"min": -100.0,
+"max": 100.0,
+"step": 0.01
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"lora_name",
+"strength_model"
+]
+},
+"is_input_list": false,
+"output": [
+"MODEL"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"MODEL"
+],
+"name": "LoraLoaderModelOnly",
+"output_node": false,
+"has_intermediate_output": false,
+"essentials_category": "Image Generation"
+},
+"ModelSamplingAuraFlow": {
+"input": {
+"required": {
+"model": [
+"MODEL"
+],
+"shift": [
+"FLOAT",
+{
+"default": 1.73,
+"min": 0.0,
+"max": 100.0,
+"step": 0.01
+}
+]
+},
+"optional": {
+"sampling": [
+[
+"flow",
+"img_to_img_velocity"
+],
+{
+"default": "flow",
+"advanced": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"shift"
+],
+"optional": [
+"sampling"
+]
+},
+"is_input_list": false,
+"output": [
+"MODEL"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"MODEL"
+],
+"name": "ModelSamplingAuraFlow",
+"output_node": false,
+"has_intermediate_output": false
+},
+"PreviewAny": {
+"input": {
+"required": {
+"source": [
+"*",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"source"
+]
+},
+"is_input_list": false,
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"STRING"
+],
+"name": "PreviewAny",
+"output_node": true,
+"has_intermediate_output": false
+},
+"PreviewImage": {
+"input": {
+"required": {
+"images": [
+"IMAGE"
+]
+},
+"hidden": {
+"prompt": "PROMPT",
+"extra_pnginfo": "EXTRA_PNGINFO"
+}
+},
+"input_order": {
+"required": [
+"images"
+],
+"hidden": [
+"prompt",
+"extra_pnginfo"
+]
+},
+"is_input_list": false,
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"images"
+],
+"name": "PreviewImage",
+"output_node": true,
+"has_intermediate_output": false,
+"essentials_category": "Basics"
+},
+"PrimitiveBoolean": {
+"input": {
+"required": {
+"value": [
+"BOOLEAN",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"value"
+]
+},
+"is_input_list": false,
+"output": [
+"BOOLEAN"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"BOOLEAN"
+],
+"output_matchtypes": null,
+"name": "PrimitiveBoolean",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"PrimitiveInt": {
+"input": {
+"required": {
+"value": [
+"INT",
+{
+"min": -9223372036854775807,
+"max": 9223372036854775807,
+"control_after_generate": "fixed"
+}
+]
+}
+},
+"input_order": {
+"required": [
+"value"
+]
+},
+"is_input_list": false,
+"output": [
+"INT"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"INT"
+],
+"output_matchtypes": null,
+"name": "PrimitiveInt",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"PrimitiveStringMultiline": {
+"input": {
+"required": {
+"value": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"value"
+]
+},
+"is_input_list": false,
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"STRING"
+],
+"output_matchtypes": null,
+"name": "PrimitiveStringMultiline",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": "Basics",
+"has_intermediate_output": false
+},
+"RandomNoise": {
+"input": {
+"required": {
+"noise_seed": [
+"INT",
+{
+"default": 0,
+"min": 0,
+"max": 18446744073709551615,
+"control_after_generate": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"noise_seed"
+]
+},
+"is_input_list": false,
+"output": [
+"NOISE"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"NOISE"
+],
+"output_matchtypes": null,
+"name": "RandomNoise",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"ResolutionSelector": {
+"input": {
+"required": {
+"aspect_ratio": [
+"COMBO",
+{
+"default": "1:1 (Square)",
+"multiselect": false,
+"options": [
+"1:1 (Square)",
+"2:3 (Portrait Photo)",
+"3:2 (Photo)",
+"3:4 (Portrait Standard)",
+"4:3 (Standard)",
+"9:16 (Portrait Widescreen)",
+"16:9 (Widescreen)",
+"21:9 (Ultrawide)"
+]
+}
+],
+"megapixels": [
+"FLOAT",
+{
+"default": 1.0,
+"min": 0.1,
+"max": 16.0,
+"step": 0.01
+}
+],
+"multiple": [
+"INT",
+{
+"advanced": true,
+"default": 8,
+"min": 8,
+"max": 128,
+"step": 4
+}
+]
+},
+"optional": {
+"preview": [
+"RESOLUTION_PREVIEW",
+{
+"socketless": true,
+"ratio_widget": "aspect_ratio",
+"megapixels_widget": "megapixels",
+"multiple_widget": "multiple"
+}
+]
+}
+},
+"input_order": {
+"required": [
+"aspect_ratio",
+"megapixels",
+"multiple"
+],
+"optional": [
+"preview"
+]
+},
+"is_input_list": false,
+"output": [
+"INT",
+"INT"
+],
+"output_is_list": [
+false,
+false
+],
+"output_name": [
+"width",
+"height"
+],
+"output_matchtypes": null,
+"name": "ResolutionSelector",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"SamplerCustomAdvanced": {
+"input": {
+"required": {
+"noise": [
+"NOISE",
+{}
+],
+"guider": [
+"GUIDER",
+{}
+],
+"sampler": [
+"SAMPLER",
+{}
+],
+"sigmas": [
+"SIGMAS",
+{}
+],
+"latent_image": [
+"LATENT",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"noise",
+"guider",
+"sampler",
+"sigmas",
+"latent_image"
+]
+},
+"is_input_list": false,
+"output": [
+"LATENT",
+"LATENT"
+],
+"output_is_list": [
+false,
+false
+],
+"output_name": [
+"output",
+"denoised_output"
+],
+"output_matchtypes": null,
+"name": "SamplerCustomAdvanced",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"SaveImage": {
+"input": {
+"required": {
+"images": [
+"IMAGE",
+{}
+],
+"filename_prefix": [
+"STRING",
+{
+"default": "ComfyUI"
+}
+]
+},
+"hidden": {
+"prompt": "PROMPT",
+"extra_pnginfo": "EXTRA_PNGINFO"
+}
+},
+"input_order": {
+"required": [
+"images",
+"filename_prefix"
+],
+"hidden": [
+"prompt",
+"extra_pnginfo"
+]
+},
+"is_input_list": false,
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"images"
+],
+"name": "SaveImage",
+"output_node": true,
+"has_intermediate_output": false,
+"essentials_category": "Basics"
+},
+"StringConcatenate": {
+"input": {
+"required": {
+"string_a": [
+"STRING",
+{
+"multiline": true
+}
+],
+"string_b": [
+"STRING",
+{
+"multiline": true
+}
+],
+"delimiter": [
+"STRING",
+{
+"default": "",
+"multiline": false
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string_a",
+"string_b",
+"delimiter"
+]
+},
+"is_input_list": false,
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"STRING"
+],
+"output_matchtypes": null,
+"name": "StringConcatenate",
+"output_node": false,
+"deprecated": false,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"TextGenerate": {
+"input": {
+"required": {
+"clip": [
+"CLIP",
+{}
+],
+"prompt": [
+"STRING",
+{
+"default": "",
+"multiline": true,
+"dynamicPrompts": true
+}
+],
+"max_length": [
+"INT",
+{
+"default": 512,
+"min": 1,
+"max": 32768
+}
+],
+"sampling_mode": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "Sampling Mode",
+"options": [
+{
+"key": "on",
+"inputs": {
+"required": {
+"temperature": [
+"FLOAT",
+{
+"default": 0.7,
+"min": 0.01,
+"max": 2.0,
+"step": 1e-06
+}
+],
+"top_k": [
+"INT",
+{
+"default": 64,
+"min": 0,
+"max": 1000
+}
+],
+"top_p": [
+"FLOAT",
+{
+"default": 0.95,
+"min": 0.0,
+"max": 1.0,
+"step": 0.01
+}
+],
+"min_p": [
+"FLOAT",
+{
+"default": 0.05,
+"min": 0.0,
+"max": 1.0,
+"step": 0.01
+}
+],
+"repetition_penalty": [
+"FLOAT",
+{
+"default": 1.05,
+"min": 0.0,
+"max": 5.0,
+"step": 0.01
+}
+],
+"seed": [
+"INT",
+{
+"default": 0,
+"min": 0,
+"max": 18446744073709551615
+}
+]
+},
+"optional": {
+"presence_penalty": [
+"FLOAT",
+{
+"default": 0.0,
+"min": 0.0,
+"max": 5.0,
+"step": 0.01
+}
+]
+}
+}
+},
+{
+"key": "off",
+"inputs": {
+"required": {}
+}
+}
+]
+}
+]
+},
+"optional": {
+"image": [
+"IMAGE",
+{}
+],
+"video": [
+"IMAGE",
+{}
+],
+"audio": [
+"AUDIO",
+{}
+],
+"thinking": [
+"BOOLEAN",
+{
+"default": false
+}
+],
+"use_default_template": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true
+}
+],
+"mtp": [
+"COMBO",
+{
+"default": "auto",
+"multiselect": false,
+"options": [
+"auto",
+"off",
+"2",
+"3",
+"4",
+"5",
+"tree2s1",
+"tree2s2",
+"tree3s1",
+"tree4s1m8"
+]
+}
+],
+"system_prompt": [
+"STRING",
+{
+"forceInput": true,
+"multiline": false
+}
+]
+}
+},
+"input_order": {
+"required": [
+"clip",
+"prompt",
+"max_length",
+"sampling_mode"
+],
+"optional": [
+"image",
+"video",
+"audio",
+"thinking",
+"use_default_template",
+"mtp",
+"system_prompt"
+]
+},
+"is_input_list": false,
+"output": [
+"STRING",
+"STRING"
+],
+"output_is_list": [
+false,
+false
+],
+"output_name": [
+"generated_text",
+"thinking"
+],
+"output_matchtypes": null,
+"name": "TextGenerate",
+"output_node": false,
+"deprecated": true,
+"experimental": false,
+"dev_only": false,
+"api_node": false,
+"essentials_category": null,
+"has_intermediate_output": false
+},
+"UNETLoader": {
+"input": {
+"required": {
+"unet_name": [
+[
+"demo-turbo.safetensors",
+"other-model.safetensors",
+"krea2_turbo_bf16.safetensors",
+"flux-2-klein-4b.safetensors"
+]
+],
+"weight_dtype": [
+[
+"default",
+"fp8_e4m3fn",
+"fp8_e4m3fn_fast",
+"fp8_e5m2"
+],
+{
+"advanced": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"unet_name",
+"weight_dtype"
+]
+},
+"is_input_list": false,
+"output": [
+"MODEL"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"MODEL"
+],
+"name": "UNETLoader",
+"output_node": false,
+"has_intermediate_output": false
+},
+"VAEDecode": {
+"input": {
+"required": {
+"samples": [
+"LATENT",
+{}
+],
+"vae": [
+"VAE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"samples",
+"vae"
+]
+},
+"is_input_list": false,
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"IMAGE"
+],
+"name": "VAEDecode",
+"output_node": false,
+"has_intermediate_output": false
+},
+"VAEEncode": {
+"input": {
+"required": {
+"pixels": [
+"IMAGE"
+],
+"vae": [
+"VAE"
+]
+}
+},
+"input_order": {
+"required": [
+"pixels",
+"vae"
+]
+},
+"is_input_list": false,
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"LATENT"
+],
+"name": "VAEEncode",
+"output_node": false,
+"has_intermediate_output": false
+},
+"VAELoader": {
+"input": {
+"required": {
+"vae_name": [
+[
+"demo_vae.safetensors",
+"flux2-vae.safetensors"
+]
+]
+}
+},
+"input_order": {
+"required": [
+"vae_name"
+]
+},
+"is_input_list": false,
+"output": [
+"VAE"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"VAE"
+],
+"name": "VAELoader",
+"output_node": false,
+"has_intermediate_output": false
+}
 }

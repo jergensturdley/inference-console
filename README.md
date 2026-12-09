@@ -101,28 +101,52 @@ enabled). A host with an `rpc_endpoint` (a ggml `rpc-server`, `host:port`)
 adds an experimental `--rpc` option to the llama.cpp launch dialog; it is off
 unless ticked per launch, and usually slower than local over a LAN.
 
-## Image generation (ComfyUI)
+## Image generation
 
-The Images tab (`image_gen.py`) runs workflows on one or more ComfyUI servers,
-local or on the LAN/tailnet. Build the workflow in ComfyUI; the panel lists
-the workflows saved there (plus any imported into the panel) and turns each
-one into a plain form: prompts, input images, seed, size, steps and batch up
-front, models, sampler and every other widget behind expanders. Generate
-queues 1-8 runs (fresh or incrementing seeds; seeds that share a value, such
-as both passes of a hires fix, stay linked), polls the job and shows the
-outputs, proxied through the panel so the browser never talks to ComfyUI
-directly. Cancel drops pending jobs and interrupts the running one, Free VRAM
-calls ComfyUI's `/free`, and Open in ComfyUI links to the server's own editor
-for anything the form cannot do. A result that is one flat colour is flagged
-(usually a NaN/precision failure in the model).
+The Images tab (`image_gen.py`) runs image generation on ComfyUI servers and on
+A1111-style servers (AUTOMATIC1111, Forge, SD.Next), local or on the
+LAN/tailnet. Every workflow becomes a plain form: prompts, input images, seed,
+size, steps and batch up front, the options a workflow author exposed next,
+and models, sampler and every other widget behind expanders. Generate queues
+1-8 runs (fresh or incrementing seeds; seeds that share a value, such as both
+passes of a hires fix, stay linked). Results stream in with a progress bar and
+a live latent preview, and outputs are proxied through the panel so the
+browser never talks to the image server directly. Cancel drops pending jobs
+and interrupts the running one, Free VRAM unloads models (ComfyUI `/free`,
+A1111 `unload-checkpoint`), and Open in ComfyUI / Open web UI links to the
+server's own editor for anything the form cannot do. A result that is one flat
+colour is flagged (usually a NaN/precision failure in the model).
+
+**ComfyUI.** The workflow picker lists the workflows saved in ComfyUI, the ones
+imported into the panel, and ComfyUI's official image templates. Templates are
+checked in the background against the server's installed models and nodes:
+ready ones are listed, ones that only need a different precision of a model
+you have (for example `krea2_turbo_fp8_scaled` when `krea2_turbo_bf16` is
+installed) are listed with that model pre-selected, and the rest appear behind
+"Show templates that need downloads" with download links for what is missing.
 
 Saved UI-format workflows are converted to API prompts with the server's
-`/object_info` (muted and bypassed nodes, reroutes, legacy primitive nodes and
-widgets converted to inputs are handled). Workflows that use subgraphs, or
-custom nodes the converter cannot map, can be exported from ComfyUI with
-Workflow > Export (API) and imported as-is. Servers live under
-`image_gen.hosts` in `config.json`; imported workflows under
-`~/.local/share/inference-console/image_workflows/`.
+`/object_info`: subgraphs are flattened (node ids become
+`<instance>:<inner>`, as in ComfyUI's own export; values set on the subgraph
+node apply, inputs the author exposed become the form, everything else inside
+lands in an "Inside subgraphs" expander), and V3 dynamic combos, muted and
+bypassed nodes, reroutes, primitive nodes and widgets converted to inputs are
+handled. Custom-node graphs the converter cannot map can be exported from
+ComfyUI with Workflow > Export (API) and imported as-is. Live progress uses
+ComfyUI's websocket and needs the `websockets` package (in requirements.txt);
+without it the tab falls back to elapsed time.
+
+**A1111 / Forge / SD.Next.** Start the server with `--api`. These servers have
+no workflows, so the tab offers a built-in text-to-image form (prompt,
+negative, size, steps, CFG, sampler, scheduler, seed, batch, checkpoint,
+optional hires pass) over `/sdapi/v1/txt2img`, with a panel-side queue (the
+server runs one job at a time) and progress/previews from
+`/sdapi/v1/progress`. Optional `--api-auth` credentials are stored with the
+host. Images are saved under `~/.local/share/inference-console/image_outputs/`
+(newest 400 per host).
+
+Servers live under `image_gen.hosts` in `config.json`; imported ComfyUI
+workflows under `~/.local/share/inference-console/image_workflows/`.
 
 ## Router mode
 
@@ -294,7 +318,9 @@ agent_memory.py                   agent presets, checkpoints, persistent memory
 thermal_guard.py                  graduated GPU thermal & VRAM guard
 proxy.py                          stable /v1 proxy and request inspector
 remote_engines.py                 remote llama-server hosts and --rpc
-image_gen.py                      ComfyUI image generation (Images tab)
+image_gen.py                      Images tab: hosts, ComfyUI workflows, subgraphs, templates
+image_progress.py                 ComfyUI websocket progress and latent previews
+image_a1111.py                    A1111 / Forge / SD.Next backend for the Images tab
 router_mode.py                    llama.cpp router mode (--models-preset)
 launch_knobs.py                   advanced launch knobs, slots, config export
 lastgood.py                       last-good configs, A/B, regression check
