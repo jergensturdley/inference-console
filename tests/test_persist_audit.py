@@ -427,3 +427,59 @@ def test_login_success_releases_reservation(login_env, monkeypatch):
     assert len(panel._fails["10.0.0.5"]) == 0
     assert len(panel._global_fails) == 3     # earlier real failures still count globally
     assert len(panel._sessions) == 1
+
+
+# ------------------------------------------------------------------ 7. CSRF guard
+@pytest.fixture
+def authed(monkeypatch):
+    from fastapi.testclient import TestClient
+    tok = "csrf-test-token"
+    panel._sessions[tok] = time.time() + 3600
+    c = TestClient(panel.app, cookies={panel.SESSION_COOKIE: tok})
+    yield c
+    panel._sessions.pop(tok, None)
+
+
+def test_conftest_gives_testclient_the_ic_header(authed):
+    assert authed.headers.get("x-ic") == "1"
+
+
+def test_csrf_blocks_post_without_header_or_origin(authed):
+    authed.headers.pop("x-ic")
+    r = authed.post("/api/logout")
+    assert r.status_code == 403
+
+
+def test_csrf_blocks_foreign_origin_even_same_host_other_port(authed):
+    authed.headers.pop("x-ic")
+    for origin in ("http://testserver:8830", "http://evil.example", "null"):
+        r = authed.post("/api/chats/append", json={"role": "user", "content": "x"},
+                        headers={"Origin": origin})
+        assert r.status_code == 403, origin
+
+
+def test_csrf_allows_same_origin_and_x_ic(authed, monkeypatch, tmp_path):
+    monkeypatch.setattr(panel, "CHATS_DIR", tmp_path / "chats")
+    authed.headers.pop("x-ic")
+    for origin in ("http://testserver", "https://testserver"):
+        r = authed.post("/api/chats/append", json={"role": "user", "content": "x"},
+                        headers={"Origin": origin})
+        assert r.status_code == 200, (origin, r.text)
+    r = authed.post("/api/chats/append", json={"role": "user", "content": "y"}, headers={"X-IC": "1"})
+    assert r.status_code == 200
+
+
+def test_csrf_get_is_untouched(authed):
+    authed.headers.pop("x-ic")
+    assert authed.get("/api/chats").status_code == 200
+
+
+def test_csrf_login_post_from_login_page_works(monkeypatch, login_env):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(panel, "_sudo_ok", lambda pw: pw == "good")
+    c = TestClient(panel.app)
+    c.headers.pop("x-ic")
+    r = c.post("/api/login", json={"password": "good"}, headers={"Origin": "http://testserver"})
+    assert r.status_code == 200
+    r = c.post("/api/login", json={"password": "good"}, headers={"Origin": "http://evil.example"})
+    assert r.status_code == 403

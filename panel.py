@@ -2800,8 +2800,37 @@ def api_logout(request: Request):
     resp.delete_cookie(SESSION_COOKIE, path="/")
     return resp
 
+_CSRF_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+def _csrf_ok(request: Request) -> bool:
+    """State-changing /api/* calls must come from the console itself: either the UI's
+    `X-IC: 1` header (a cross-site form or no-cors fetch cannot set it) or an Origin equal
+    to the host the request was sent to. Host:port is compared rather than the scheme so a
+    TLS-terminating reverse proxy in front of the panel keeps working; a different port on
+    the same host (e.g. llama-server's web UI) is a different origin and is refused."""
+    if request.method in _CSRF_SAFE_METHODS or not request.url.path.startswith("/api/"):
+        return True
+    if request.headers.get("x-ic") == "1":
+        return True
+    origin = (request.headers.get("origin") or "").strip()
+    host = (request.headers.get("host") or "").strip().lower()
+    if not origin or origin == "null" or not host:
+        return False
+    from urllib.parse import urlsplit
+    try:
+        o = urlsplit(origin)
+    except ValueError:
+        return False
+    if o.scheme not in ("http", "https") or not o.netloc:
+        return False
+    netloc = o.netloc.lower()
+    default = {"http": ":80", "https": ":443"}[o.scheme]
+    return netloc == host or netloc + default == host or netloc == host + default
+
 @app.middleware("http")
 async def _auth_gate(request: Request, call_next):
+    if not _csrf_ok(request):
+        return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
     tok = request.cookies.get(SESSION_COOKIE)
     ok = tok is not None and _sessions.get(tok, 0) > time.time()
     if ok or request.url.path in ("/login", "/api/login"):
