@@ -3240,6 +3240,18 @@ def _sudo_ok(pw: str) -> bool:
         # Under NOPASSWD sudo, `sudo -S -k -v` never reads stdin and exits 0 for any input,
         # so an empty password must never open the panel.
         return False
+    if sys.platform == "darwin":
+        # macOS sudo tries Touch ID first (pam_tid) and blocks until timeout instead of
+        # reading stdin, so check the account password through PAM's chkpasswd service.
+        try:
+            import pam_check
+            ok = pam_check.pam_authenticate(pw)
+            if not ok:
+                print("password auth failed (pam chkpasswd)", flush=True)
+            return ok
+        except Exception as e:
+            print(f"pam auth error: {e!r}", flush=True)
+            return False
     try:
         r = subprocess.run(["sudo", "-S", "-k", "-v"], input=pw + "\n",
                            capture_output=True, text=True, timeout=10)
