@@ -7930,6 +7930,34 @@ kbd {
 .ag-tpl-field input[type="text"], .ag-tpl-field input[type="number"], .ag-tpl-field select { padding: 0.4375rem 0.625rem; font-size: 0.8125rem; }
 .ag-tpl-btns { display: flex; gap: 0.375rem; flex-wrap: wrap; justify-content: flex-end; margin-top: 0.125rem; }
 
+/* ---------- Polish: shared fixes for blocks added by separate features ---------- */
+/* a switch inside a form field is a control, not the value readout that `.field label > span` styles */
+.field label.switch { display: inline-flex; flex-wrap: nowrap; align-self: flex-start; gap: 0.5rem; }
+.field label.switch > span { margin-left: 0; color: var(--on-surface-variant); font-family: var(--font-sans); font-size: 0.84375rem; font-weight: 400; }
+.field label.switch > .hint b { color: var(--on-surface); }
+/* a field holding only a switch lines it up with the inputs beside it */
+.form-grid > .field > label.switch:only-child { margin-top: auto; min-block-size: 2.375rem; }
+/* long single-line badges wrap instead of running past the card on narrow screens */
+#ld-fit-badge, #t-avalon .tag.ok { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.empty code, .hint code { overflow-wrap: anywhere; }
+/* dialogs scroll their body, never themselves (no nested scrollbar, no gap under the footer) */
+/* the hidden switch input is absolutely positioned; anchor it to its switch, or it anchors to the
+   dialog and stretches the dialog's own scroll area past the footer */
+.switch { position: relative; }
+dialog:modal:has(> .dlg-bd) { overflow: clip; }
+dialog > .dlg-hd, dialog > .dlg-ft { flex-shrink: 0; }
+/* an empty log reads as "nothing yet", not as a broken box */
+pre.log:empty::before { content: "No log output yet."; color: var(--outline); font-family: var(--font-sans); }
+@media (max-width: 600px) {
+  /* the host switch lives in Settings and on each engine tab; on a phone it starves the status pill */
+  #hdrhostwrap { display: none; }
+  /* keyboard shortcuts mean nothing on a touch screen */
+  footer .ft-group:first-child { display: none; }
+  .agent-drawer { width: 100vw; }
+  .agent-drawer-hd > div { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+  #ag-sb-llm { display: none; }
+}
+
 @media (forced-colors: active) {
   .card, .mrow, .rail-vitals, .btn, .tag, .pill, dialog, .cmdbox, .log, .agent-drawer { border: 1px solid CanvasText; }
   .nav button.on, .segs button.on, .mrow.run, .citem.on, .pal-item.sel { outline: 2px solid Highlight; }
