@@ -421,6 +421,20 @@ def bin_caps(binary: str) -> dict:
         ver = m.group(1).strip() if m else ""
     except Exception:
         pass
+
+    def _flag_live(flag: str) -> bool:
+        """Advertised in --help and not marked removed/deprecated on its help entry."""
+        lines = help_txt.splitlines()
+        for i, ln in enumerate(lines):
+            # only the flag-name column counts, not "use --x instead" in another entry's text
+            head = re.split(r"\s{2,}", ln.strip(), maxsplit=1)[0]
+            if re.search(r"(?:^|[\s,])" + re.escape(flag) + r"(?![\w-])", head):
+                entry = ln
+                if i + 1 < len(lines) and not lines[i + 1].lstrip().startswith("-"):
+                    entry += " " + lines[i + 1]   # wrapped description line
+                return not re.search(r"\b(removed|deprecated)\b", entry, re.I)
+        return False
+
     caps = {
         "exists": True, "version": ver,
         "fa_value": bool(re.search(r"--flash-attn \[on\|off", help_txt)),
@@ -432,7 +446,11 @@ def bin_caps(binary: str) -> dict:
         "no_mmap": "--no-mmap" in help_txt,
         "parallel": "--parallel" in help_txt,
         "draft": ("--model-draft" in help_txt) or ("--spec-type" in help_txt),
-        "draft_max": "--draft-max" in help_txt,
+        # llama.cpp removed --draft-max/--draft-min but still lists them (marked removed)
+        # in --help, so a plain substring check would pass and the launch would fail.
+        "draft_max": _flag_live("--draft-max"),
+        "spec_draft_n_max": _flag_live("--spec-draft-n-max"),
+        "spec_draft_n_min": _flag_live("--spec-draft-n-min"),
         "ot": "--override-tensor" in help_txt,
         "tensor_split": "--tensor-split" in help_txt,
         "tbatch": "--threads-batch" in help_txt,
@@ -441,7 +459,8 @@ def bin_caps(binary: str) -> dict:
     }
     if not help_txt:   # unknown build: assume a modern llama.cpp
         caps.update(fa_value=True, ncmoe=True, metrics=True, ctk=True, mlock=True, no_mmap=True,
-                    parallel=True, draft=True, draft_max=True, ot=True, tensor_split=True,
+                    parallel=True, draft=True, draft_max=False, spec_draft_n_max=True,
+                    spec_draft_n_min=True, ot=True, tensor_split=True,
                     tbatch=True, keep=True, jinja=True)
     _caps_cache.clear()
     _caps_cache[key] = caps
@@ -881,7 +900,7 @@ def recommend_model_config(model_meta: dict, target: str = "balanced") -> dict:
         if d:
             draft = d
             notes.append("Draft/MTP file found beside the weights — speculative decoding "
-                         "enabled (--model-draft --draft-max 16).")
+                         "enabled (--model-draft --spec-draft-n-max 16).")
     return {
         "preset": preset, "ctx": ctx, "ngl": ngl, "threads": phys_threads,
         "fa": "on", "ctk": ctk, "ctv": ctv, "parallel": parallel,
@@ -1376,7 +1395,11 @@ class ServerManager:
                 raise HTTPException(400, f"draft model not found: {dp}")
             if caps.get("draft"):
                 args += ["--model-draft", str(dp)]
-                if caps.get("draft_max"):
+                if caps.get("spec_draft_n_max"):
+                    args += ["--spec-draft-n-max", str(max(1, int(draft_max)))]
+                    if caps.get("spec_draft_n_min"):
+                        args += ["--spec-draft-n-min", str(max(0, int(draft_min)))]
+                elif caps.get("draft_max"):
                     args += ["--draft-max", str(max(1, int(draft_max))),
                              "--draft-min", str(max(0, int(draft_min)))]
         mm = find_mmproj(model)
@@ -2757,6 +2780,7 @@ def _read_amdgpu(hp):
     hw = lambda rel: (lambda f: f.read_text().strip())(hp / rel)
     failures = 0
     for key, rel, div in (("temp", "temp2_input", 1000), ("temp_mem", "temp3_input", 1000),
+                          ("temp_edge", "temp1_input", 1000),
                           ("power_w", "power1_average", 1_000_000),
                           ("fan_rpm", "fan1_input", 1), ("sclk_mhz", "freq1_input", 1e6),
                           ("mclk_mhz", "freq2_input", 1e6)):
@@ -3852,6 +3876,8 @@ def api_log():
     return {"log": "\n".join(list(MGR.logbuf)[-250:])}
 
 # ---------------------------------------------------------------- benchmarks
+import statistics
+
 BENCH_PROMPTS = {
     "standard": (
         "Explain the architecture of a modern Transformer language model, comparing multi-head attention, "
@@ -3871,6 +3897,10 @@ BENCH_PROMPTS = {
 class BenchRunBody(BaseModel):
     prompt_key: str = "standard"
     max_tokens: int = 160
+    runs: int = 1              # measured runs, median reported (UI one-click: 1, auto-tune: 3)
+    warmup: bool = False       # send one discarded request first (cold caches, lazy allocs)
+    prefill_tokens: int = 0    # >0: extra long-prompt (~N tokens) prefill probe for batch/ubatch
+    engine: str = ""           # pin the engine to measure (llama/avalon/strata/maya); "" = chat target
 
 @app.get("/api/benchmarks")
 def api_benchmarks():
@@ -3881,76 +3911,158 @@ def api_benchmarks_clear():
     _write_json(BENCHMARKS_PATH, [])
     return {"cleared": True}
 
+def _bench_engine_target(engine: str):
+    """(port, api_key) of one specific engine when it is up and ready, else None.
+
+    The auto-tuner must measure the engine it just launched, not whichever engine
+    _chat_target() happens to prefer (llama wins over avalon/strata/maya there)."""
+    engine = (engine or "").lower()
+    if engine == "llama":
+        m = MGR.status()
+        if m.get("running") and m.get("ready") and m.get("port") and m["port"] != AVALON_PORT:
+            return m["port"], ""
+        return None
+    if engine == "avalon":
+        a = SMGR.status()
+        if a.get("running") and a.get("state") == "ready":
+            return AVALON_PORT, CFG.get("avalon_api_key", "")
+        m = MGR.status()
+        if m.get("running") and m.get("ready") and m.get("port") == AVALON_PORT:
+            return AVALON_PORT, CFG.get("avalon_api_key", "")
+        return None
+    if engine == "strata":
+        s = strata_status()
+        if s.get("running") and s.get("port") and s.get("health") == "ready":
+            return s["port"], CFG.get("strata_api_key", "")
+        return None
+    if engine == "maya":
+        my = MAYA.status()
+        if my.get("running") and my.get("state") == "ready" and my.get("port"):
+            return my["port"], MAYA.active_api_key()
+        return None
+    return _chat_target()
+
+_BENCH_FILLER = (
+    "Section {i}: the scheduler assigns each request a slot, tokenizes the prompt, evaluates it in "
+    "micro-batches, stores keys and values in the cache, then samples one token at a time until a stop "
+    "condition or the token budget is reached. "
+)
+
+def _bench_long_prompt(n_tokens: int) -> str:
+    """Deterministic filler of roughly n_tokens tokens (~4 chars/token) for a prefill probe."""
+    parts, chars, i = [], 0, 0
+    while chars < n_tokens * 4:
+        s = _BENCH_FILLER.format(i=i)
+        parts.append(s)
+        chars += len(s)
+        i += 1
+    return "".join(parts) + "\nReply with the single word OK."
+
+def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool) -> dict:
+    """One streamed completion. A random nonce prefix defeats prefix/prompt caching so every
+    run pays the full prefill; llama-server based engines also get cache_prompt=false."""
+    payload = {
+        "messages": [{"role": "user", "content": f"[bench {uuid.uuid4().hex[:12]}] {prompt_txt}"}],
+        "max_tokens": max_toks,
+        "temperature": 0.2,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if no_cache:
+        payload["cache_prompt"] = False
+    t_start = time.perf_counter()
+    t_first = None
+    gen_chars = 0
+    usage = {}
+    timings = {}
+    with httpx.stream(
+        "POST", f"http://127.0.0.1:{port}/v1/chat/completions",
+        headers=headers, json=payload,
+        timeout=httpx.Timeout(15.0, read=120.0),
+    ) as r:
+        r.raise_for_status()
+        for raw in r.iter_lines():
+            if not raw or not raw.startswith("data: "):
+                continue
+            dat = raw[6:].strip()
+            if dat == "[DONE]":
+                break
+            try:
+                j = json.loads(dat)
+            except Exception:
+                continue
+            if "timings" in j and isinstance(j["timings"], dict):
+                timings = j["timings"]
+            if "usage" in j and isinstance(j["usage"], dict):
+                usage = j["usage"]
+            ch = (j.get("choices") or [{}])[0]
+            dl = ch.get("delta") or {}
+            piece = (dl.get("content") or "") + (dl.get("reasoning_content") or "")
+            if piece:
+                if t_first is None:
+                    t_first = time.perf_counter()
+                gen_chars += len(piece)
+    t_end = time.perf_counter()
+    total_s = max(0.001, t_end - t_start)
+    ttft_ms = round((t_first - t_start) * 1000) if t_first else round(total_s * 250)
+    gen_s = max(0.001, t_end - (t_first or t_start))
+    comp_toks = int(timings.get("predicted_n") or usage.get("completion_tokens") or max(1, round(gen_chars / 3.8)))
+    prompt_toks = int(timings.get("prompt_n") or usage.get("prompt_tokens") or max(1, round(len(prompt_txt) / 3.8)))
+    tok_s = round(float(timings.get("predicted_per_second") or (comp_toks / gen_s)), 1)
+    prompt_s = round(float(timings.get("prompt_per_second") or (prompt_toks / max(0.005, (t_first - t_start) if t_first else total_s * 0.2))), 1)
+    return {"tok_s": tok_s, "prompt_s": prompt_s, "ttft_ms": ttft_ms, "total_s": total_s,
+            "prompt_toks": prompt_toks, "comp_toks": comp_toks}
+
 @app.post("/api/benchmarks/run")
 def api_benchmark_run(b: BenchRunBody):
-    tgt = _chat_target()
+    eng = (b.engine or "").lower()
+    tgt = _bench_engine_target(eng) if eng else _chat_target()
     if not tgt:
+        if eng:
+            raise HTTPException(409, f"{eng} is not ready — cannot benchmark it")
         raise HTTPException(409, "No server ready — load a model or start Avalon first")
     port, key = tgt
     cur = _current_llm()
     alias = cur[0] if cur else "model"
     source = cur[4] if cur else "panel"
+    if eng:
+        source = "panel" if eng == "llama" else eng
     srv = MGR.status()
     model_path = srv.get("model", "") if source == "panel" else str(_avalon_target().get("model") or "")
     preset = srv.get("preset", "avalon") if source == "panel" else (SMGR.status().get("profile") or "avalon")
 
     prompt_txt = BENCH_PROMPTS.get(b.prompt_key, BENCH_PROMPTS["standard"])
     max_toks = max(32, min(512, int(b.max_tokens or 160)))
+    n_runs = max(1, min(7, int(b.runs or 1)))
     headers = {"Authorization": f"Bearer {key}"} if key else {}
+    # cache_prompt is a llama-server extension; other engines only get the nonce prefix
+    no_cache = source in ("panel", "avalon", "llama")
     MGR.touch()
 
-    t_start = time.perf_counter()
-    t_first = None
-    gen_chars = 0
-    usage = {}
-    timings = {}
+    t_all = time.perf_counter()
     try:
-        with httpx.stream(
-            "POST", f"http://127.0.0.1:{port}/v1/chat/completions",
-            headers=headers,
-            json={
-                "messages": [{"role": "user", "content": prompt_txt}],
-                "max_tokens": max_toks,
-                "temperature": 0.2,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            },
-            timeout=httpx.Timeout(15.0, read=120.0),
-        ) as r:
-            r.raise_for_status()
-            for raw in r.iter_lines():
-                if not raw or not raw.startswith("data: "):
-                    continue
-                dat = raw[6:].strip()
-                if dat == "[DONE]":
-                    break
-                try:
-                    j = json.loads(dat)
-                except Exception:
-                    continue
-                if "timings" in j and isinstance(j["timings"], dict):
-                    timings = j["timings"]
-                if "usage" in j and isinstance(j["usage"], dict):
-                    usage = j["usage"]
-                ch = (j.get("choices") or [{}])[0]
-                dl = ch.get("delta") or {}
-                piece = (dl.get("content") or "") + (dl.get("reasoning_content") or "")
-                if piece:
-                    if t_first is None:
-                        t_first = time.perf_counter()
-                    gen_chars += len(piece)
+        if b.warmup:
+            _bench_request(port, headers, prompt_txt, 16, no_cache=no_cache)   # discarded
+        samples = [_bench_request(port, headers, prompt_txt, max_toks, no_cache=no_cache)
+                   for _ in range(n_runs)]
     except Exception as e:
         raise HTTPException(502, f"Benchmark request failed: {e}")
+    med = lambda k: statistics.median(s[k] for s in samples)
+    tok_s = round(float(med("tok_s")), 1)
+    prompt_s = round(float(med("prompt_s")), 1)
+    ttft_ms = round(float(med("ttft_ms")))
+    prompt_toks = int(med("prompt_toks"))
+    comp_toks = int(med("comp_toks"))
 
-    t_end = time.perf_counter()
-    total_s = max(0.001, t_end - t_start)
-    ttft_ms = round((t_first - t_start) * 1000) if t_first else round(total_s * 250)
-    gen_s = max(0.001, t_end - (t_first or t_start))
-
-    comp_toks = int(timings.get("predicted_n") or usage.get("completion_tokens") or max(1, round(gen_chars / 3.8)))
-    prompt_toks = int(timings.get("prompt_n") or usage.get("prompt_tokens") or max(1, round(len(prompt_txt) / 3.8)))
-    tok_s = round(float(timings.get("predicted_per_second") or (comp_toks / gen_s)), 1)
-    prompt_s = round(float(timings.get("prompt_per_second") or (prompt_toks / max(0.005, (t_first - t_start) if t_first else total_s * 0.2))), 1)
+    prefill = {}
+    if b.prefill_tokens and int(b.prefill_tokens) > 0:
+        n_pf = max(256, min(8192, int(b.prefill_tokens)))
+        try:
+            pf = _bench_request(port, headers, _bench_long_prompt(n_pf), 1, no_cache=no_cache)
+            prefill = {"prefill_long_tps": pf["prompt_s"], "prefill_long_tokens": pf["prompt_toks"],
+                       "prefill_long_ttft_ms": pf["ttft_ms"]}
+        except Exception as e:   # e.g. ctx smaller than the probe: keep the short-prompt result
+            prefill = {"prefill_long_error": str(e)[:200]}
 
     MGR.last_tok_s = tok_s
     MGR.last_prompt_s = prompt_s
@@ -3973,9 +4085,15 @@ def api_benchmark_run(b: BenchRunBody):
         "prompt_s": prompt_s,
         "prompt_tps": prompt_s,
         "ttft_ms": ttft_ms,
-        "total_s": round(total_s, 2),
+        "total_s": round(time.perf_counter() - t_all, 2),
         "vram_mb": vram_mb,
+        "runs": n_runs,
+        "warmup": bool(b.warmup),
+        "samples": [{"tok_s": s["tok_s"], "prompt_s": s["prompt_s"], "ttft_ms": s["ttft_ms"]} for s in samples],
+        **prefill,
     }
+    if eng:
+        entry["engine"] = eng
     benches = _read_json(BENCHMARKS_PATH, [])
     benches.insert(0, entry)
     _write_json(BENCHMARKS_PATH, benches[:100])
@@ -5916,7 +6034,7 @@ def api_setup_install(b: SetupInstallBody):
 # ---------------------------------------------------------------- optimization agent api
 from agent_memory import AgentStore
 from optimizer_agent import AGENT_ACTION_TEMPLATES, HostContext, OptimizerAgent, PROVIDER_PRESETS
-from thermal_guard import ThermalGuard
+from thermal_guard import GPUHardwareController, ThermalGuard, proc_vram_mb
 
 AGENT_STORE = AgentStore(APP_DIR / "agent")
 OPT_AGENT = OptimizerAgent(
@@ -5943,7 +6061,7 @@ OPT_AGENT = OptimizerAgent(
         strata_stop=api_strata_stop,
         strata_log_path=STRATA_LOG,
         chat_target=_chat_target,
-        benchmark_run=lambda pk, mt: api_benchmark_run(BenchRunBody(prompt_key=pk, max_tokens=mt)),
+        benchmark_run=lambda pk, mt, **kw: api_benchmark_run(BenchRunBody(prompt_key=pk, max_tokens=mt, **kw)),
         read_json=_read_json,
         write_json=_write_json,
         sync_agents_fn=lambda ags, src: api_agents_sync(AgentSyncBody(agents=ags, source=src)),
@@ -5964,15 +6082,35 @@ def _save_thermal_cfg(c: dict):
     CFG["thermal_guard"] = c
     _save_config_secure()
 
+def _thermal_own_vram():
+    """VRAM held by the panel's own engines (DRM fdinfo of their pids), so the guard's
+    VRAM-pressure check only counts *external* users of the shared GPU."""
+    pids, running = [], False
+    for fn in (MGR.status, SMGR.status, MAYA.status, lambda: strata_status(refresh=False)):
+        try:
+            st = fn() or {}
+        except Exception:
+            continue
+        if st.get("running"):
+            running = True
+            if st.get("pid"):
+                pids.append(int(st["pid"]))
+    return {"engines_running": running, "own_mb": proc_vram_mb(pids) if pids else None}
+
 THERMAL_GUARD = ThermalGuard(
     get_config=lambda: CFG.get("thermal_guard") or {},
     save_config=_save_thermal_cfg,
     vitals_fn=vitals,
     downshift_fn=OPT_AGENT.downshift_active_engine,
     killswitch_fn=OPT_AGENT.emergency_killswitch,
+    hw=GPUHardwareController(state_path=APP_DIR / "agent" / "thermal_hw_override.json"),
+    own_vram_fn=_thermal_own_vram,
+    on_normal_fn=OPT_AGENT.clear_thermal_lockout,
 )
 if (CFG.get("thermal_guard") or {}).get("enabled"):
     THERMAL_GUARD.start_loop()
+# never leave the GPU capped / fan in manual mode when the panel exits
+app.router.on_shutdown.append(THERMAL_GUARD.shutdown)
 
 # ---------------------------------------------------------------- private coding eval
 from eval_bench import EvalBench, EvalError      # noqa: E402  (needs _chat_target defined)
@@ -6024,6 +6162,8 @@ class EvalRunBody(BaseModel):
 def api_eval_run(b: EvalRunBody):
     if EVAL.progress().get("running"):
         raise HTTPException(409, "an eval run is already in progress")
+    if OPT_AGENT.thermal_lockout:
+        raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
     if b.task_id not in {t["id"] for t in EVAL.tasks()}:
         raise HTTPException(404, f"unknown task: {b.task_id}")
     if not _chat_target():
@@ -6144,6 +6284,8 @@ def api_agent_apply(b: AgentApplyBody):
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except RuntimeError as e:   # ThermalLockoutError
+        raise HTTPException(409, str(e))
 
 @app.post("/api/agent/tune/start")
 def api_agent_tune_start(b: AgentTuneStartBody):
@@ -6251,6 +6393,19 @@ class AgentThermalConfigBody(BaseModel):
     cool_temp_c: int | None = None
     power_throttle_pct: int | None = None
     vram_pressure_pct: int | None = None
+    edge_warn_c: int | None = None
+    edge_throttle_c: int | None = None
+    edge_kill_c: int | None = None
+    junction_warn_c: int | None = None
+    junction_throttle_c: int | None = None
+    junction_kill_c: int | None = None
+    mem_warn_c: int | None = None
+    mem_throttle_c: int | None = None
+    mem_kill_c: int | None = None
+    hysteresis_c: int | None = None
+    deescalate_polls: int | None = None
+    action_cooldown_sec: int | None = None
+    vram_pressure_polls: int | None = None
 
 class AgentThermalActionBody(BaseModel):
     action: str
@@ -6306,6 +6461,20 @@ def api_agent_speculate(b: AgentSpeculateBody):
         )
     except (ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))
+
+@app.post("/api/agent/speculate/start")
+def api_agent_speculate_start(b: AgentSpeculateBody):
+    """Background speculation tune: returns at once; poll /api/agent/tune/status
+    (session.kind == "speculation", final result in session.result), cancel via
+    /api/agent/tune/stop. The sync /api/agent/speculate endpoint is unchanged."""
+    try:
+        return OPT_AGENT.start_speculation(
+            model=b.model, draft_candidates=b.draft_candidates, apply_best=b.apply_best,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
 
 @app.post("/api/agent/hf/recommend")
 def api_agent_hf_recommend(b: AgentHFRecommendBody):
