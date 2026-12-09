@@ -14,6 +14,7 @@ import yaml
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 HOME = Path.home()
 APP_DIR = HOME / ".local/share/inference-console"
@@ -5549,7 +5550,8 @@ def api_agent_provider_test():
 # ---------------------------------------------------------------- chat api
 @app.post("/api/chat")
 async def api_chat(req: Request):
-    tgt = _chat_target()
+    # _chat_target() probes engines over HTTP and may fork the strata CLI: keep it off the loop.
+    tgt = await run_in_threadpool(_chat_target)
     if not tgt:
         raise HTTPException(409, "no model ready — load one in the Models, Strata, Avalon, or Maya tab")
     MGR.touch()
