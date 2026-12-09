@@ -2623,12 +2623,17 @@ $('#theme').onclick=()=>{
  }catch(_){}
  syncTheme();
 };
+function safeNext(n){
+ n=String(n||'');
+ if(n.charAt(0)!=='/'||n.charAt(1)==='/'||n.charAt(1)==='\\'||/[\u0000-\u001f]/.test(n)||n.indexOf('/login')===0)return '/';
+ return n;
+}
 async function go(ev){ev.preventDefault();
  const m=$('#msg'),b=$('#go'),pw=$('#pw');m.textContent='';
  b.disabled=true;b.textContent='Verifying…';
- try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+ try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},
   body:JSON.stringify({password:pw.value})});
-  if(r.ok){location.replace('/');return}
+  if(r.ok){location.replace(safeNext(new URLSearchParams(location.search).get('next')));return}
   m.textContent=(r.status===429)?'Too many attempts — wait 5 minutes.':'Incorrect password.';
   pw.select();
  }catch(e){m.textContent='Failed: '+e}
@@ -7887,11 +7892,50 @@ const ago=t=>{const s=Date.now()/1000-(t||0);if(s<60)return'just now';if(s<3600)
   if(s<86400)return((s/3600)|0)+'h ago';return((s/86400)|0)+'d ago'};
 const fmtUp=s=>{s=s|0;const h=(s/3600)|0,m=((s%3600)/60)|0;return h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s'};
 
+/* X-IC fetch wrapper */
+// Every same-origin request carries X-IC: the server rejects state-changing /api calls
+// without it (CSRF guard), so no call site can forget it.
+(()=>{
+  const _fetch=window.fetch.bind(window);
+  window.fetch=function(u,o){
+    const url=typeof u==='string'?u:(u&&u.url)||'';
+    const same=url.charAt(0)==='/'&&url.charAt(1)!=='/'||url.indexOf(location.origin+'/')===0;
+    if(!same)return _fetch(u,o);
+    o=Object.assign({},o||{});
+    const h=new Headers(o.headers||{});h.set('X-IC','1');o.headers=h;
+    return _fetch(u,o);
+  };
+})();
+/* end X-IC */
+function authRedirect(){
+  if(location.pathname==='/login')return;
+  location.href='/login?next='+encodeURIComponent(location.pathname+location.search+location.hash);
+}
+// FastAPI error bodies: 422 gives a list of {loc,msg}; some handlers return objects.
+function fmtDetail(j){
+  if(j==null)return '';
+  if(typeof j==='string')return j;
+  const d=(typeof j==='object'&&'detail' in j)?j.detail:j;
+  if(d==null)return '';
+  if(typeof d==='string')return d;
+  if(Array.isArray(d))return d.map(e=>{
+    if(e&&typeof e==='object'&&'msg' in e){
+      const loc=(Array.isArray(e.loc)?e.loc:[]).filter(x=>x!=='body'&&x!=='query'&&x!=='path');
+      return (loc.length?loc.join('.')+': ':'')+e.msg;
+    }
+    return typeof e==='string'?e:JSON.stringify(e);
+  }).join('; ');
+  return JSON.stringify(d);
+}
+async function errText(r){
+  let d=await r.text();
+  try{d=fmtDetail(JSON.parse(d))||d}catch(e){}
+  return String(d).slice(0,400);
+}
 async function api(url,opt){
   const r=await fetch(url,opt);
-  if(r.status===401&&location.pathname!=='/login')location.href='/login';
-  if(!r.ok){let d=await r.text();try{const j=JSON.parse(d);d=(j&&j.detail)||d}catch(e){}
-    throw new Error(String(d).slice(0,400))}
+  if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+  if(!r.ok)throw new Error(await errText(r));
   return r.json();
 }
 const post=(u,b)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
@@ -9202,16 +9246,23 @@ function stForm(){
     restart:$('#st-restart').checked,set_:sets.length?sets:null
   };
 }
+// POSIX shell quoting for the copyable preview (model paths often contain spaces).
+function shq(v){
+  v=String(v);
+  if(v==='')return "''";
+  if(/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(v))return v;
+  return "'"+v.replace(/'/g,"'\\''")+"'";
+}
 function stPreview(){
   const f=stForm();let c='strata launch';
   if(!f.access&&MODEL_HOST_STATE.lan)f.access='lan';
   const map={preset:'--preset',family:'--family',model:'--model',model_path:'--model-path',
              context:'--context',kv:'--kv',vision:'--vision',mtp:'--mtp',drafting:'--drafting',
              gpu:'--gpu',tune:'--tune',access:'--access',save_preset:'--save-preset'};
-  for(const k in map)if(f[k])c+=' '+map[k]+' '+f[k];
+  for(const k in map)if(f[k])c+=' '+map[k]+' '+shq(f[k]);
   if(f.parallel)c+=' --parallel '+f.parallel;
   if(f.port)c+=' --port '+f.port;
-  (f.set_||[]).forEach(kv=>c+=' --set '+kv);
+  (f.set_||[]).forEach(kv=>c+=' --set '+shq(kv));
   if(f.retune)c+=' --retune';
   if(f.no_api_key)c+=' --no-api-key';
   if(f.new_key)c+=' --new-key';
