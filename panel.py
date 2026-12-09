@@ -3635,6 +3635,7 @@ def _download_worker(did: str):
         _avalon_target_invalidate()
         _model_cache.clear()
         MGR.log(f"pulled {dest.name}")
+        notify.send("download_done", "Download finished", f"{d.get('repo')}: {dest.name}")
     except Exception as e:
         cancelled = bool(d["cancel"])
         if cancelled:
@@ -3649,6 +3650,7 @@ def _download_worker(did: str):
         else:
             d["status"] = "error"
             d["error"] = str(e)[:300]
+            notify.send("download_failed", "Download failed", f"{d.get('repo')}: {dest.name}: {d['error']}")
 
 class PullBody(BaseModel):
     repo: str
@@ -4210,6 +4212,7 @@ def api_benchmark_run(b: BenchRunBody):
     benches = _read_json(BENCHMARKS_PATH, [])
     benches.insert(0, entry)
     _write_json(BENCHMARKS_PATH, benches[:100])
+    lastgood.on_bench(entry)
     return entry
 
 # ---------------------------------------------------------------- avalon api
@@ -6754,6 +6757,17 @@ _router_bind()
 app.include_router(router_mode.router)
 
 # ---------------------------------------------------------------- UI
+# ---------------------------------------------------------------- F5: last-good, A/B, notify, HF fit
+import notify, lastgood, hf_rank  # noqa: E402
+notify.bind(lambda: CFG, _save_config_secure, MGR.log)
+lastgood.install(sys.modules[__name__])
+hf_rank.bind(sys.modules[__name__])
+app.include_router(notify.router)
+app.include_router(lastgood.router)
+app.include_router(hf_rank.router)
+app.router.on_startup.append(lastgood.WATCHER.start)
+app.router.on_shutdown.append(lastgood.WATCHER.stop)
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return HTMLResponse(content=HTML, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
@@ -8068,6 +8082,63 @@ kbd {
     <div id="evalstatus" class="hint" style="margin-bottom:8px"></div>
     <div id="evaltable"></div>
   </div>
+
+  <!-- ==== feature:lastgood ==== -->
+  <div class="card" id="lg-card">
+    <div class="hd">
+      <h2>A/B compare &amp; last-good configs</h2>
+      <div class="meta">
+        <span class="tag mut" id="lg-build" title="llama-server build id">build …</span>
+        <label class="switch" title="When the llama-server build changes, offer to re-bench the last-good configs of the 3 most recently used models"><input type="checkbox" id="lg-autoreg"><span class="track"></span><span class="hint">Regression check on upgrade</span></label>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">A launch becomes <b>last good</b> for its model and llama.cpp build when a benchmark succeeds with no crash or OOM.
+      A/B runs both configs on the same llama-server, one after the other (first run warmed up, each run with a long-prefill probe), then restores the original config.
+      Ranges that overlap are marked <i>within noise</i>.</p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+      <div class="field"><label for="ab-a">Config A</label><select id="ab-a"></select></div>
+      <div class="field"><label for="ab-b">Config B</label><select id="ab-b"></select></div>
+      <div class="field"><label for="ab-runs">Runs per config</label><input id="ab-runs" type="number" min="1" max="5" value="3"></div>
+      <div class="field"><label for="ab-prefill">Prefill probe (tokens)</label><input id="ab-prefill" type="number" min="0" max="8192" step="256" value="2048"></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+      <button class="btn primary sm" id="ab-start">Run A/B</button>
+      <button class="btn sm danger hide" id="ab-cancel">Cancel</button>
+      <button class="btn xs" id="ab-reload" title="Reload profiles, last-good entries and checkpoints">Refresh sources</button>
+      <span class="hint" id="ab-progress"></span>
+    </div>
+    <div id="ab-table" style="margin-top:10px"></div>
+    <div id="lg-regress" style="margin-top:10px"></div>
+    <div id="lg-list" style="margin-top:10px"></div>
+  </div>
+  <div class="card hide" id="nt-card">
+    <div class="hd"><h2>Notifications</h2><span class="tag mut" id="nt-chip">off</span></div>
+    <p class="hint" style="margin:0 0 10px">Fire-and-forget alerts (5 s timeout, at most one per event type every 30 s). Secrets are never shown again after saving:
+      leave a field empty to keep it, or type <code>clear</code> to remove it.</p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-tg-on"><span class="track"></span><span class="hint"><b>Telegram</b> (bot API sendMessage)</span></label>
+        <input id="nt-tg-token" type="password" autocomplete="off" placeholder="bot token" aria-label="Telegram bot token">
+        <input id="nt-tg-chat" type="text" placeholder="chat id" aria-label="Telegram chat id" style="margin-top:6px">
+      </div>
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-ntfy-on"><span class="track"></span><span class="hint"><b>ntfy</b> (POST url/topic)</span></label>
+        <input id="nt-ntfy-url" type="text" placeholder="https://ntfy.sh" aria-label="ntfy server URL">
+        <input id="nt-ntfy-topic" type="password" autocomplete="off" placeholder="topic" aria-label="ntfy topic" style="margin-top:6px">
+      </div>
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-wh-on"><span class="track"></span><span class="hint"><b>Webhook</b> (JSON POST)</span></label>
+        <input id="nt-wh-url" type="password" autocomplete="off" placeholder="https://example.com/hook" aria-label="Webhook URL">
+      </div>
+    </div>
+    <div class="field" style="margin-top:10px"><label>Events</label><div id="nt-events" style="display:flex;gap:6px 14px;flex-wrap:wrap"></div></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px">
+      <span class="hint" id="nt-last" style="margin-right:auto"></span>
+      <button class="btn" id="nt-test">Send test</button>
+      <button class="btn primary" id="nt-save">Save notifications</button>
+    </div>
+  </div>
+  <!-- ==== end feature:lastgood ==== -->
 
   <div class="card">
     <div class="hd"><h2>Server log</h2><span class="tag mut" id="logn"></span></div>
@@ -9959,7 +10030,7 @@ function noteLastExit(st,prevSrv){
   const line=exitHeadline(le);
   toast('llama-server '+(prevSrv==='loading'?'crashed while loading':'exited')+' (rc '+le.rc+')'
     +(name?' · '+name:'')+(line?': '+line.slice(0,220):''),'err',0,
-    {sticky:true,actions:[{label:'Open log',run:()=>setTab('server')}]});
+    {sticky:true,actions:[{label:'Open log',run:()=>setTab('server')}].concat(typeof lgCrashActions==='function'?lgCrashActions(le.model):[])});
 }
 function lastExitHtml(le){
   if(!le||typeof le!=='object'||le.ts==null)return '';
@@ -12478,6 +12549,7 @@ function drawJobs(){
   const J=SETUP&&SETUP.job;
   if(J&&J.state==='running')jobs.push({t:'settings',txt:(J.name||'setup')+' running'});
   if(DL_ACTIVE>0)jobs.push({t:'hf',txt:DL_ACTIVE+' download'+(DL_ACTIVE>1?'s':'')});
+  if(typeof lgJobPill==='function'){const lj=lgJobPill();if(lj)jobs.push(lj);}
   box.innerHTML=jobs.map(j=>'<button type="button" class="pill warn job" data-jobtab="'+j.t+'" title="Open '+esc(TAB_TITLES[j.t]||j.t)+'">'
     +'<span class="dot"></span>'+esc(j.txt)+'</button>').join('');
   box.classList.toggle('hide',!jobs.length);
@@ -12489,6 +12561,7 @@ async function pollJobs(){
   if(!EVALPOLL)tasks.push(api('/api/eval/status').then(p=>{paintEvalStatus(p);if(p&&p.running)startEvalPoll()}).catch(()=>{}));
   if(!DLTIMER)tasks.push(pollDownloads());
   if(SETUP&&SETUP.job&&SETUP.job.state==='running'&&!SETUPTIMER)tasks.push(loadSetup());
+  if(typeof lgPollJob==='function')tasks.push(lgPollJob());
   await Promise.all(tasks);
   drawJobs();
 }
@@ -12902,6 +12975,229 @@ function rtInit(){
   },3000);
 }
 /* ==== end feature:router ==== */
+/* ==== feature:lastgood ==== */
+// Last-good badges + relaunch, crash-toast relaunch, A/B compare job, regression-check
+// offer, HF fit-ranked quants, and the Notifications settings card.
+let LG={by_model:{},entries:[],offer:null,job:null,build_id:'',config:{}},LG_JOB=null,LG_JOB_PREV=null,LG_OFFER_SHOWN=null,AB_SRC=null,HFR_TOKEN=0,NT=null;
+const lgName=p=>String(p||'').split('/').pop().replace(/\.gguf$/i,'');
+const lgUrl=(m,tail)=>'/api/lastgood/'+encodeURIComponent(m)+(tail||'');
+function lgHas(model){return !!(model&&LG.by_model&&LG.by_model[model])}
+async function lgLoad(){
+  try{LG=await api('/api/lastgood')}catch(e){return}
+  $('#lg-build').textContent='build '+(LG.build_id||'unknown');
+  $('#lg-autoreg').checked=!!(LG.config&&LG.config.auto_regress_check);
+  lgPaintList();lgPaintRegress();lgDecorateModels(true);lgOffer();
+  if(LG.job)lgPaintJob(LG.job);
+}
+async function lgLaunch(model){
+  try{await post(lgUrl(model,'/launch'),{});toast('Launching last-good config · '+lgName(model),'ok');pollStatus(true)}
+  catch(e){toast('Last-good launch failed: '+e.message,'err')}
+}
+function lgCrashActions(model){return lgHas(model)?[{label:'Relaunch last-good',run:()=>lgLaunch(model)}]:[]}
+function lgPaintList(){
+  const es=LG.entries||[];
+  if(!es.length){$('#lg-list').innerHTML='<div class="empty"><b>No last-good configs yet</b>Load a model and run a benchmark: a clean run is saved here per model and build.</div>';return}
+  $('#lg-list').innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Model</th><th>Engine</th><th>Build</th><th>Decode</th><th>Prefill</th><th>When</th><th></th></tr></thead><tbody>'
+    +es.map(e=>{const b=e.bench||{};const cur=e.build_id===LG.build_id;
+      return '<tr><td><b title="'+esc(e.model)+'">'+esc(lgName(e.model))+'</b></td><td><span class="tag mut">'+esc(e.engine)+'</span></td>'
+        +'<td><span class="tag '+(cur||e.engine!=='llama'?'ok':'warn')+'">'+esc(e.build_id)+'</span></td>'
+        +'<td>'+(b.tok_s!=null?esc(b.tok_s)+' tok/s':'—')+'</td><td>'+(b.prefill_long_tps!=null?esc(b.prefill_long_tps):(b.prompt_s!=null?esc(b.prompt_s):'—'))+'</td>'
+        +'<td class="hint">'+esc(ago(e.ts))+'</td>'
+        +'<td style="white-space:nowrap"><button class="btn xs" data-lgl="'+esc(e.model)+'" data-eng="'+esc(e.engine)+'">Launch</button> '
+        +'<button class="btn xs danger" data-lgd="'+esc(e.model)+'" data-build="'+esc(e.build_id)+'">Del</button></td></tr>'}).join('')
+    +'</tbody></table></div>';
+}
+$('#lg-list').addEventListener('click',async e=>{
+  const l=e.target.closest('[data-lgl]');
+  if(l){if(l.dataset.eng==='avalon'){try{await post(lgUrl(l.dataset.lgl,'/launch?engine=avalon'),{});toast('Launching Avalon last-good','ok')}catch(x){toast('Launch failed: '+x.message,'err')}}else lgLaunch(l.dataset.lgl);return}
+  const d=e.target.closest('[data-lgd]');if(!d)return;
+  if(!await confirmDlg('Forget last-good','Forget the last-good config for <b>'+esc(lgName(d.dataset.lgd))+'</b> on build <code>'+esc(d.dataset.build)+'</code>?','Forget',true))return;
+  try{await api(lgUrl(d.dataset.lgd,'?build='+encodeURIComponent(d.dataset.build)),{method:'DELETE'});lgLoad()}catch(x){toast('Delete failed: '+x.message,'err')}
+});
+$('#lg-autoreg').addEventListener('change',async e=>{
+  try{await post('/api/lastgood/config',{auto_regress_check:e.target.checked});toast('Regression check '+(e.target.checked?'on':'off'),'ok',1800)}
+  catch(x){toast('Save failed: '+x.message,'err');e.target.checked=!e.target.checked}
+});
+// model rows: badge + action, added after every renderModels() without touching modelRow()
+function lgDecorateModels(force){
+  $$('#modellist .mrow[data-path]').forEach(row=>{
+    if(force){row.querySelectorAll('.lgx').forEach(x=>x.remove());delete row.dataset.lg}
+    if(row.dataset.lg)return;row.dataset.lg='1';
+    const m=LG.by_model&&LG.by_model[row.dataset.path];if(!m)return;
+    const tags=row.querySelector('.tags'),acts=row.querySelector('.acts');
+    if(tags)tags.insertAdjacentHTML('beforeend','<span class="tag '+(m.current_build||m.engine!=='llama'?'ok':'warn')+' lgx" title="Last-good on build '+esc(m.build_id)+(m.tok_s?' · '+esc(m.tok_s)+' tok/s':'')+'">last good'+(m.current_build||m.engine!=='llama'?'':' · old build')+'</span>');
+    if(acts&&m.engine==='llama')acts.insertAdjacentHTML('afterbegin','<button class="btn xs lgx" data-lg-launch title="Relaunch the last-good config for this model">Launch last-good</button>');
+  });
+}
+new MutationObserver(()=>lgDecorateModels(false)).observe($('#modellist'),{childList:true});
+$('#modellist').addEventListener('click',e=>{const b=e.target.closest('[data-lg-launch]');if(!b)return;e.stopPropagation();lgLaunch(b.closest('.mrow').dataset.path)});
+// regression offer (never automatic)
+function lgOffer(){
+  const o=LG.offer;if(!o||LG_OFFER_SHOWN===o.ts)return;LG_OFFER_SHOWN=o.ts;
+  toast('llama.cpp build changed ('+o.old+' → '+o.new+'). Re-bench the last-good configs of '+(o.models||[]).length+' recent model(s)?','warn',0,
+    {sticky:true,actions:[{label:'Re-bench',run:lgRegress},{label:'Dismiss',run:()=>post('/api/lastgood/regress/dismiss',{}).then(lgLoad).catch(()=>{})}]});
+}
+async function lgRegress(){
+  if(!await confirmDlg('Regression check','This stops the running llama-server, relaunches each last-good config on the new build, benchmarks it and then restores the original config.','Re-bench'))return;
+  try{const j=await post('/api/lastgood/regress/start',{});lgPaintJob(j);drawJobs();toast('Regression check started','ok')}
+  catch(e){toast('Regression check failed to start: '+e.message,'err')}
+}
+function lgPaintRegress(){
+  const r=LG.last_regress;if(!r||!r.rows){$('#lg-regress').innerHTML='';return}
+  $('#lg-regress').innerHTML='<div class="hint" style="margin-bottom:4px">Last regression check · build '+esc(r.build)+' · '+esc(ago(r.ts))+'</div>'
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Model</th><th>Was</th><th>Decode</th><th>Prefill</th><th></th></tr></thead><tbody>'
+    +r.rows.map(x=>{const mt=k=>{const m=(x.metrics||[]).find(y=>y.metric===k);return m&&m.new!=null?esc(m.old)+' → '+esc(m.new)+(m.drop_pct!=null?' ('+(m.drop_pct>0?'-':'+')+esc(Math.abs(m.drop_pct))+'%)':''):'—'};
+      return '<tr><td><b>'+esc(lgName(x.model))+'</b></td><td><span class="tag mut">'+esc(x.old_build)+'</span></td><td>'+mt('decode')+'</td><td>'+mt('prefill')+'</td>'
+        +'<td>'+(x.error?'<span class="tag err" title="'+esc(x.error)+'">failed</span>':x.flagged?'<span class="tag err">regression</span>':'<span class="tag ok">ok</span>')+'</td></tr>'}).join('')
+    +'</tbody></table></div>';
+}
+// A/B
+function abOpts(){
+  const s=AB_SRC||{},o=[];
+  if(s.current&&s.current.running)o.push(['current','Current launch · '+lgName(s.current.model)]);
+  (s.lastgood||[]).forEach(x=>o.push(['lastgood:'+x.key,'Last-good · '+x.label]));
+  (s.profiles||[]).forEach(x=>o.push(['profile:'+x.model,'Profile · '+x.name]));
+  (s.checkpoints||[]).forEach(x=>o.push(['checkpoint:'+x.id,'Checkpoint · '+(x.label||x.id)+' · '+lgName(x.model)]));
+  return o;
+}
+async function abLoadSources(){
+  try{AB_SRC=await api('/api/abtest/sources')}catch(e){return}
+  const o=abOpts();
+  ['#ab-a','#ab-b'].forEach((id,i)=>{const sel=$(id),cur=sel.value;
+    sel.innerHTML=o.length?o.map(x=>'<option value="'+esc(x[0])+'">'+esc(x[1])+'</option>').join(''):'<option value="">no configs: launch a model first</option>';
+    if(cur&&o.some(x=>x[0]===cur))sel.value=cur;else if(o[i])sel.value=o[i][0];});
+}
+function abSpec(v){
+  if(v==='current')return {source:'current'};
+  const i=v.indexOf(':'),k=v.slice(0,i),r=v.slice(i+1);
+  if(k==='lastgood')return {source:'lastgood',key:r};
+  if(k==='profile')return {source:'profile',model:r};
+  if(k==='checkpoint')return {source:'checkpoint',id:r};
+  return {source:''};
+}
+$('#ab-reload').addEventListener('click',abLoadSources);
+$('#ab-start').addEventListener('click',async()=>{
+  const a=$('#ab-a').value,b=$('#ab-b').value;
+  if(!a||!b)return toast('Pick two configs','warn');
+  if(a===b&&!await confirmDlg('Same config twice','A and B are the same config. Run anyway (useful to measure noise)?','Run'))return;
+  if(!await confirmDlg('Run A/B compare','The running llama-server is stopped, each config is launched and benchmarked in turn, and then the original config is restored.','Run A/B'))return;
+  try{const j=await post('/api/abtest/start',{a:abSpec(a),b:abSpec(b),runs:Number($('#ab-runs').value)||3,prefill_tokens:Number($('#ab-prefill').value)||0});
+    lgPaintJob(j);drawJobs();toast('A/B compare started','ok')}
+  catch(e){toast('A/B failed to start: '+e.message,'err')}
+});
+$('#ab-cancel').addEventListener('click',async()=>{try{await post('/api/abtest/cancel',{});toast('Cancel requested: finishing the current step, then restoring','warn')}catch(e){toast(e.message,'err')}});
+function abCell(s,ms){if(!s)return '—';const f=v=>ms?n0(Math.round(v)):(Math.abs(v)<10?Number(v).toFixed(2):Number(v).toFixed(1));
+  return '<b>'+f(s.median)+'</b> <span class="hint">'+f(s.min)+'–'+f(s.max)+'</span>'}
+function abPaintResult(res){
+  if(!res||!res.rows){return}
+  const side=x=>x?(x.error?'<span class="tag err" title="'+esc(x.error)+'">'+esc(x.label)+': '+esc(x.error.slice(0,80))+'</span>':'<span class="tag mut">'+esc(x.label)+(x.build_id?' · '+esc(x.build_id):'')+'</span>'):'';
+  $('#ab-table').innerHTML='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">'+side(res.a)+side(res.b)
+    +(res.restore&&res.restore.error?'<span class="tag warn">restore: '+esc(res.restore.error)+'</span>':'')+'</div>'
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Metric</th><th>A median (range)</th><th>B median (range)</th><th>B vs A</th><th>Verdict</th></tr></thead><tbody>'
+    +res.rows.map(r=>{const pct=r.metric==='draft_accept'?false:true;const ms=r.metric==='ttft_ms'||r.metric==='vram_peak_mb';
+      const v=r.within_noise==null?'<span class="hint">n/a</span>':r.within_noise?'<span class="tag mut">within noise</span>':'<span class="tag ok">'+esc(r.better)+' better</span>';
+      return '<tr><td>'+esc(r.label)+(r.higher_is_better?'':' <span class="hint">(lower is better)</span>')+'</td><td>'+abCell(r.a,ms)+'</td><td>'+abCell(r.b,ms)+'</td>'
+        +'<td>'+(pct&&r.delta_pct!=null?(r.delta_pct>0?'+':'')+esc(r.delta_pct)+'%':'—')+'</td><td>'+v+'</td></tr>'}).join('')
+    +'</tbody></table></div><div class="hint" style="margin-top:4px">'+esc(res.runs)+' run(s) per config · prefill probe '+esc(res.prefill_tokens)+' tokens</div>';
+}
+function lgPaintJob(j){
+  LG_JOB=j;const run=j&&j.state==='running';
+  $('#ab-start').disabled=run;$('#ab-cancel').classList.toggle('hide',!run);
+  $('#ab-progress').textContent=j&&j.state&&j.state!=='idle'?((j.kind==='regress'?'Regression check':'A/B')+' · '+(j.stage||j.state)+(j.error?' · '+j.error:'')):'';
+  if(j&&j.kind==='ab'&&j.result)abPaintResult(j.result);
+}
+function lgJobPill(){const j=LG_JOB;return j&&j.state==='running'?{t:'server',txt:(j.kind==='regress'?'regress check':'A/B')+' '+(j.stage||'')}:null}
+async function lgPollJob(){
+  let j;try{j=await api('/api/abtest/status')}catch(e){return}
+  const prev=LG_JOB_PREV;LG_JOB_PREV=j.state;lgPaintJob(j);
+  if(prev==='running'&&j.state!=='running'){
+    toast((j.kind==='regress'?'Regression check ':'A/B compare ')+j.state+(j.error?': '+j.error:''),j.state==='done'?'ok':'warn',6000);
+    lgLoad();abLoadSources();pollStatus(true);
+  }
+}
+// HF tab: fit labels, recommended star and grouped shards, added after every hfFiles() render
+function hfrControls(){
+  if($('#hfr-goal'))return;
+  const meta=$('#hffilesbox .hd .meta');if(!meta)return;
+  meta.insertAdjacentHTML('afterbegin','<select id="hfr-goal" aria-label="Recommend for"><option value="quality">★ quality</option><option value="speed">★ speed</option><option value="long_context">★ long context</option></select>'
+    +'<input id="hfr-ctx" type="number" min="512" step="1024" style="width:96px" title="Context used for the fit estimate" aria-label="Fit context">'
+    +'<span class="tag mut" id="hfr-chip"></span>');
+  $('#hfr-ctx').value=DEF_CTX||8192;
+  $('#hfr-goal').addEventListener('change',()=>hfRank());
+  $('#hfr-ctx').addEventListener('change',()=>hfRank());
+}
+async function hfRank(){
+  const box=$('#hffiles');if(!box||!HFREPO||!box.querySelector('input[type=checkbox]'))return;
+  hfrControls();
+  const tok=++HFR_TOKEN,repo=HFREPO,goal=($('#hfr-goal')||{}).value||'quality',ctx=Number(($('#hfr-ctx')||{}).value)||0;
+  if($('#hfr-chip'))$('#hfr-chip').textContent='ranking…';
+  let r;try{r=await api('/api/hf/rank?repo='+encodeURIComponent(repo)+'&goal='+goal+'&ctx='+ctx)}
+  catch(e){if($('#hfr-chip'))$('#hfr-chip').textContent='fit unknown';return}
+  if(tok!==HFR_TOKEN||repo!==HFREPO)return;
+  if($('#hfr-chip')){$('#hfr-chip').textContent=n0(r.ctx)+' ctx'+(r.moe?' · MoE':'');$('#hfr-chip').title='Architecture from '+r.meta_source}
+  box.querySelectorAll('.hfx').forEach(x=>x.remove());
+  box.querySelectorAll('label.frow').forEach(l=>{l.style.display=''});
+  box.querySelectorAll('label.frow').forEach(l=>{
+    const inp=l.querySelector('input[type=checkbox]');if(!inp)return;
+    const f=r.files[inp.value];if(!f)return;
+    [...l.querySelectorAll('.tag')].forEach(t=>{if(/^(fits VRAM|large)$/.test(t.textContent))t.remove()});
+    if(!f.head){l.style.display='none';return}
+    const tone=f.fit==='vram'?'ok':f.fit==='hybrid'?'warn':'err';
+    let h='';
+    if(f.recommended&&f.recommended.includes(goal))h+='<span class="tag acc hfx" title="Recommended for '+esc(goal.replace('_',' '))+'">★ recommended</span>';
+    if(f.fit)h+='<span class="tag '+tone+' hfx" title="'+(f.est_vram_mb?'~'+n0(f.est_vram_mb)+' MB VRAM at '+n0(r.ctx)+' ctx':'')+(f.fits_128k?' · fits at 128k':'')+'">'+esc(f.label)+'</span>';
+    if(f.shards>1)h+='<span class="tag mut hfx" title="Selecting this pulls every shard">'+f.shards+' shards · '+gib(f.group_size)+(f.complete?'':' · incomplete')+'</span>';
+    const p=l.querySelector('.p');if(p)p.insertAdjacentHTML('afterend',h);else l.insertAdjacentHTML('beforeend',h);
+    inp.dataset.hfgroup=f.group;
+  });
+  box.querySelectorAll('label.frow input[type=checkbox]').forEach(i=>{const f=r.files[i.value];if(f)i.dataset.hfgroup=f.group});
+}
+$('#hffiles').addEventListener('change',e=>{
+  const i=e.target;if(!i.dataset||!i.dataset.hfgroup)return;
+  $$('#hffiles input[type=checkbox]').forEach(x=>{if(x!==i&&x.dataset.hfgroup===i.dataset.hfgroup)x.checked=i.checked});
+  totsize();
+});
+new MutationObserver(()=>{if($('#hffiles').querySelector('label.frow:not([data-hfr])')){$$('#hffiles label.frow').forEach(l=>l.dataset.hfr='1');hfRank()}}).observe($('#hffiles'),{childList:true});
+// Notifications card (Settings)
+async function ntLoad(){
+  try{NT=await api('/api/notify')}catch(e){return}
+  $('#nt-tg-on').checked=!!NT.telegram.enabled;$('#nt-ntfy-on').checked=!!NT.ntfy.enabled;$('#nt-wh-on').checked=!!NT.webhook.enabled;
+  $('#nt-tg-token').value='';$('#nt-tg-token').placeholder=NT.telegram.bot_token_set?'saved '+NT.telegram.bot_token:'bot token';
+  $('#nt-tg-chat').value=NT.telegram.chat_id||'';
+  $('#nt-ntfy-url').value=NT.ntfy.url||'';
+  $('#nt-ntfy-topic').value='';$('#nt-ntfy-topic').placeholder=NT.ntfy.topic_set?'saved '+NT.ntfy.topic:'topic';
+  $('#nt-wh-url').value='';$('#nt-wh-url').placeholder=NT.webhook.url_set?'saved '+NT.webhook.url:'https://example.com/hook';
+  $('#nt-events').innerHTML=(NT.all_events||[]).map(ev=>'<label class="switch"><input type="checkbox" data-ntev="'+esc(ev)+'"'+((NT.events||[]).includes(ev)?' checked':'')+'><span class="track"></span><span class="hint">'+esc(ev.replace(/_/g,' '))+'</span></label>').join('');
+  const on=['telegram','ntfy','webhook'].filter(b=>NT[b].enabled);
+  $('#nt-chip').textContent=on.length?on.join(' + '):'off';
+  const h=(NT.history||[])[0];
+  $('#nt-last').textContent=h?'Last: '+h.event+' · '+ago(h.ts)+' · '+(h.results||[]).map(r=>r.backend+(r.ok?' ok':' failed')).join(', '):'';
+}
+function ntSecret(id){const v=$(id).value.trim();return v?v:undefined}
+$('#nt-save').addEventListener('click',async()=>{
+  const body={telegram:{enabled:$('#nt-tg-on').checked,chat_id:$('#nt-tg-chat').value.trim()},
+    ntfy:{enabled:$('#nt-ntfy-on').checked,url:$('#nt-ntfy-url').value.trim()},
+    webhook:{enabled:$('#nt-wh-on').checked},
+    events:$$('#nt-events [data-ntev]').filter(i=>i.checked).map(i=>i.dataset.ntev)};
+  const t=ntSecret('#nt-tg-token');if(t!==undefined)body.telegram.bot_token=t;
+  const tp=ntSecret('#nt-ntfy-topic');if(tp!==undefined)body.ntfy.topic=tp;
+  const w=ntSecret('#nt-wh-url');if(w!==undefined)body.webhook.url=w;
+  try{await post('/api/notify',body);toast('Notification settings saved','ok',2000);ntLoad()}catch(e){toast('Save failed: '+e.message,'err')}
+});
+$('#nt-test').addEventListener('click',async()=>{
+  const b=$('#nt-test');b.disabled=true;
+  try{const r=await post('/api/notify/test',{});
+    toast('Test: '+r.results.map(x=>x.backend+(x.ok?' ok':' failed ('+(x.error||'')+')')).join(', '),r.ok?'ok':'warn',7000)}
+  catch(e){toast('Test failed: '+e.message,'err')}
+  b.disabled=false;ntLoad();
+});
+function lgInit(){
+  const nt=$('#nt-card'),st=$('#t-settings');
+  if(nt&&st){st.appendChild(nt);nt.classList.remove('hide')}
+  lgLoad();abLoadSources();ntLoad();lgPollJob();
+  setInterval(()=>{if(!document.hidden)lgLoad()},30000);
+}
+/* ==== end feature:lastgood ==== */
 
 /* ============================== boot ============================== */
 setTab(localStorage.getItem('ic.tab')||'models');
@@ -12911,6 +13207,7 @@ loadChatList();
   if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
 refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
 rtInit();
+lgInit();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
 </script>
 </body></html>"""
