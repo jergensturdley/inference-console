@@ -3182,7 +3182,7 @@ class OptimizerAgent:
                 reply = f"Failed to stop {eng}: {e}"
 
         elif action_id == "stop_all_engines":
-            res = self.emergency_killswitch()
+            res = self.emergency_killswitch(lockout=False)   # user action, not a thermal event
             stopped = res.get("stopped") or []
             reply = (
                 f"**Stopped all running engines** ({', '.join(stopped) if stopped else 'none were running'}).\n"
@@ -3872,13 +3872,14 @@ class OptimizerAgent:
 
         return {"ok": True, "engine": "none", "detail": "No active inference engine running to downshift"}
 
-    def emergency_killswitch(self) -> dict[str, Any]:
+    def emergency_killswitch(self, lockout: bool = True) -> dict[str, Any]:
         """Stop all active inference engines, then checkpoint what was running.
 
         Order matters: engines are stopped first (each in its own try, so one failure can't
         skip the rest), the checkpoint comes afterwards. A thermal lockout is set so no tune,
         apply or eval relaunches onto the hot GPU until the guard is back at level 0."""
-        self.set_thermal_lockout(True, "thermal killswitch")
+        if lockout:
+            self.set_thermal_lockout(True, "thermal killswitch")
         errors: dict[str, str] = {}
         stopped: list[str] = []
         pre: dict[str, Any] = {}
@@ -3929,7 +3930,7 @@ class OptimizerAgent:
             "checkpoint_id": cp_id,
             "stopped": stopped,
             "errors": errors,
-            "thermal_lockout": True,
+            "thermal_lockout": self._thermal_lockout,
         }
         if tune_stop is not None:
             out["tune_cancelled"] = tune_stop

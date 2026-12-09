@@ -456,8 +456,10 @@ def test_thermal_guard_graduated_ladder_and_auto_restore(tmp_path):
     r3 = guard.evaluate_once({"gpu": {"temp": 96, "used_mb": 8000, "total_mb": 20480}})
     assert r3["level"] == 3 and "killswitch" in calls
 
-    # Hysteresis cool-down: 65C <= 70C -> auto-restores pwm1_enable=2 & power1_cap=300W!
-    r4 = guard.evaluate_once({"gpu": {"temp": 65, "used_mb": 1000, "total_mb": 20480}})
+    # Hysteresis cool-down: 65C <= 70C for deescalate_polls (3) polls -> auto-restores pwm1_enable=2 & power1_cap=300W!
+    r4: dict = {}
+    for _ in range(3):
+        r4 = guard.evaluate_once({"gpu": {"temp": 65, "used_mb": 1000, "total_mb": 20480}})
     assert r4["level"] == 0 and r4["state"] == "normal"
     assert (hwmon / "pwm1_enable").read_text().strip() == "2"
     assert int((hwmon / "power1_cap").read_text().strip()) == 300_000_000

@@ -2300,6 +2300,7 @@ def _read_amdgpu(hp):
     hw = lambda rel: (lambda f: f.read_text().strip())(hp / rel)
     failures = 0
     for key, rel, div in (("temp", "temp2_input", 1000), ("temp_mem", "temp3_input", 1000),
+                          ("temp_edge", "temp1_input", 1000),
                           ("power_w", "power1_average", 1_000_000),
                           ("fan_rpm", "fan1_input", 1), ("sclk_mhz", "freq1_input", 1e6),
                           ("mclk_mhz", "freq2_input", 1e6)):
@@ -5185,7 +5186,7 @@ def api_setup_install(b: SetupInstallBody):
 # ---------------------------------------------------------------- optimization agent api
 from agent_memory import AgentStore
 from optimizer_agent import AGENT_ACTION_TEMPLATES, HostContext, OptimizerAgent, PROVIDER_PRESETS
-from thermal_guard import ThermalGuard
+from thermal_guard import GPUHardwareController, ThermalGuard, proc_vram_mb
 
 AGENT_STORE = AgentStore(APP_DIR / "agent")
 OPT_AGENT = OptimizerAgent(
@@ -5233,15 +5234,35 @@ def _save_thermal_cfg(c: dict):
     CFG["thermal_guard"] = c
     _save_config_secure()
 
+def _thermal_own_vram():
+    """VRAM held by the panel's own engines (DRM fdinfo of their pids), so the guard's
+    VRAM-pressure check only counts *external* users of the shared GPU."""
+    pids, running = [], False
+    for fn in (MGR.status, SMGR.status, MAYA.status, lambda: strata_status(refresh=False)):
+        try:
+            st = fn() or {}
+        except Exception:
+            continue
+        if st.get("running"):
+            running = True
+            if st.get("pid"):
+                pids.append(int(st["pid"]))
+    return {"engines_running": running, "own_mb": proc_vram_mb(pids) if pids else None}
+
 THERMAL_GUARD = ThermalGuard(
     get_config=lambda: CFG.get("thermal_guard") or {},
     save_config=_save_thermal_cfg,
     vitals_fn=vitals,
     downshift_fn=OPT_AGENT.downshift_active_engine,
     killswitch_fn=OPT_AGENT.emergency_killswitch,
+    hw=GPUHardwareController(state_path=APP_DIR / "agent" / "thermal_hw_override.json"),
+    own_vram_fn=_thermal_own_vram,
+    on_normal_fn=OPT_AGENT.clear_thermal_lockout,
 )
 if (CFG.get("thermal_guard") or {}).get("enabled"):
     THERMAL_GUARD.start_loop()
+# never leave the GPU capped / fan in manual mode when the panel exits
+app.router.on_shutdown.append(THERMAL_GUARD.shutdown)
 
 # ---------------------------------------------------------------- private coding eval
 from eval_bench import EvalBench, EvalError      # noqa: E402  (needs _chat_target defined)
@@ -5524,6 +5545,19 @@ class AgentThermalConfigBody(BaseModel):
     cool_temp_c: int | None = None
     power_throttle_pct: int | None = None
     vram_pressure_pct: int | None = None
+    edge_warn_c: int | None = None
+    edge_throttle_c: int | None = None
+    edge_kill_c: int | None = None
+    junction_warn_c: int | None = None
+    junction_throttle_c: int | None = None
+    junction_kill_c: int | None = None
+    mem_warn_c: int | None = None
+    mem_throttle_c: int | None = None
+    mem_kill_c: int | None = None
+    hysteresis_c: int | None = None
+    deescalate_polls: int | None = None
+    action_cooldown_sec: int | None = None
+    vram_pressure_polls: int | None = None
 
 class AgentThermalActionBody(BaseModel):
     action: str
