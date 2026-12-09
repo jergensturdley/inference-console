@@ -1,7 +1,7 @@
 """Remote engines over the tailnet (F4).
 
 Monitors and drives llama-server instances on other hosts (for example the Acer laptop at
-http://100.110.19.28:8080) from the Inference Console, and hands the healthy ones to the
+http://192.0.2.10:8080) from the Inference Console, and hands the healthy ones to the
 F2 /v1 proxy through `backend_provider()`.
 
 Config lives in CFG["remote_engines"] (config.json is 0600):

@@ -129,7 +129,7 @@ def test_base_url_rejects_non_http(url):
 
 
 def test_base_url_normalized():
-    assert RE.normalize_base_url(" http://100.110.19.28:8080/ ") == "http://100.110.19.28:8080"
+    assert RE.normalize_base_url(" http://192.0.2.10:8080/ ") == "http://192.0.2.10:8080"
     assert RE.normalize_base_url("https://acer.tail.ts.net/v1/") == "https://acer.tail.ts.net"
 
 
@@ -177,9 +177,9 @@ def test_ssh_and_rpc_validation(env, client):
         r = client.post("/api/remote", json={"base_url": "http://acer:8080", "ssh": bad})
         assert r.status_code == 400, bad
     assert client.post("/api/remote", json={"base_url": "http://acer:8080", "rpc_endpoint": "acer"}).status_code == 400
-    h = _add(client, ssh={"host": "100.110.19.28", "user": "me", "unit": "llama-server.service"},
-             rpc_endpoint="100.110.19.28:50052")
-    assert h["ssh"]["unit"] == "llama-server.service" and h["rpc_endpoint"] == "100.110.19.28:50052"
+    h = _add(client, ssh={"host": "192.0.2.10", "user": "me", "unit": "llama-server.service"},
+             rpc_endpoint="192.0.2.10:50052")
+    assert h["ssh"]["unit"] == "llama-server.service" and h["rpc_endpoint"] == "192.0.2.10:50052"
     r = client.put(f"/api/remote/{h['id']}", json={"clear_ssh": True})
     assert r.json()["ssh"] is None
 
@@ -397,11 +397,11 @@ def test_ssh_actions_use_argv_and_batchmode(env, client, monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, stdout="journal line\n", stderr="")
 
     monkeypatch.setattr(RE, "_run", fake_run)
-    h = _add(client, ssh={"host": "100.110.19.28", "user": "me", "unit": "llama-server.service"})
+    h = _add(client, ssh={"host": "192.0.2.10", "user": "me", "unit": "llama-server.service"})
     for a in ("start", "stop", "restart"):
         assert client.post(f"/api/remote/{h['id']}/ssh", json={"action": a}).json()["ok"]
     cmd, kw = runs[0]
-    assert cmd == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", "me@100.110.19.28",
+    assert cmd == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", "me@192.0.2.10",
                    "systemctl", "--user", "start", "llama-server.service"]
     assert "shell" not in kw and kw["timeout"] and kw["stdin"] == subprocess.DEVNULL
     r = client.get(f"/api/remote/{h['id']}/logs").json()
