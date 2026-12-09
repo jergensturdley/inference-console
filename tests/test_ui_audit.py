@@ -406,7 +406,7 @@ def test_mobile_and_touch_css():
     h = panel.HTML
     i = h.index("@media (max-width: 600px) {\n  .view-title")
     block = h[i:h.index("}\n@media (pointer: coarse)", i)]
-    for bit in (".view-title", ".cmdbtn kbd", "#agentdrawerbtn .lbl", ".tele-strip { flex: 1 1 auto; min-width: 0; }",
+    for bit in (".view-title", ".cmdbtn kbd", "#agentdrawerbtn .lbl", "#hdrhostlbl", ".tele-strip { flex: 1 1 auto; min-width: 0; }",
                 ".toasts { top: 0.75rem; bottom: auto;"):
         assert bit in block
     assert "#hdrtext { min-width: 0; overflow: hidden; text-overflow: ellipsis;" in h
@@ -486,3 +486,76 @@ def test_conflict_retry_js():
         "console.log(JSON.stringify([r,posts,other]))})()"
     )
     assert run_node(code) == ["ok", ["/api/maya/stop"], "model not found"]
+
+
+# ----------------------------------------------------------------- item 2 (raw fetches)
+def test_raw_fetches_send_x_ic_explicitly():
+    js = main_script()
+    body = js.replace(js[js.index("/* X-IC fetch wrapper */"):js.index("/* end X-IC */")], "")
+    raw = re.findall(r"fetch\('([^']+)',\{([^}]*)\}", body)
+    assert raw, "expected raw fetch calls"
+    for url, opts in raw:
+        assert "'X-IC':'1'" in opts, url
+
+
+# ----------------------------------------------------------------- item 17: agent destructive
+def test_agent_destructive_actions_confirm_and_report():
+    js = main_script()
+    assert "confirm(" not in re.sub(r"confirm(Dlg|Relaunch)\(", "", js)   # no native confirm()
+    for frag in ("confirmDlg('Delete checkpoint'", "confirmDlg('Delete preset'",
+                 "confirmDlg('Clear agent memory'", "confirmDlg('Delete launch'",
+                 "toast('Rollback failed: '", "toast('Stop failed: '"):
+        assert frag in js, frag
+    assert "fetch('/api/agent" not in js
+    assert "This restarts <b>" in js
+    for frag in ("confirmRelaunch('Checkpoint, apply and launch this config'",
+                 "confirmRelaunch('Restore checkpoint '", "confirmRelaunch('Apply preset '",
+                 "confirmRelaunch('Launch '"):
+        assert frag in js, frag
+
+
+# ----------------------------------------------------------------- item 19: spec tuner
+def test_speculation_tuner_confirms_and_labels():
+    js = main_script()
+    i = js.index("$('#ag-spec-run')?.addEventListener")
+    h = js[i:js.index("\n});", i)]
+    assert "confirmDlg('Auto-pair speculative decoding'" in h and "relaunches the llama.cpp server" in h
+    assert "'Tuning... (do not close)'" in h
+    assert h.index("confirmDlg(") < h.index("post('/api/agent/speculate'")
+
+
+# ----------------------------------------------------------------- item 21: chat
+def test_chat_draft_partial_and_deferred_truncate():
+    js = main_script()
+    assert "localStorage.setItem('ic.draft'" in js and "localStorage.getItem('ic.draft')" in js
+    assert "window.addEventListener('pagehide'" in js and "keepalive:true" in js
+    i = js.index("$('#chat').addEventListener('click'")
+    h = js[i:js.index("\n});", i)]
+    assert "/truncate" not in h                      # edit/regenerate no longer cut the server copy
+    sd = js_func(js, "send")
+    assert sd.index("if(!ct)return") < sd.index("PENDING_TRUNC")   # truncate only once really sending
+    assert "'/api/chats/'+CID+'/truncate',{keep:pt.keep}" in sd
+    assert "await errText(r)" in sd and "authRedirect()" in sd
+    assert ">Retry</button>" in sd and "data-regen=" in sd
+
+
+# ----------------------------------------------------------------- item 22: eval & bench
+def test_eval_running_state_cancel_and_bench_elapsed():
+    js = main_script()
+    assert 'id="evalcancel"' in panel.HTML
+    pe = js_func(js, "paintEvalStatus")
+    assert "b.disabled=true;b.textContent='Running…'" in pe and "fmtUp(" in pe
+    i = js.index("$('#evalcancel').addEventListener")
+    h = js[i:js.index("\n});", i)]
+    assert "/api/eval/cancel" in h and "r.status===404" in h and "EVAL_CANCEL_OK=false" in h
+    i = js.index("$('#benchrun').addEventListener")
+    h = js[i:js.index("\n});", i)]
+    assert "'Benchmarking… '+Math.round((Date.now()-t0)/1000)+'s'" in h and "clearInterval(tm)" in h
+
+
+# ----------------------------------------------------------------- item 23: strata confirm
+def test_strata_confirm_only_when_download_needed():
+    fn = js_func(main_script(), "stLaunchConfirm")
+    assert "plan:true" in fn
+    assert "if(m&&m.own_files)local=true" in fn
+    assert "if(!local&&!await confirmDlg('Launch Strata'" in fn

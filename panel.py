@@ -6590,7 +6590,8 @@ kbd {
 /* ---------- Phones (<= 600px) & touch targets ---------- */
 #hdrtext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 600px) {
-  .view-title, .cmdbtn kbd, #agentdrawerbtn .lbl { display: none; }
+  .view-title, .cmdbtn kbd, #agentdrawerbtn .lbl, #hdrhostlbl { display: none; }
+  #hdrhostwrap { padding-inline: 0.375rem; }
   header.topbar { gap: 0.375rem; }
   .tele-strip { flex: 1 1 auto; min-width: 0; }
   .tele-strip .pill { max-width: 100%; min-width: 0; }
@@ -6863,6 +6864,7 @@ kbd {
       <div class="meta">
         <select id="evaltask" aria-label="Eval task"></select>
         <button class="btn primary sm" id="evalrun">Run task</button>
+        <button class="btn sm danger hide" id="evalcancel" title="Stop the running eval">Cancel</button>
         <button class="btn xs danger" id="evalclear" title="Clear saved eval results">Clear</button>
       </div>
     </div>
@@ -8816,12 +8818,14 @@ async function loadBenchmarks(){
 }
 $('#benchrun').addEventListener('click',async()=>{
   const b=$('#benchrun');b.disabled=true;const old=b.textContent;b.textContent='Benchmarking…';
+  const t0=Date.now();
+  const tm=setInterval(()=>{b.textContent='Benchmarking… '+Math.round((Date.now()-t0)/1000)+'s'},1000);
   try{
     const r=await post('/api/benchmarks/run',{prompt_key:$('#benchprompt').value,max_tokens:Number($('#benchmax').value)||160});
     toast('Benchmark complete: '+r.gen_tps+' tok/s (TTFT '+r.ttft_ms+' ms)','ok',5000);
     await loadBenchmarks();await loadModels();
   }catch(e){toast('Benchmark failed: '+e.message,'err',9000)}
-  b.disabled=false;b.textContent=old;
+  clearInterval(tm);b.disabled=false;b.textContent=old;
 });
 $('#benchclear').addEventListener('click',async()=>{
   if(!await confirmDlg('Clear benchmarks','Remove all saved benchmark results?','Clear',true))return;
@@ -8831,10 +8835,19 @@ $('#benchclear').addEventListener('click',async()=>{
 
 /* ============================== private coding eval ============================== */
 let EVALPOLL=null;
-let EVAL_PROG=null,TUNE_ST=null;
+let EVAL_PROG=null,TUNE_ST=null,EVAL_CANCEL_OK=true,EVAL_STARTING=false;
 function paintEvalStatus(p){
   if(!p)return;
   EVAL_PROG=p;
+  // The run button stays disabled (with elapsed time) for as long as the server says a run is live.
+  const b=$('#evalrun'),c=$('#evalcancel');
+  if(p.running){
+    const el=p.started?fmtUp(Math.max(0,Date.now()/1000-p.started)):'';
+    b.disabled=true;b.textContent='Running…'+(el?' '+el:'');
+    c.classList.toggle('hide',!EVAL_CANCEL_OK);
+  }else if(!EVAL_STARTING){
+    b.disabled=false;b.textContent='Run task';c.classList.add('hide');c.disabled=false;
+  }
   const lines=(p.lines||[]).slice(-4);
   const head=p.running?('running <b>'+esc(p.task)+'</b> — '+esc(p.stage||'')+(p.turn?' (turn '+p.turn+')':'')):'idle';
   $('#evalstatus').innerHTML=head+(lines.length?'<br><span style="opacity:.75">'+lines.map(esc).join('<br>')+'</span>':'');
@@ -8892,13 +8905,27 @@ function startEvalPoll(){
 $('#evalrun').addEventListener('click',async()=>{
   const b=$('#evalrun');const id=$('#evaltask').value;
   if(!id){toast('No eval task selected','err');return}
-  b.disabled=true;const old=b.textContent;b.textContent='Running…';
+  b.disabled=true;b.textContent='Starting…';EVAL_STARTING=true;
   try{
     await post('/api/eval/run',{task_id:id});
     toast('Eval started: '+id,'ok',4000);
+    paintEvalStatus({running:true,task:id,started:Date.now()/1000,lines:[]});
     startEvalPoll();
-  }catch(e){toast('Eval failed to start: '+e.message,'err',9000)}
-  b.disabled=false;b.textContent=old;
+  }catch(e){toast('Eval failed to start: '+e.message,'err',9000);b.disabled=false;b.textContent='Run task'}
+  EVAL_STARTING=false;
+});
+$('#evalcancel').addEventListener('click',async()=>{
+  const c=$('#evalcancel');
+  if(!await confirmDlg('Cancel eval','Stop the running eval task? Its result is not recorded.','Cancel eval',true))return;
+  c.disabled=true;
+  try{
+    const r=await fetch('/api/eval/cancel',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},body:'{}'});
+    if(r.status===401)return authRedirect();
+    if(r.status===404||r.status===405){EVAL_CANCEL_OK=false;c.classList.add('hide');
+      return toast('This panel version cannot cancel an eval; it stops after its current turn','warn',6000);}
+    if(!r.ok)throw new Error(await errText(r));
+    toast('Cancelling eval…','ok');
+  }catch(e){toast('Cancel failed: '+e.message,'err');c.disabled=false}
 });
 $('#evalclear').addEventListener('click',async()=>{
   if(!await confirmDlg('Clear eval results','Remove all saved eval results?','Clear',true))return;
@@ -9007,7 +9034,7 @@ async function refreshVitals(){
 $('#vrefresh').addEventListener('click',refreshVitals);
 
 /* ============================== chat ============================== */
-let HIST=[],CHATS_CACHE=[],CID=null,BUSY=false,AC=null;
+let HIST=[],CHATS_CACHE=[],CID=null,BUSY=false,AC=null,PENDING_TRUNC=null,STREAM=null;
 const DEF_SYS='You are a helpful local assistant. Be concise.';
 $('#sysprompt').value=localStorage.getItem('ic.sys')||DEF_SYS;
 function syncSamplingLabels(){
@@ -9094,10 +9121,12 @@ $('#chat').addEventListener('click',async e=>{
   if(ed&&!BUSY){
     const idx=Number(ed.dataset.edit);
     const msg=HIST[idx];if(!msg)return;
-    $('#prompt').value=msg.content;autosize();$('#prompt').focus();
+    $('#prompt').value=msg.content;autosize();saveDraft();$('#prompt').focus();
+    // Only the local view is cut here; the saved chat is truncated when the edit is sent.
     HIST=HIST.slice(0,idx);
-    if(CID){try{await post('/api/chats/'+CID+'/truncate',{keep:idx})}catch(err){}}
+    PENDING_TRUNC=CID?{cid:CID,keep:idx}:null;
     redrawThread();
+    $('#chatnote').textContent='Editing: sending replaces the rest of this chat. Reopen the chat to cancel.';
     return;
   }
   const rg=e.target.closest('[data-regen]');
@@ -9109,7 +9138,7 @@ $('#chat').addEventListener('click',async e=>{
     if(userIdx<0)return;
     const promptText=HIST[userIdx].content;
     HIST=HIST.slice(0,userIdx);
-    if(CID){try{await post('/api/chats/'+CID+'/truncate',{keep:userIdx})}catch(err){}}
+    PENDING_TRUNC=CID?{cid:CID,keep:userIdx}:null;
     redrawThread();
     $('#prompt').value=promptText;
     send();
@@ -9164,7 +9193,7 @@ $('#chatlist').addEventListener('click',async e=>{
 });
 async function openChat(id,quiet){
   try{
-    const c=await api('/api/chats/'+id);CID=id;localStorage.setItem('ic.cid',id);
+    const c=await api('/api/chats/'+id);CID=id;localStorage.setItem('ic.cid',id);PENDING_TRUNC=null;
     $('#chattitle').textContent=c.title||'Conversation';
     HIST=(c.messages||[]).filter(m=>m.role!=='system');
     redrawThread();loadChatList();return true;
@@ -9174,7 +9203,7 @@ function emptyThread(){
   $('#chattitle').textContent='Conversation';
   $('#chat').innerHTML='<div class="empty"><b>New conversation</b>Pick a saved chat on the left, or type a message below.</div>';
 }
-function newChat(){CID=null;HIST=[];localStorage.removeItem('ic.cid');emptyThread();loadChatList();$('#prompt').focus()}
+function newChat(){CID=null;HIST=[];PENDING_TRUNC=null;localStorage.removeItem('ic.cid');emptyThread();loadChatList();$('#prompt').focus()}
 $('#newchat').addEventListener('click',newChat);
 
 $('#chatexportmd').addEventListener('click',()=>{
@@ -9192,6 +9221,22 @@ $('#chatexportjson').addEventListener('click',()=>{
 });
 
 const ta=$('#prompt');
+// Unsent draft survives reloads; cleared when the message is sent.
+function saveDraft(){try{if(ta.value)localStorage.setItem('ic.draft',ta.value);else localStorage.removeItem('ic.draft')}catch(_){}}
+try{const dr=localStorage.getItem('ic.draft');if(dr&&!ta.value)ta.value=dr;}catch(_){}
+ta.addEventListener('input',saveDraft);
+// A reload or tab close mid-stream keeps what has arrived so far (keepalive outlives the page).
+window.addEventListener('pagehide',()=>{
+  saveDraft();
+  const st=STREAM;
+  if(!st||st.saved||!CID)return;
+  const text=st.text();
+  if(!text)return;
+  st.saved=true;
+  try{fetch('/api/chats/append',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-IC':'1'},
+    body:JSON.stringify({id:CID,model:st.alias,role:'assistant',content:text.slice(-18000)+'\n\n(interrupted: page closed mid-reply)',
+      reasoning:st.reasoning().slice(-2000)})})}catch(_){}
+});
 function autosize(){
   ta.style.height='auto';ta.style.height=Math.min(220,ta.scrollHeight)+'px';
   const len=ta.value.length;
@@ -9207,10 +9252,14 @@ async function send(){
   if(!q||BUSY)return;
   const ct=chatTarget();
   if(!ct)return toast('Start a model first (Models, Strata, or Avalon tab)','warn');
-  ta.value='';autosize();
+  ta.value='';autosize();saveDraft();
   const th=$('#chat');if(th.querySelector('.empty'))th.innerHTML='';
   const um={role:'user',content:q};HIST.push(um);addMsg(um,HIST.length-1);
   BUSY=true;$('#sendbtn').disabled=true;$('#stopbtn').style.display='';
+  if(PENDING_TRUNC){
+    const pt=PENDING_TRUNC;PENDING_TRUNC=null;
+    if(pt.cid===CID){try{await post('/api/chats/'+CID+'/truncate',{keep:pt.keep})}catch(err){}}
+  }
   try{
     const r0=await post('/api/chats/append',{id:CID,model:ct.alias,role:'user',content:q});
     if(r0&&r0.id){CID=r0.id;localStorage.setItem('ic.cid',CID);loadChatList();}
@@ -9220,6 +9269,7 @@ async function send(){
   const ans=box.querySelector('.ans'),who=box.querySelector('.who');
   AC=new AbortController();
   let buff='',bufa='',t0=0,toks=0,stopped=false,hadErr=false;
+  const stream={alias:ct.alias,saved:false,text:()=>bufa||'',reasoning:()=>buff||''};STREAM=stream;
   const payload={
     messages:[{role:'system',content:$('#sysprompt').value||DEF_SYS}].concat(HIST.map(m=>({role:m.role,content:m.content}))),
     temperature:Number($('#sp-temp').value),
@@ -9230,9 +9280,10 @@ async function send(){
   const mx=Number($('#sp-max').value)||0;
   if(mx>0)payload.max_tokens=mx;
   try{
-    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal:AC.signal,
+    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},signal:AC.signal,
       body:JSON.stringify(payload)});
-    if(!r.ok){hadErr=true;const d=await r.text();ans.innerHTML='<span style="color:var(--err)">'+esc(d.indexOf('no model')>=0?'No model running. Load one first.':'error: '+d)+'</span>'}
+    if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+    if(!r.ok){hadErr=true;const d=await errText(r);ans.innerHTML='<span style="color:var(--err)">'+esc(/no model/i.test(d)?'No model running. Load one first.':'error: '+d)+'</span>'}
     else{
       const rd=r.body.getReader(),dec=new TextDecoder();let sbuf='';
       for(;;){
@@ -9266,11 +9317,17 @@ async function send(){
   const secs=Math.max(.001,(performance.now()-(t0||performance.now()))/1000);
   const tps=toks?(toks/secs).toFixed(1):Math.round((finalText.length/4)/secs);
   who.innerHTML='<span>Assistant</span><span class="tag mut">'+(stopped?'stopped · ':hadErr?'error · ':'')+tps+' tok/s · '+esc(ct.alias)+'</span>';
+  STREAM=null;
   if(finalText&&!hadErr){
     box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs" data-regen="'+asstIdx+'">Regenerate</button><button class="btn xs" data-copy="'+esc(finalText)+'">Copy</button></div>');
     HIST.push({role:'assistant',content:finalText,reasoning:buff});
-    post('/api/chats/append',{id:CID,model:ct.alias,role:'assistant',content:finalText,reasoning:buff})
+    // pagehide already stored a partial copy (page came back from bfcache): replace it.
+    const fix=stream.saved&&CID?post('/api/chats/'+CID+'/truncate',{keep:asstIdx}).catch(()=>{}):Promise.resolve();
+    fix.then(()=>post('/api/chats/append',{id:CID,model:ct.alias,role:'assistant',content:finalText,reasoning:buff}))
       .then(r=>{if(r&&r.id){CID=r.id;loadChatList()}}).catch(()=>{});
+  }else if(hadErr){
+    // Retry reuses Regenerate: it re-sends the user message right above this reply.
+    box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs primary" data-regen="'+asstIdx+'">Retry</button></div>');
   }
   BUSY=false;AC=null;$('#stopbtn').style.display='none';drawChatTarget();ta.focus();
 }
@@ -9530,16 +9587,16 @@ async function stLaunchConfirm(form,btn){
   // files on this machine instead of warning about a download that is not coming.
   btn.disabled=true;btn.textContent='Checking plan…';
   let msg='Strata may download model files (tens of GB) and load a server into memory. Continue?';
+  let local=false;
   try{
     const r=await post('/api/strata/launch',Object.assign({},form,{plan:true}));
     const m=r.json&&r.json.plan&&r.json.plan.model;
-    if(m)msg=(m.own_files
-      ?'Model files are already local'+(m.model_gb?' ('+m.model_gb+' GB'+(m.folder?' in '+esc(m.folder):'')+')':'')+'. '
-      :esc(m.title||'The model')+' is not on this machine, so Strata will download '+(m.model_gb!=null?m.model_gb+' GB':'it')+'. ')
-      +'Load the server into memory?';
+    if(m&&m.own_files)local=true;   // nothing to fetch: no download warning, just launch
+    else if(m)msg=esc(m.title||'The model')+' is not on this machine, so Strata will download '
+      +(m.model_gb!=null?m.model_gb+' GB':'it')+'. Load the server into memory?';
   }catch(e){}
   btn.disabled=false;btn.textContent=old;
-  if(!await confirmDlg('Launch Strata',msg,'Launch',true))return;
+  if(!local&&!await confirmDlg('Launch Strata',msg,'Launch',true))return;
   btn.disabled=true;btn.textContent='Launching…';
   try{
     const r=await post('/api/strata/launch',form);
@@ -9766,6 +9823,8 @@ async function loadAvalonSnaps(){
       catch(e){toast('Launch failed: '+e.message,'err',12000);b.disabled=false;}
     }));
     $$('[data-snapdel]').forEach(b=>b.addEventListener('click',async()=>{
+      const sn=AVSNAPS.find(x=>x.id===b.dataset.snapdel);
+      if(!await confirmDlg('Delete launch','Delete saved launch <b>'+esc(sn?sn.name:b.dataset.snapdel)+'</b>?','Delete',true))return;
       try{await api('/api/avalon/snapshots/'+b.dataset.snapdel,{method:'DELETE'});AV_SNAP_SIG='';loadAvalonSnaps();}
       catch(e){toast('Delete failed: '+e.message,'err')}
     }));
@@ -10549,8 +10608,8 @@ async function loadAgentCheckpoints(){
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--bd)">'
       +'<div><div style="font-weight:600;font-size:12.5px">'+esc(c.label)+'</div><div class="hint">'+esc(c.id)+' · '+esc(c.engine)+' · '+new Date(c.ts*1000).toLocaleString()+'</div></div>'
       +'<div style="display:flex;gap:4px">'
-      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'">Restore</button>'
-      +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'">×</button>'
+      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'" data-cp-engine="'+esc(c.engine)+'">Restore</button>'
+      +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'" aria-label="Delete checkpoint">×</button>'
       +'</div></div>'
     ).join(''):'<span class="hint">No checkpoints yet. One is auto-created before any Apply or Auto-Tune.</span>';
   }catch(e){}
@@ -10566,7 +10625,7 @@ async function loadAgentPresets(){
       +'<div class="hint">'+esc(p.notes||p.goal)+'</div></div>'
       +'<div style="display:flex;gap:4px">'
       +'<button class="btn xs primary" data-pre-apply="'+esc(p.id)+'">Apply</button>'
-      +(p.builtin?'':'<button class="btn xs danger" data-pre-del="'+esc(p.id)+'">×</button>')
+      +(p.builtin?'':'<button class="btn xs danger" data-pre-del="'+esc(p.id)+'" aria-label="Delete preset">×</button>')
       +'</div></div>'
     ).join(''):'<span class="hint">No presets.</span>';
     $('#ag-presets')._items=ps;
@@ -10651,6 +10710,12 @@ $$('[data-tg-act]').forEach(b=>b.addEventListener('click',async()=>{
 async function runWorkloadRoute(apply){
   const out=$('#ag-route-out');
   try{
+    if(apply){
+      // Preview first so the confirm can name the engine that is about to restart.
+      const pv=await post('/api/agent/route',{task:$('#ag-route-task').value,apply:false,sync_agents:false});
+      const eng=pv&&pv.selected&&pv.selected.engine;
+      if(!await confirmRelaunch('Launch '+((pv&&pv.selected&&pv.selected.model_key)||'the selected model'),eng))return;
+    }
     const r=await post('/api/agent/route',{task:$('#ag-route-task').value,apply,sync_agents:$('#ag-route-sync').checked});
     const s=r.selected;
     out.innerHTML='<div><b>Selected:</b> '+esc(s.engine)+' · <code>'+esc(s.model_key)+'</code> (score '+s.score+')</div>'
@@ -10665,14 +10730,19 @@ $('#ag-route-apply')?.addEventListener('click',()=>runWorkloadRoute(true));
 
 /* Phase 2 UI: Speculative Decoding Tuner */
 $('#ag-spec-run')?.addEventListener('click',async()=>{
-  const btn=$('#ag-spec-run');btn.disabled=true;
+  const btn=$('#ag-spec-run');
+  const nDraft=MODELS.filter(m=>/mtp|draft/i.test(m.name)&&!/mmproj/i.test(m.name)).length;
+  if(!await confirmDlg('Auto-pair speculative decoding','This relaunches the llama.cpp server about '+(nDraft+1)
+    +' times (a baseline plus one run per candidate draft model), benchmarks each, and applies the fastest.<br><br>'
+    +'Requests on the current server are interrupted while it runs. Keep this tab open.','Start tuning',true))return;
+  const old=btn.textContent;btn.disabled=true;btn.textContent='Tuning... (do not close)';
   try{
     const r=await post('/api/agent/speculate',{model:$('#ag-spec-model').value,apply_best:true});
     $('#ag-spec-out').innerHTML='<div><b>'+esc(r.verdict)+'</b></div>'
       +(r.trials||[]).map(t=>'<div class="hint">• '+esc(t.label)+': '+(t.ok?t.tok_s+' tok/s ('+(t.speedup_pct>=0?'+':'')+t.speedup_pct+'%)':esc(t.error))+'</div>').join('');
     loadAgentCheckpoints();loadAgentMemory();
   }catch(e){toast('Speculation tuner failed: '+e.message,'err')}
-  btn.disabled=false;
+  btn.disabled=false;btn.textContent=old;
 });
 
 /* Phase 2 UI: HF Recommender */
@@ -10715,11 +10785,21 @@ $('#ag-tune-start')?.addEventListener('click',async()=>{
   }catch(e){toast('Auto-tune failed: '+e.message,'err')}
   btn.disabled=false;
 });
+const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Project Maya'};
+const engName=e=>ENGINE_LABEL[e]||e||'the engine';
+const confirmRelaunch=(what,eng)=>confirmDlg(what,esc(what)+'?<br><br>This restarts <b>'+esc(engName(eng))
+  +'</b>; requests in flight are interrupted.','Continue',true);
 $('#ag-tune-stop')?.addEventListener('click',async()=>{
-  await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok');loadAgentStatus();
+  try{await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok')}
+  catch(e){toast('Stop failed: '+e.message,'err')}
+  loadAgentStatus();
 });
 $('#ag-tune-rollback')?.addEventListener('click',async()=>{
-  await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok');loadAgentStatus();
+  const eng=TUNE_ST&&TUNE_ST.session&&TUNE_ST.session.engine;
+  if(!await confirmRelaunch('Stop auto-tune and roll back to the checkpoint',eng))return;
+  try{await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok')}
+  catch(e){toast('Rollback failed: '+e.message,'err')}
+  loadAgentStatus();
 });
 $('#ag-diagnose')?.addEventListener('click',async()=>{
   const btn=$('#ag-diagnose');btn.disabled=true;
@@ -10738,6 +10818,7 @@ $('#ag-cp-now')?.addEventListener('click',async()=>{
 $('#ag-apply-btn')?.addEventListener('click',async()=>{
   if(!AG_LAST_RESULT)return;
   const cfg=AG_LAST_RESULT.config||AG_LAST_RESULT.fix_config;if(!cfg)return;
+  if(!await confirmRelaunch('Checkpoint, apply and launch this config',AG_LAST_RESULT.engine))return;
   const btn=$('#ag-apply-btn');btn.disabled=true;
   try{
     const r=await post('/api/agent/apply',{engine:AG_LAST_RESULT.engine,config:cfg,launch:true,goal:AG_LAST_RESULT.goal||'balanced'});
@@ -10760,30 +10841,47 @@ $('#ag-cp-refresh')?.addEventListener('click',loadAgentCheckpoints);
 $('#ag-pre-refresh')?.addEventListener('click',loadAgentPresets);
 $('#ag-mem-refresh')?.addEventListener('click',loadAgentMemory);
 $('#ag-mem-clear')?.addEventListener('click',async()=>{
-  if(!confirm('Clear persistent agent experience memory?'))return;
-  await fetch('/api/agent/memory',{method:'DELETE'});toast('Agent memory cleared','ok');loadAgentMemory();
+  if(!await confirmDlg('Clear agent memory','Delete every recorded trial, winner and VRAM calibration sample? The agent falls back to estimates until it learns again.','Clear memory',true))return;
+  try{await api('/api/agent/memory',{method:'DELETE'});toast('Agent memory cleared','ok')}
+  catch(e){toast('Clear failed: '+e.message,'err')}
+  loadAgentMemory();
 });
 $('#ag-checkpoints')?.addEventListener('click',async e=>{
   const r=e.target.closest('[data-cp-restore]');
   if(r){
+    if(!await confirmRelaunch('Restore checkpoint '+r.dataset.cpRestore,r.dataset.cpEngine))return;
+    r.disabled=true;
     try{await post('/api/agent/checkpoints/'+r.dataset.cpRestore+'/restore',{relaunch:true});toast('Checkpoint restored','ok');pollStatus(true);}
     catch(err){toast('Restore failed: '+err.message,'err')}
+    r.disabled=false;
     return;
   }
   const d=e.target.closest('[data-cp-del]');
-  if(d){await fetch('/api/agent/checkpoints/'+d.dataset.cpDel,{method:'DELETE'});loadAgentCheckpoints();}
+  if(d){
+    if(!await confirmDlg('Delete checkpoint','Delete checkpoint <b>'+esc(d.dataset.cpDel)+'</b>? You will not be able to roll back to it.','Delete',true))return;
+    try{await api('/api/agent/checkpoints/'+encodeURIComponent(d.dataset.cpDel),{method:'DELETE'});toast('Checkpoint deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentCheckpoints();
+  }
 });
 $('#ag-presets')?.addEventListener('click',async e=>{
   const a=e.target.closest('[data-pre-apply]');
   if(a){
     const p=($('#ag-presets')._items||[]).find(x=>x.id===a.dataset.preApply);
     if(!p)return;
+    if(!await confirmRelaunch('Apply preset '+p.name,p.engine))return;
     try{const r=await post('/api/agent/apply',{engine:p.engine,config:p.config,launch:true,goal:p.goal||'balanced'});toast('Applied preset '+p.name+' (checkpoint '+r.checkpoint_id+')','ok');loadAgentCheckpoints();pollStatus(true);}
     catch(err){toast('Apply preset failed: '+err.message,'err')}
     return;
   }
   const d=e.target.closest('[data-pre-del]');
-  if(d){await fetch('/api/agent/presets/'+d.dataset.preDel,{method:'DELETE'});loadAgentPresets();}
+  if(d){
+    const p=($('#ag-presets')._items||[]).find(x=>x.id===d.dataset.preDel);
+    if(!await confirmDlg('Delete preset','Delete preset <b>'+esc(p?p.name:d.dataset.preDel)+'</b>?','Delete',true))return;
+    try{await api('/api/agent/presets/'+encodeURIComponent(d.dataset.preDel),{method:'DELETE'});toast('Preset deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentPresets();
+  }
 });
 
 /* Quick triggers on llama.cpp / Strata / Avalon tabs */
@@ -10977,7 +11075,7 @@ $('#ag-sb-close')?.addEventListener('click',()=>toggleAgentDrawer(false));
 $('#ag-menu-toggle')?.addEventListener('click',()=>toggleAgentMenu());
 $('#ag-sb-clear')?.addEventListener('click',async()=>{
   const box=$('#ag-sb-msgs');if(!box)return;
-  try{await fetch('/api/agent/chat',{method:'DELETE'});}catch(e){}
+  try{await api('/api/agent/chat',{method:'DELETE'});}catch(e){toast('Clear failed: '+e.message,'err');return}
   box.innerHTML='<div class="agent-msg bot">Chat cleared. Pick any workflow from <b>Actions Menu</b> or type below.</div>';
 });
 $('#ag-menu-filter')?.addEventListener('input',e=>renderAgentActionMenu(e.target.value));
@@ -11025,6 +11123,8 @@ function appendAgentBubble(role,text,actions){
       b.addEventListener('click',async()=>{
         b.disabled=true;
         try{
+          if((a.type==='apply'||a.type==='restore_checkpoint')
+             &&!await confirmRelaunch(a.type==='apply'?'Apply this config':'Restore checkpoint '+a.checkpoint_id,a.engine)){b.disabled=false;return;}
           if(a.type==='apply'){
             const r=await post('/api/agent/apply',{engine:a.engine,config:a.config,launch:true,goal:a.goal||'balanced'});
             toast('Applied (checkpoint '+r.checkpoint_id+')','ok');pollStatus(true);
