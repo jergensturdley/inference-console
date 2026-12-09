@@ -951,6 +951,8 @@ def _redact_cmd(text: str) -> str:
     these strings, so masking is safe at every exposure point."""
     return _SECRET_ARG_RE.sub(r"\1***", text)
 
+import router_mode   # noqa: E402  F3 router mode (multi-model llama-server)
+
 class ServerManager:
     def __init__(self):
         self.proc = None
@@ -972,6 +974,8 @@ class ServerManager:
         mins = int(CFG.get("idle_unload_min", 0) or 0)
         if mins <= 0 or not self.info:
             self._idle_tok = None
+            return
+        if self.info.get("mode") == "router":   # the router unloads models itself (LRU)
             return
         st = self.status()
         if not st.get("running"):
@@ -1245,7 +1249,7 @@ class ServerManager:
             alive = (self.proc and self.proc.poll() is None) or _pid_alive(pid)
             if alive:
                 idle_sec = int(max(0, time.time() - self.last_active))
-                return {
+                return router_mode.annotate_status(i, {
                     "running": True, "pid": pid, "alias": i.get("alias"), "model": i.get("model"),
                     "port": i.get("port"), "preset": i.get("preset"), "ctx": i.get("ctx"),
                     "host": i.get("host") or _host_from_cmd(i.get("cmd", "")),
@@ -1257,7 +1261,7 @@ class ServerManager:
                     "idle_unload_min": idle_min,
                     "idle_remaining_s": max(0, idle_min * 60 - idle_sec) if idle_min > 0 else None,
                     "ready": self._health(i["port"], timeout=1.0), "adopted": i.get("adopted", False),
-                }
+                })
             self.log("server pid %s exited" % pid)
             self._record_exit(i)
             self.info = {}
@@ -1284,7 +1288,7 @@ class ServerManager:
                 out["last_exit"] = self.last_exit
             return out
         idle_sec = int(max(0, time.time() - self.last_active))
-        return {
+        return router_mode.annotate_status(i, {
             "running": True, "pid": i.get("pid"), "alias": i.get("alias"), "model": i.get("model"),
             "port": i.get("port"), "preset": i.get("preset"), "ctx": i.get("ctx"),
             "host": i.get("host") or _host_from_cmd(i.get("cmd", "")),
@@ -1296,7 +1300,7 @@ class ServerManager:
             "idle_unload_min": idle_min,
             "idle_remaining_s": max(0, idle_min * 60 - idle_sec) if idle_min > 0 else None,
             "ready": self._health(i["port"], timeout=1.0), "adopted": i.get("adopted", False),
-        }
+        })
 
     def build_args(self, model: str, preset: str = "auto", extra_args: str = "",
                    ctx: int | None = None, ngl: int | None = None, threads: int | None = None,
@@ -1423,7 +1427,14 @@ class ServerManager:
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
               ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True,
-              knobs=None):
+              knobs=None, router=False):
+        if router:   # F3: llama-server --models-preset instead of -m
+            return self._start_router(model, save_profile, dict(
+                preset=preset, extra_args=extra_args, ctx=ctx, ngl=ngl, threads=threads, fa=fa,
+                ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch, ncmoe=ncmoe,
+                mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
+                draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
+                jinja=jinja, knobs=knobs))
         if preset not in ("cpu-only",) and not str(preset).startswith("igpu"):
             busy = _gpu_busy("llama")
             if busy:
@@ -1502,7 +1513,64 @@ class ServerManager:
         return self.status()
 
     @_engine_locked
+    def _start_router(self, model: str = "", save_profile: bool = True, opts: dict | None = None):
+        """Router mode launch (F3): same lock, GPU and thermal guards as start(); `model`, if
+        given, gets its profile saved and load-on-startup in the generated preset."""
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
+        busy = _gpu_busy("llama")
+        if busy:
+            raise HTTPException(409, f"Stop {busy} first — this model needs its GPU VRAM.")
+        if model and not Path(model).exists():
+            raise HTTPException(404, f"model not found: {model}")
+        if self.status()["running"]:
+            self.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc)
+        self.proc = None
+        if model:
+            if save_profile and opts:
+                profs = _read_json(LAUNCH_PROFILES_PATH, {})
+                profs[model] = {**opts, "updated_at": time.time()}
+                _write_json(LAUNCH_PROFILES_PATH, profs)
+            mmeta = _read_json(MODEL_META_PATH, {"pins": [], "recents": {}})
+            mmeta.setdefault("recents", {})[model] = time.time()
+            _write_json(MODEL_META_PATH, mmeta)
+        base_port = int(CFG.get("port_base", 8830) or 8830)
+        port = next((p for p in range(base_port, base_port + 10) if not self._port_busy(p)), None)
+        if port is None:
+            raise HTTPException(500, "no free child port")
+        binary = CFG.get("server_binary", BIN)
+        args = router_mode.prepare_launch(binary, port, model_server_host(), model)
+        cmd_str = shlex.join(args)
+        self.log("starting router: " + cmd_str)
+        log_fh = _open_engine_log(LLAMA_LOG_PATH)
+        try:
+            self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+        except FileNotFoundError:
+            raise HTTPException(503, f"llama-server binary not found at {args[0]} — check Settings")
+        finally:
+            log_fh.close()
+        self.last_exit = None
+        self._idle_tok = None
+        self.last_active = time.time()
+        self.last_tok_s = self.last_prompt_s = 0.0
+        self._start_follower(LLAMA_LOG_PATH, 0, self.proc, self.proc.pid)
+        self.info = {"pid": self.proc.pid, "port": port, "alias": "router", "model": "",
+                     "mode": "router", "preset": "router", "ctx": None,
+                     "preset_file": str(router_mode.preset_path()),
+                     "host": _host_from_cmd(cmd_str), "cmd": _redact_cmd(cmd_str),
+                     "log": str(LLAMA_LOG_PATH), "started_at": time.time(), "adopted": False}
+        self._save_state()
+        return self.status()
+
+    @_engine_locked
     def restart(self):
+        if self.info.get("mode") == "router":
+            self.stop()
+            return {"restarted": True, "status": self.start("", router=True)}
         st = self.status()
         if not st.get("running") or not st.get("model"):
             return {"restarted": False, "reason": "not running"}
@@ -3998,7 +4066,7 @@ def _bench_long_prompt(n_tokens: int) -> str:
         i += 1
     return "".join(parts) + "\nReply with the single word OK."
 
-def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool) -> dict:
+def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool, model: str | None = None) -> dict:
     """One streamed completion. A random nonce prefix defeats prefix/prompt caching so every
     run pays the full prefill; llama-server based engines also get cache_prompt=false."""
     payload = {
@@ -4010,6 +4078,8 @@ def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool) -> di
     }
     if no_cache:
         payload["cache_prompt"] = False
+    if model:   # router mode routes by the body's model field
+        payload["model"] = model
     t_start = time.perf_counter()
     t_first = None
     gen_chars = 0
@@ -4062,6 +4132,7 @@ def api_benchmark_run(b: BenchRunBody):
             raise HTTPException(409, f"{eng} is not ready — cannot benchmark it")
         raise HTTPException(409, "No server ready — load a model or start Avalon first")
     port, key = tgt
+    rmodel = router_mode.model_for(port)
     cur = _current_llm()
     alias = cur[0] if cur else "model"
     source = cur[4] if cur else "panel"
@@ -4070,6 +4141,8 @@ def api_benchmark_run(b: BenchRunBody):
     srv = MGR.status()
     model_path = srv.get("model", "") if source == "panel" else str(_avalon_target().get("model") or "")
     preset = srv.get("preset", "avalon") if source == "panel" else (SMGR.status().get("profile") or "avalon")
+    if rmodel:
+        alias, model_path = rmodel, (router_mode.path_for(rmodel) or model_path)
 
     prompt_txt = BENCH_PROMPTS.get(b.prompt_key, BENCH_PROMPTS["standard"])
     max_toks = max(32, min(512, int(b.max_tokens or 160)))
@@ -4082,8 +4155,8 @@ def api_benchmark_run(b: BenchRunBody):
     t_all = time.perf_counter()
     try:
         if b.warmup:
-            _bench_request(port, headers, prompt_txt, 16, no_cache=no_cache)   # discarded
-        samples = [_bench_request(port, headers, prompt_txt, max_toks, no_cache=no_cache)
+            _bench_request(port, headers, prompt_txt, 16, no_cache=no_cache, model=rmodel)   # discarded
+        samples = [_bench_request(port, headers, prompt_txt, max_toks, no_cache=no_cache, model=rmodel)
                    for _ in range(n_runs)]
     except Exception as e:
         raise HTTPException(502, f"Benchmark request failed: {e}")
@@ -4098,7 +4171,7 @@ def api_benchmark_run(b: BenchRunBody):
     if b.prefill_tokens and int(b.prefill_tokens) > 0:
         n_pf = max(256, min(8192, int(b.prefill_tokens)))
         try:
-            pf = _bench_request(port, headers, _bench_long_prompt(n_pf), 1, no_cache=no_cache)
+            pf = _bench_request(port, headers, _bench_long_prompt(n_pf), 1, no_cache=no_cache, model=rmodel)
             prefill = {"prefill_long_tps": pf["prompt_s"], "prefill_long_tokens": pf["prompt_toks"],
                        "prefill_long_ttft_ms": pf["ttft_ms"]}
         except Exception as e:   # e.g. ctx smaller than the probe: keep the short-prompt result
@@ -5058,6 +5131,9 @@ def _current_llm(prefer: str | None = None):
         return (alias or fallback_alias), port, (ctx or fallback_ctx), key, source
 
     m = MGR.status()
+    if want("panel") and m.get("running") and m.get("mode") == "router":
+        rid = router_mode.model_for(m["port"]) or m.get("alias")
+        return rid, m["port"], (router_mode.ctx_for(rid) or int(CFG.get("ctx", 8192) or 8192)), "", "panel"
     if want("panel") and m.get("running") and m["port"] != AVALON_PORT:
         return from_server(m.get("alias"), m["port"], m.get("pid"), _proc_ctx(m.get("pid")), "", "panel")
     a = SMGR.status()
@@ -5668,6 +5744,7 @@ def api_start(b: StartBody):
         draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
         ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
         jinja=b.jinja, save_profile=b.save_profile, knobs=b.knobs,
+        router=router_mode.enabled(),
     )
 
 @app.post("/api/server/stop")
@@ -6168,10 +6245,12 @@ def _eval_chat(messages, max_tokens=4096):
     port, key = tgt
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     MGR.touch()
+    rmodel = router_mode.model_for(port)
     with httpx.Client(timeout=httpx.Timeout(60.0, read=1800.0)) as c:
         r = c.post(f"http://127.0.0.1:{port}/v1/chat/completions", headers=headers,
                    json={"messages": messages, "max_tokens": int(max_tokens),
-                         "temperature": 0.2, "stream": False})
+                         "temperature": 0.2, "stream": False,
+                         **({"model": rmodel} if rmodel else {})})
         r.raise_for_status()
         j = r.json()
     return ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
@@ -6610,6 +6689,9 @@ async def api_chat(req: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "expected a JSON object body")
     body.setdefault("stream", True)
+    rmodel = await run_in_threadpool(router_mode.model_for, port, body.get("model"))
+    if rmodel:   # router mode: the body's model must be a router-known id
+        body["model"] = rmodel
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     client = httpx.AsyncClient(timeout=None)
@@ -6636,6 +6718,40 @@ launch_knobs.init(
     server_binary=lambda: CFG.get("server_binary", BIN),
 )
 app.include_router(launch_knobs.router)
+
+# ---------------------------------------------------------------- router mode (F3)
+def _router_argv(path: str, prof: dict) -> list:
+    """Single-model argv for one library entry, built by the same builder as a normal launch."""
+    keys = ("preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv", "parallel",
+            "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft", "draft_max", "draft_min",
+            "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs")
+    return MGR.build_args(path, **{k: prof[k] for k in keys if prof.get(k) is not None})[0]
+
+def _router_estimate(m: dict, prof: dict, vit: dict, srv_running: bool) -> dict:
+    return estimate_vram(
+        m, ctx=int(prof.get("ctx") or CFG.get("ctx", 8192) or 8192),
+        ngl=99 if prof.get("ngl") is None else int(prof["ngl"]),
+        ctk=prof.get("ctk") or "f16", ctv=prof.get("ctv") or "f16",
+        parallel=int(prof.get("parallel") or 1), preset=prof.get("preset") or "auto",
+        ncmoe=int(prof.get("ncmoe") or 0), vit=vit, srv_running=srv_running)
+
+def _router_bind():
+    # Lambdas resolve panel globals at call time, so tests can monkeypatch them.
+    router_mode.bind(
+        cfg=lambda: CFG, save_cfg=lambda: _save_config_secure(),
+        atomic_write=lambda p, d: _atomic_write(p, d), app_dir=APP_DIR,
+        models=lambda: scan_models()["models"],
+        profiles=lambda: _read_json(LAUNCH_PROFILES_PATH, {}),
+        model_meta=lambda: _read_json(MODEL_META_PATH, {"pins": [], "recents": {}}),
+        caps=lambda: bin_caps(CFG.get("server_binary", BIN)),
+        binary=lambda: CFG.get("server_binary", BIN),
+        argv=lambda p, prof: _router_argv(p, prof), vitals=lambda: vitals(),
+        estimate=lambda *a: _router_estimate(*a),
+        info=lambda: MGR.info, start=lambda model: MGR.start(model or "", router=True),
+    )
+
+_router_bind()
+app.include_router(router_mode.router)
 
 # ---------------------------------------------------------------- UI
 @app.get("/", response_class=HTMLResponse)
@@ -7861,6 +7977,36 @@ kbd {
       <span class="hint" id="srvhostnote">Binds 127.0.0.1 (local only)</span>
     </div>
   </div>
+
+  <!-- ==== feature:router ==== -->
+  <div class="card" id="rt-card">
+    <div class="hd">
+      <h2>Router mode</h2>
+      <div class="meta">
+        <span class="tag mut" id="rt-chip">off</span>
+        <label class="switch" title="Serve the whole library from one llama-server (--models-preset); models load and unload without restarts"><input type="checkbox" id="rt-on"><span class="track"></span><span class="hint">Router mode</span></label>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">One llama-server serves every library model, each with its saved launch profile. Requests pick a model by its id; up to <b>models max</b> stay loaded (least recently used is unloaded first).</p>
+    <div class="form-grid">
+      <div class="field"><label>Models max (0 = unlimited)</label><input id="rt-max" type="number" min="0" max="16" step="1"></div>
+      <div class="field"><label>Memory margin MiB (auto or number, 0 = off)</label><input id="rt-margin" type="text" placeholder="auto"></div>
+      <div class="field"><label>Stop timeout (s)</label><input id="rt-stopto" type="number" min="0" max="600" step="1"></div>
+      <div class="field"><label class="switch"><input type="checkbox" id="rt-autoload"><span class="track"></span><span class="hint">Autoload on request</span></label></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center">
+      <button class="btn sm" id="rt-save">Save settings</button>
+      <button class="btn sm" id="rt-suggest" title="Fit the most-used models' VRAM estimates into the GPU minus the reserve">Suggest models max</button>
+      <span class="hint" id="rt-suggest-out"></span>
+      <button class="btn primary sm" id="rt-start">Start router</button>
+      <button class="btn sm" id="rt-preview">Preview preset INI</button>
+      <button class="btn xs" id="rt-copy">Copy INI</button>
+      <button class="btn xs" id="rt-write" title="Write the INI to the app data dir without starting">Write file</button>
+    </div>
+    <div class="cmdbox hide" id="rt-ini" style="white-space:pre;max-height:320px;overflow:auto;margin-top:10px"></div>
+    <div id="rt-models" class="kvs" style="margin-top:10px"></div>
+  </div>
+  <!-- ==== end feature:router ==== -->
 
   <div class="grid4" style="margin-bottom:14px">
     <div class="card" style="margin:0">
@@ -12606,6 +12752,157 @@ async function lkSlotClick(e){
 }
 /* ==== end feature:launch-knobs ==== */
 
+/* ==== feature:router ==== */
+// F3 router mode: one llama-server (--models-preset) serving the whole library.
+const RT={st:null,filled:false,es:null,ssePort:null,sseFailed:false,timer:null,tick:0,debounce:null,ini:''};
+function rtRunning(){return !!(RT.st&&RT.st.running)}
+function rtFillCfg(c){
+  $('#rt-on').checked=!!c.enabled;$('#rt-max').value=c.models_max;
+  $('#rt-margin').value=String(c.memory_margin_mb);$('#rt-stopto').value=c.stop_timeout;
+  $('#rt-autoload').checked=!!c.autoload;
+}
+function rtCfgBody(){
+  return {models_max:Math.max(0,Number($('#rt-max').value)||0),memory_margin_mb:($('#rt-margin').value.trim()||'auto'),
+    autoload:$('#rt-autoload').checked,stop_timeout:Math.max(0,Number($('#rt-stopto').value)||0)};
+}
+const RT_TONE={loaded:'ok',loading:'warn',sleeping:'acc',downloading:'warn',unloaded:'mut'};
+function rtDraw(){
+  const s=RT.st||{},c=s.cfg||{},caps=s.caps||{};
+  const chip=$('#rt-chip');
+  chip.textContent=s.running?('running · :'+s.port):(c.enabled?'on · not started':'off');
+  chip.className='tag '+(s.running?'ok':(c.enabled?'warn':'mut'));
+  $('#rt-start').textContent=s.running?'Restart router':'Start router';
+  $('#rt-start').classList.toggle('hide',!c.enabled&&!s.running);
+  const ms=s.models||[];
+  let h='';
+  if(caps.exists!==false&&caps.router===false)h+='<span class="tag err">this llama-server build has no router mode: update llama.cpp in Settings</span>';
+  if(!s.running){
+    if(c.enabled)h+='<span class="hint">Router not running. <b>Start router</b>, or press <b>Load</b> on a library model to start it with that model.</span>';
+  }else if(!ms.length){
+    h+='<span class="hint">Router is starting or lists no models yet…</span>';
+  }else{
+    h+=ms.map(m=>{
+      const st=m.failed?'failed':m.state,tone=m.failed?'err':(RT_TONE[m.state]||'mut');
+      const busy=m.state==='loading';
+      return '<div class="rt-row" data-id="'+esc(m.id)+'" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%;padding:4px 0">'
+        +'<b style="flex:1;min-width:12rem;overflow-wrap:anywhere">'+esc(m.id)+'</b>'
+        +'<span class="tag '+tone+'">'+esc(st)+(m.progress!=null?' '+Math.round(100*m.progress)+'%':'')+(m.failed&&m.exit_code!=null?' (exit '+esc(m.exit_code)+')':'')+'</span>'
+        +(s.chat_model===m.id?'<span class="tag acc" title="Panel chat, benchmark and eval route here">chat</span>':'<button class="btn xs" data-rt-act="select">Use for chat</button>')
+        +(m.state==='loaded'||m.state==='sleeping'
+          ?'<button class="btn xs" data-rt-act="unload">Unload</button>'
+          :'<button class="btn xs primary" data-rt-act="load"'+(busy?' disabled':'')+'>'+(busy?'Loading…':'Load')+'</button>')
+        +'</div>';
+    }).join('');
+  }
+  $('#rt-models').innerHTML=h;
+  rtRelabel();
+}
+function rtRelabel(){
+  $$('#modellist [data-act="start"]').forEach(b=>{
+    if(rtRunning()){if(!b.dataset.rtOrig)b.dataset.rtOrig=b.textContent;b.textContent='Load in router';b.title='Load into the running router (no restart)'}
+    else if(b.dataset.rtOrig){b.textContent=b.dataset.rtOrig;delete b.dataset.rtOrig;b.removeAttribute('title')}
+  });
+}
+function rtSse(){
+  const s=RT.st||{};
+  if(!s.running||RT.ssePort!==s.port){
+    if(RT.es){RT.es.close();RT.es=null}
+    if(!s.running){RT.ssePort=null;RT.sseFailed=false;return}
+  }
+  if(RT.es||RT.sseFailed||typeof EventSource==='undefined')return;
+  RT.ssePort=s.port;
+  const es=new EventSource('/api/router/events');RT.es=es;
+  const bump=()=>{clearTimeout(RT.debounce);RT.debounce=setTimeout(()=>poll('router',rtLoad),250)};
+  es.onmessage=bump;
+  es.addEventListener('unavailable',()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null});
+  es.onerror=()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null};   // fall back to 3s polling
+}
+async function rtLoad(){
+  try{
+    RT.st=await api('/api/router/state');
+    if(!RT.filled){rtFillCfg(RT.st.cfg||{});RT.filled=true}
+    rtDraw();rtSse();
+  }catch(e){}
+}
+async function rtPreset(){const r=await api('/api/router/preset');RT.ini=r.ini||'';return r}
+function rtInit(){
+  new MutationObserver(rtRelabel).observe($('#modellist'),{childList:true});
+  // Library "Load" becomes a router load while the router runs (capture beats the row handler).
+  $('#modellist').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-act="start"]');
+    if(!b||!rtRunning())return;
+    e.stopPropagation();e.preventDefault();
+    const row=b.closest('.mrow');if(!row)return;
+    b.disabled=true;b.textContent='Loading…';
+    try{const r=await post('/api/router/load',{model:row.dataset.path});toast('Router loaded '+r.model,'ok')}
+    catch(err){toast('Router load failed: '+err.message,'err',12000)}
+    b.disabled=false;b.textContent='Load in router';rtLoad();
+  },true);
+  $('#rt-on').addEventListener('change',async e=>{
+    const on=e.target.checked;
+    try{
+      await post('/api/router/config',{enabled:on});
+      toast(on?'Router mode on: Load and Start router launch llama-server with the library preset'
+        :(rtRunning()?'Router mode off: the running router stays up until you stop it':'Router mode off'),'ok',5000);
+    }catch(err){e.target.checked=!on;toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-save').addEventListener('click',async()=>{
+    try{await post('/api/router/config',rtCfgBody());RT.filled=false;toast('Router settings saved'+(rtRunning()?' (restart the router to apply)':''),'ok')}
+    catch(err){toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-suggest').addEventListener('click',async()=>{
+    try{
+      const r=await api('/api/router/suggest');
+      $('#rt-max').value=r.suggested;
+      $('#rt-suggest-out').textContent=r.models.length
+        ?('suggested '+r.suggested+': '+r.models.filter(m=>m.fits).map(m=>m.id+' '+n0(m.vram_mb)+' MB').join(' + ')+' of '+n0(r.usable_mb)+' MB usable')
+        :'no launch history yet: suggested 1';
+      toast('Suggested models max: '+r.suggested+' (press Save settings to keep it)','info',5000);
+    }catch(err){toast('Suggestion failed: '+err.message,'err')}
+  });
+  $('#rt-start').addEventListener('click',async()=>{
+    if(rtRunning()&&!await confirmDlg('Restart router','Restart the router? Loaded models are unloaded and in-flight requests are interrupted.','Restart',true))return;
+    const b=$('#rt-start');b.disabled=true;
+    try{await withConflictRetry(()=>post('/api/router/start',{}));toast('Router starting…','ok')}
+    catch(err){if(!err.cancelled)toast('Router start failed: '+err.message,'err',12000)}
+    b.disabled=false;pollStatus(true);rtLoad();
+  });
+  $('#rt-preview').addEventListener('click',async()=>{
+    const box=$('#rt-ini');
+    if(!box.classList.contains('hide')){box.classList.add('hide');return}
+    try{await rtPreset();box.textContent=RT.ini;box.classList.remove('hide')}
+    catch(err){toast('Preview failed: '+err.message,'err')}
+  });
+  $('#rt-copy').addEventListener('click',async()=>{
+    try{if(!RT.ini)await rtPreset();copy(RT.ini,'Preset INI')}catch(err){toast('Copy failed: '+err.message,'err')}
+  });
+  $('#rt-write').addEventListener('click',async()=>{
+    try{const r=await post('/api/router/preset',{});RT.ini=r.ini||RT.ini;toast('Wrote '+r.path,'ok')}
+    catch(err){toast('Write failed: '+err.message,'err')}
+  });
+  $('#rt-models').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-rt-act]');if(!b)return;
+    const id=b.closest('.rt-row').dataset.id,act=b.dataset.rtAct;
+    b.disabled=true;
+    try{
+      if(act==='select'){await post('/api/router/select',{model:id});toast('Chat now routes to '+id,'ok')}
+      else{const r=await post('/api/router/'+act,{model:id});toast((act==='load'?'Loaded ':'Unloaded ')+r.model,'ok')}
+    }catch(err){toast('Router '+act+' failed: '+err.message,'err',12000)}
+    b.disabled=false;rtLoad();pollStatus(true);
+  });
+  rtLoad();
+  RT.timer=setInterval(()=>{
+    if(document.hidden)return;
+    const onTab=(typeof tab!=='undefined'&&tab==='server');
+    if(!onTab&&!rtRunning()&&(RT.tick++%10))return;     // idle: check every 30s
+    if(RT.es&&(RT.tick++%5))return;                        // live via SSE: light refresh only
+    poll('router',rtLoad);
+  },3000);
+}
+/* ==== end feature:router ==== */
+
 /* ============================== boot ============================== */
 setTab(localStorage.getItem('ic.tab')||'models');
 loadModels().then(()=>{pollStatus(true);pollTelemetry();}).catch(e=>toast('Panel load failed: '+e.message,'err'));
@@ -12613,6 +12910,7 @@ loadChatList();
 (async()=>{const s=localStorage.getItem('ic.cid');
   if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
 refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
+rtInit();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
 </script>
 </body></html>"""
