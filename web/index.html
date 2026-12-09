@@ -1,0 +1,1545 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inference Console · Local Inference Manager</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script>
+(() => {
+  try {
+    const s = localStorage.getItem('ic.theme');
+    const m = document.querySelector('meta[name="color-scheme"]');
+    if (s === 'light' || s === 'dark') {
+      if (m) m.content = s;
+      document.documentElement.dataset.theme = s;
+    } else {
+      document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    }
+  } catch (e) {
+    document.documentElement.dataset.theme = 'dark';
+  }
+})();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23101217'/><path d='M8 10h16M8 16h10M8 22h13' stroke='%2394A6E8' stroke-width='2.5' stroke-linecap='round'/><circle cx='23' cy='16' r='2.5' fill='%2372B896'/></svg>">
+<link rel="stylesheet" href="{{asset:app.css}}"></head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="rail-backdrop" id="railbackdrop"></div>
+<div class="shell">
+<aside class="rail" id="rail" aria-label="Primary navigation">
+  <div class="rail-top">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 7h14M5 12h9M5 17h11"/><circle cx="18" cy="12" r="2" fill="currentColor"/></svg></span>
+      <span class="nm">Inference Console<span class="sub">Local AI Workbench</span></span>
+    </div>
+  </div>
+  <nav class="nav" id="nav" aria-label="Sections">
+    <div class="nav-grp">
+      <div class="nav-lbl">Workspace</div>
+      <button data-t="models" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z"/><path d="M4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg><span class="nl">Models</span><span class="nb" id="nb-models">0</span></button>
+      <button data-t="agent"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a4 4 0 014 4v1h2a2 2 0 012 2v6a5 5 0 01-5 5H9a5 5 0 01-5-5V9a2 2 0 012-2h2V6a4 4 0 014-4z"/><circle cx="9.5" cy="13" r="1"/><circle cx="14.5" cy="13" r="1"/></svg><span class="nl">Agent</span></button>
+      <button data-t="chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a8 8 0 01-8 8H7l-4 3 1.2-4.2A8 8 0 1121 12z"/></svg><span class="nl">Chat</span></button>
+    </div>
+    <div class="nav-grp">
+      <div class="nav-lbl">Engines</div>
+      <button data-t="server"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg><span class="nl">llama.cpp</span><span class="ndot" id="nd-server" title="llama.cpp status"></span></button>
+      <button data-t="strata"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l9 5-9 5-9-5 9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg><span class="nl">Strata</span><span class="ndot" id="nd-strata" title="Strata status"></span></button>
+      <button data-t="avalon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg><span class="nl">Avalon</span><span class="ndot" id="nd-avalon" title="Avalon status"></span></button>
+      <button data-t="maya"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L4 7v10l8 5 8-5V7l-8-5z"/><circle cx="12" cy="12" r="3"/></svg><span class="nl">Maya</span><span class="ndot" id="nd-maya" title="Maya status"></span></button>
+      <button data-t="requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h11M4 12h16M4 18h9"/><path d="M17 3l3 3-3 3"/><path d="M17 15l3 3-3 3"/></svg><span class="nl">Requests</span><span class="ndot" id="nd-requests" title="Stable /v1 proxy status"></span></button>
+      <button data-t="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg><span class="nl">Remote</span><span class="ndot" id="nd-remote" title="Remote hosts status"></span></button>
+    </div>
+    <div class="nav-grp">
+      <div class="nav-lbl">System</div>
+      <button data-t="vitals"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l2.5-6 4 12L16 12h5"/></svg><span class="nl">Vitals</span></button>
+      <button data-t="hf"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg><span class="nl">Downloads</span><span class="nb hide" id="nb-dl">0</span></button>
+      <button data-t="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33h.08a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51h.08a1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82v.08a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg><span class="nl">Settings</span></button>
+    </div>
+  </nav>
+  <div class="rail-foot">
+    <div class="rail-vitals" id="railvitals" title="Click to open System Vitals">
+      <div class="rv-row"><span id="rv-mem-lbl">Memory</span><span id="rv-mem-val">…</span></div>
+      <div class="meter" id="rv-mem-bar" style="margin:4px 0 6px"><i style="width:0%"></i></div>
+      <div class="rv-row"><span>CPU</span><span id="rv-cpu-val">…</span></div>
+    </div>
+  </div>
+</aside>
+
+<div class="work">
+<header class="topbar">
+  <button class="icon mob-menu" id="mobmenu" aria-label="Toggle navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+  <span class="view-title" id="viewtitle">Models</span>
+  <span class="hgap"></span>
+  <div class="tele-strip">
+    <button type="button" class="pill" id="hdrstatus" title="Active inference server (click to inspect)"><span class="dot"></span><span id="hdrtext">checking…</span></button>
+    <span class="tag acc hide" id="hdrtps" title="Live generation throughput"></span>
+    <span class="tag mut hide" id="hdrkv" title="KV cache fill"></span>
+    <span class="tag mut hide" id="hdridle" title="Idle auto-unload timer"></span>
+    <span class="jobs hide" id="jobs" aria-label="Background jobs"></span>
+  </div>
+  <label class="host-toggle" id="hdrhostwrap" title="Bind llama.cpp, Avalon and Strata to 0.0.0.0 (LAN/tailnet) instead of 127.0.0.1. The panel and the proxy have their own bind settings.">
+    <input type="checkbox" switch id="hdrhost">
+    <span id="hdrhostlbl">0.0.0.0</span>
+  </label>
+  <button class="cmdbtn" id="agentdrawerbtn" title="Toggle Optimization Agent Chat Sidebar (Esc closes)" aria-label="Toggle Agent Chat Sidebar" aria-controls="agentdrawer" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 014 4v1h2a2 2 0 012 2v6a5 5 0 01-5 5H9a5 5 0 01-5-5V9a2 2 0 012-2h2V6a4 4 0 014-4z"/></svg>
+    <span class="lbl">Agent</span>
+  </button>
+  <button class="cmdbtn" id="cmdbtn" title="Command palette (Ctrl+K or Cmd+K)" aria-label="Open command palette">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <kbd>⌘K</kbd>
+  </button>
+  <button class="icon" id="theme" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
+  <button class="icon" id="logout" title="Sign out" aria-label="Sign out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M15 12H4m0 0l3.5-3.5M4 12l3.5 3.5"/><path d="M9 4h7a2 2 0 012 2v12a2 2 0 01-2 2H9"/></svg></button>
+</header>
+
+<main id="main">
+<!-- ==================== MODELS ==================== -->
+<section id="t-models">
+  <div class="card">
+    <div class="hd">
+      <h2>Model library</h2>
+      <div class="meta">
+        <span class="tag mut" id="libinfo">scanning…</span>
+        <span class="tag mut" id="vramchip"></span>
+        <button class="btn sm" id="rescan" title="Re-scan model directories">Rescan</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="msearch" type="search" placeholder="Filter by name, quant, arch… (press /)" aria-label="Filter models">
+      </div>
+      <div class="segs" id="mfilter" role="group" aria-label="Filter models">
+        <button data-f="all" class="on">All</button>
+        <button data-f="pin">Pinned</button>
+        <button data-f="recent">Recent</button>
+        <button data-f="fit">Fits VRAM</button>
+        <button data-f="moe">MoE</button>
+        <button data-f="vl">Vision</button>
+        <button data-f="run">Loaded</button>
+      </div>
+      <select id="msort" aria-label="Sort models">
+        <option value="smart">Pinned &amp; Recent</option>
+        <option value="name">Name A–Z</option>
+        <option value="size">Largest first</option>
+        <option value="small">Smallest first</option>
+        <option value="speed">Fastest (bench tok/s)</option>
+        <option value="arch">Architecture</option>
+      </select>
+    </div>
+    <div id="modellist" class="mlist"></div>
+    <p class="hint" style="margin:12px 0 0">VRAM fit estimates combine model weights, KV cache at default context, and compute buffer against your GPU/RAM budget. Click <b>Tune &amp; Launch</b> on any model for the interactive config optimizer.</p>
+  </div>
+</section>
+
+<!-- ==================== SERVER & BENCH ==================== -->
+<section id="t-server" class="hide">
+  <div class="card">
+    <div class="hd">
+      <h2>Active llama-server</h2>
+      <div class="meta">
+        <span class="tag" id="srvchip">checking…</span>
+        <span class="tag mut hide" id="srvidlechip"></span>
+      </div>
+    </div>
+    <div id="srvdetail" class="kvs"></div>
+    <div id="srvcmdwrap" class="hide" style="margin-top:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <span class="hint">Active launch command</span>
+        <button class="btn xs" id="srvcopycmd">Copy command</button>
+      </div>
+      <div class="cmdbox" id="srvcmd"></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
+      <button class="btn danger" id="srvstop">Stop server</button>
+      <button class="btn" id="srvtune">Tune active model…</button>
+      <button class="btn acc2" data-agent-quick="llama:tune">Agent Auto-Tune</button>
+      <button class="btn" data-agent-quick="llama:diagnose">Diagnose failure</button>
+      <button class="btn" id="agentsbtn">Register in coding agents…</button>
+      <label class="host-toggle" id="srvhostwrap" title="Bind llama.cpp, Avalon and Strata to 0.0.0.0 (LAN/tailnet) instead of 127.0.0.1">
+        <input type="checkbox" switch id="srvhost">
+        <span>Host on 0.0.0.0</span>
+      </label>
+      <span class="hint" id="srvhostnote">Binds 127.0.0.1 (this machine only)</span>
+    </div>
+  </div>
+
+  <!-- ==== feature:router ==== -->
+  <div class="card" id="rt-card">
+    <div class="hd">
+      <h2>Router mode</h2>
+      <div class="meta">
+        <span class="tag mut" id="rt-chip">off</span>
+        <label class="switch" title="Serve the whole library from one llama-server (--models-preset); models load and unload without restarts"><input type="checkbox" id="rt-on"><span class="track"></span><span class="hint">Enabled</span></label>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">One llama-server serves every library model, each with its saved launch profile. Requests pick a model by its id; up to <b>models max</b> stay loaded (least recently used is unloaded first).</p>
+    <div class="form-grid">
+      <div class="field"><label>Models max (0 = unlimited)</label><input id="rt-max" type="number" min="0" max="16" step="1"></div>
+      <div class="field"><label>Memory margin MiB (auto or number, 0 = off)</label><input id="rt-margin" type="text" placeholder="auto"></div>
+      <div class="field"><label>Stop timeout (s)</label><input id="rt-stopto" type="number" min="0" max="600" step="1"></div>
+      <div class="field"><label class="switch"><input type="checkbox" id="rt-autoload"><span class="track"></span><span class="hint">Autoload on request</span></label></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center">
+      <button class="btn sm" id="rt-save">Save settings</button>
+      <button class="btn sm" id="rt-suggest" title="Fit the most-used models' VRAM estimates into the GPU minus the reserve">Suggest models max</button>
+      <span class="hint" id="rt-suggest-out"></span>
+      <button class="btn primary sm" id="rt-start">Start router</button>
+      <button class="btn sm" id="rt-preview">Preview preset INI</button>
+      <button class="btn sm" id="rt-copy">Copy INI</button>
+      <button class="btn sm" id="rt-write" title="Write the INI to the app data dir without starting">Write file</button>
+    </div>
+    <div class="cmdbox hide" id="rt-ini" style="white-space:pre;max-height:320px;overflow:auto;margin-top:10px"></div>
+    <div id="rt-models" class="kvs" style="margin-top:10px"></div>
+  </div>
+  <!-- ==== end feature:router ==== -->
+
+  <div class="grid4" style="margin-bottom:14px">
+    <div class="card" style="margin:0">
+      <div class="hd" style="margin-bottom:6px"><h2>Generation speed</h2><span class="tag acc" id="t-gen-src">idle</span></div>
+      <div class="stat"><span id="t-gen-tps">0</span> <small>tok/s</small></div>
+      <p class="hint" style="margin:6px 0 0" id="t-gen-sub">Waiting for requests</p>
+    </div>
+    <div class="card" style="margin:0">
+      <div class="hd" style="margin-bottom:6px"><h2>Prompt eval</h2><span class="tag mut">prefill</span></div>
+      <div class="stat"><span id="t-pp-tps">0</span> <small>tok/s</small></div>
+      <p class="hint" style="margin:6px 0 0" id="t-pp-sub">Prompt processing rate</p>
+    </div>
+    <div class="card" style="margin:0">
+      <div class="hd" style="margin-bottom:6px"><h2>KV cache fill</h2><span class="tag mut" id="t-kv-pct">0%</span></div>
+      <div class="stat"><span id="t-kv-used">0</span> <small>/ <span id="t-kv-max">0</span> tok</small></div>
+      <div class="meter" id="t-kv-meter"><i style="width:0%"></i></div>
+    </div>
+    <div class="card" style="margin:0">
+      <div class="hd" style="margin-bottom:6px"><h2>Parallel slots</h2><span class="tag mut" id="t-slot-badge">0 / 0</span></div>
+      <div class="stat"><span id="t-slot-busy">0</span> <small>active</small></div>
+      <div class="kvs" style="margin-top:6px" id="t-slot-pills"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="hd">
+      <h2>One-click benchmark &amp; history</h2>
+      <div class="meta">
+        <select id="benchprompt" aria-label="Benchmark prompt">
+          <option value="standard">Standard reasoning &amp; math prompt</option>
+          <option value="code">Code generation (Python token bucket)</option>
+          <option value="short">Short latency / TTFT probe</option>
+        </select>
+        <select id="benchmax" aria-label="Max tokens">
+          <option value="96">96 tokens</option>
+          <option value="160" selected>160 tokens</option>
+          <option value="256">256 tokens</option>
+          <option value="384">384 tokens</option>
+        </select>
+        <button class="btn primary sm" id="benchrun">Run benchmark</button>
+        <button class="btn xs danger" id="benchclear" title="Clear saved benchmark history">Clear</button>
+      </div>
+    </div>
+    <div id="benchtable"></div>
+  </div>
+
+  <div class="card">
+    <div class="hd">
+      <h2>Private coding eval &amp; pass rate</h2>
+      <div class="meta">
+        <select id="evaltask" aria-label="Eval task"></select>
+        <button class="btn primary sm" id="evalrun">Run task</button>
+        <button class="btn sm danger hide" id="evalcancel" title="Stop the running eval">Cancel</button>
+        <button class="btn xs danger" id="evalclear" title="Clear saved eval results">Clear</button>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">Real tasks taken from your own repos, graded by their own test command — no judge model.
+      The active model gets the failing verifier output, asks for files to read, and rewrites them; tests are read-only.</p>
+    <div id="evalstatus" class="hint" style="margin-bottom:8px"></div>
+    <div id="evaltable"></div>
+  </div>
+
+  <!-- ==== feature:lastgood ==== -->
+  <div class="card" id="lg-card">
+    <div class="hd">
+      <h2>A/B compare &amp; last-good configs</h2>
+      <div class="meta">
+        <span class="tag mut" id="lg-build" title="llama-server build id">build …</span>
+        <label class="switch" title="When the llama-server build changes, offer to re-bench the last-good configs of the 3 most recently used models"><input type="checkbox" id="lg-autoreg"><span class="track"></span><span class="hint">Regression check on upgrade</span></label>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">A launch becomes <b>last good</b> for its model and llama.cpp build when a benchmark succeeds with no crash or OOM.
+      A/B runs both configs on the same llama-server, one after the other (first run warmed up, each run with a long-prefill probe), then restores the original config.
+      Ranges that overlap are marked <i>within noise</i>.</p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+      <div class="field"><label for="ab-a">Config A</label><select id="ab-a"></select></div>
+      <div class="field"><label for="ab-b">Config B</label><select id="ab-b"></select></div>
+      <div class="field"><label for="ab-runs">Runs per config</label><input id="ab-runs" type="number" min="1" max="5" value="3"></div>
+      <div class="field"><label for="ab-prefill">Prefill probe (tokens)</label><input id="ab-prefill" type="number" min="0" max="8192" step="256" value="2048"></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+      <button class="btn primary sm" id="ab-start">Run A/B</button>
+      <button class="btn sm danger hide" id="ab-cancel">Cancel</button>
+      <button class="btn xs" id="ab-reload" title="Reload profiles, last-good entries and checkpoints">Refresh sources</button>
+      <span class="hint" id="ab-progress"></span>
+    </div>
+    <div id="ab-table" style="margin-top:10px"></div>
+    <div id="lg-regress" style="margin-top:10px"></div>
+    <div id="lg-list" style="margin-top:10px"></div>
+  </div>
+  <div class="card hide" id="nt-card">
+    <div class="hd"><h2>Notifications</h2><span class="tag mut" id="nt-chip">off</span></div>
+    <p class="hint" style="margin:0 0 10px">Fire-and-forget alerts (5 s timeout, at most one per event type every 30 s). Secrets are never shown again after saving:
+      leave a field empty to keep it, or type <code>clear</code> to remove it.</p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-tg-on"><span class="track"></span><span class="hint"><b>Telegram</b> (bot API sendMessage)</span></label>
+        <input id="nt-tg-token" type="password" autocomplete="off" placeholder="bot token" aria-label="Telegram bot token">
+        <input id="nt-tg-chat" type="text" placeholder="chat id" aria-label="Telegram chat id" style="margin-top:6px">
+      </div>
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-ntfy-on"><span class="track"></span><span class="hint"><b>ntfy</b> (POST url/topic)</span></label>
+        <input id="nt-ntfy-url" type="text" placeholder="https://ntfy.sh" aria-label="ntfy server URL">
+        <input id="nt-ntfy-topic" type="password" autocomplete="off" placeholder="topic" aria-label="ntfy topic" style="margin-top:6px">
+      </div>
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-wh-on"><span class="track"></span><span class="hint"><b>Webhook</b> (JSON POST)</span></label>
+        <input id="nt-wh-url" type="password" autocomplete="off" placeholder="https://example.com/hook" aria-label="Webhook URL">
+      </div>
+    </div>
+    <div class="field" style="margin-top:10px"><label>Events</label><div id="nt-events" style="display:flex;gap:6px 14px;flex-wrap:wrap"></div></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px">
+      <span class="hint" id="nt-last" style="margin-right:auto"></span>
+      <button class="btn" id="nt-test">Send test</button>
+      <button class="btn primary" id="nt-save">Save notifications</button>
+    </div>
+  </div>
+  <!-- ==== end feature:lastgood ==== -->
+
+  <div class="card">
+    <div class="hd"><h2>Server log</h2><span class="tag mut" id="logn"></span></div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="logfilter" type="search" placeholder="Filter log lines…" aria-label="Filter log"></div>
+      <label class="switch"><input type="checkbox" id="logauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <label class="switch"><input type="checkbox" id="logwrap" checked><span class="track"></span><span class="hint">Wrap</span></label>
+      <button class="btn sm" id="logcopy">Copy</button><button class="btn sm" id="logsave">Save</button>
+    </div>
+    <pre class="log" id="log"></pre>
+  </div>
+</section>
+
+<!-- ==================== STRATA ==================== -->
+<section id="t-strata" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Strata · GGUF server engine</h2><span class="tag" id="stratchip">checking…</span></div>
+    <div id="stratainstall" class="hide" style="margin-bottom:10px">
+      <p class="hint" style="margin:0 0 8px">Strata is a standalone inference engine (OpenAI/Anthropic-compatible server on localhost) with
+        one-command model setup. Install it, or point the panel at an existing launcher in Settings.</p>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <code id="stratainstcmd" class="cmdbox" style="flex:1;min-width:300px"></code>
+        <button class="btn xs" id="stratacopyinst">Copy install command</button>
+      </div>
+    </div>
+    <div id="stratadetail" class="kvs"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
+      <button class="btn primary hide" id="st-start" title="Launch the last-used preset with the settings it saved">Start</button>
+      <button class="btn" id="st-toggleform">Launch options…</button>
+      <button class="btn danger" id="stratastopbtn" disabled>Stop</button>
+      <button class="btn" id="stratadoctor">Run doctor</button>
+      <button class="btn" id="strataupdate">Check update</button>
+      <button class="btn acc2" data-agent-quick="strata:tune">Agent Auto-Tune</button>
+      <button class="btn" data-agent-quick="strata:diagnose">Diagnose</button>
+      <button class="btn" id="strataagentsbtn" title="Point omp, opencode, codex, aider, zed, pi, claude-code, hermes, kimi… at the running Strata server">Register in coding agents…</button>
+      <label class="host-toggle" id="stratahostwrap" title="Bind llama.cpp, Avalon and Strata to 0.0.0.0 (LAN/tailnet). Strata launches default to --access lan.">
+        <input type="checkbox" switch id="stratahost">
+        <span>Host on 0.0.0.0</span>
+      </label>
+      <span class="tag hide" id="stratakeychip" title="API key of the running launch (strata launch --show-key)"></span>
+    </div>
+  </div>
+
+  <div class="card hide" id="strataformcard" style="margin-top:14px">
+    <div class="hd"><h2>Launch configuration</h2><span class="tag mut">only filled fields are passed, Strata defaults stay in charge</span></div>
+    <div class="form-grid">
+      <div class="field"><label>Preset</label><select id="st-preset"><option value="">(none)</option></select></div>
+      <div class="field"><label>Family</label><select id="st-family"><option value="">auto</option><option value="qwen">qwen (Flash-Next)</option><option value="coder">coder</option><option value="unsloth">unsloth</option><option value="gyro">gyro</option><option value="swift">swift</option><option value="nvfp4">nvfp4</option><option value="qwen36">qwen36 (35B)</option></select></div>
+      <div class="field"><label>Model / quant</label><input id="st-model" type="text" placeholder="e.g. iq3_xxs, q2_0, UD-Q4_K_XL"></div>
+      <div class="field"><label>Model path (files I already have)</label><input id="st-modelpath" type="text" placeholder="/path/to/model folder or .gguf"></div>
+      <div class="field"><label>Context</label><select id="st-context"><option value="">default</option><option>8k</option><option>32k</option><option>64k</option><option>128k</option><option>256k</option><option>512k</option></select></div>
+      <div class="field"><label>KV format (--kv)</label><select id="st-kv"><option value="">default (int8)</option><option>int8</option><option>q4_0</option><option>k8v4</option><option>fp16</option></select></div>
+      <div class="field"><label>Parallel requests</label><select id="st-parallel"><option value="">fit to card</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></div>
+      <div class="field"><label>Vision</label><select id="st-vision"><option value="">auto</option><option>on</option><option>off</option><option>gpu</option><option>cpu</option></select></div>
+      <div class="field"><label>MTP draft layer (--mtp)</label><select id="st-mtp"><option value="">auto (on)</option><option>on</option><option>off</option></select></div>
+      <div class="field"><label>Drafting mode</label><select id="st-drafting"><option value="">auto</option><option>mtp</option><option>dflash2</option><option>off</option></select></div>
+      <div class="field"><label>Tuning</label><select id="st-tune"><option value="">skip (CLI default)</option><option>quick</option><option>thorough</option></select></div>
+      <div class="field"><label>Access</label><select id="st-access"><option value="" id="st-access-def">default (127.0.0.1 / local)</option><option>local</option><option>lan</option><option>cloudflare</option><option>tailscale</option></select></div>
+      <div class="field"><label>Port</label><input id="st-port" type="number" min="1024" max="65535" placeholder="blank = Strata picks"></div>
+      <div class="field"><label>GPU cards (--gpu)</label><input id="st-gpu" type="text" placeholder="e.g. 0,1 (blank = all)"></div>
+      <div class="field"><label>Save as preset</label><input id="st-savepreset" type="text" placeholder="preset name (optional)"></div>
+      <div class="field" style="grid-column:1 / -1"><label>Advanced engine settings (--set, space-separated key=value)</label><input id="st-set" type="text" placeholder="e.g. prefill=65536 STRATA_PIN_BY_NEED=1"></div>
+      <div class="field" style="grid-column:1 / -1">
+        <div style="display:flex;gap:16px;flex-wrap:wrap;padding-top:4px">
+          <label class="switch"><input type="checkbox" id="st-restart"><span class="track"></span><span class="hint">restart if busy</span></label>
+          <label class="switch"><input type="checkbox" id="st-retune"><span class="track"></span><span class="hint">re-tune</span></label>
+          <label class="switch"><input type="checkbox" id="st-newkey"><span class="track"></span><span class="hint">new API key</span></label>
+          <label class="switch"><input type="checkbox" id="st-nokey"><span class="track"></span><span class="hint">no API key (open to anyone who can reach it)</span></label>
+        </div>
+      </div>
+    </div>
+    <div style="margin-top:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <span class="hint">Command preview</span>
+        <button type="button" class="btn xs" id="st-copycmd">Copy command</button>
+      </div>
+      <div class="cmdbox" id="st-cmd"></div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap">
+      <button class="btn" id="st-plan">Preview plan (read-only)</button>
+      <button class="btn primary" id="st-launch">Launch</button>
+    </div>
+    <div class="cmdbox hide" id="st-out" style="margin-top:12px;white-space:pre-wrap;max-height:340px;overflow:auto"></div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="hd"><h2>Strata presets</h2><button class="btn xs" id="st-refreshpresets">Refresh</button></div>
+    <div id="st-presets" class="kvs"></div>
+  </div>
+
+  <div class="card hide" id="stratametricscard" style="margin-top:14px">
+    <div class="hd"><h2>Strata live metrics</h2><span class="tag acc" id="st-metrics-chip">polling</span></div>
+    <div id="st-metrics" class="kvs"></div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="hd"><h2>Strata log</h2><span class="tag mut" id="stlogn"></span></div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="stlogfilter" type="search" placeholder="Filter Strata log…" aria-label="Filter Strata log"></div>
+      <label class="switch"><input type="checkbox" id="stlogauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <button class="btn sm" id="stlogcopy">Copy</button>
+    </div>
+    <pre class="log" id="stratalog" style="max-height:280px"></pre>
+  </div>
+</section>
+
+<!-- ==================== AVALON ==================== -->
+<section id="t-avalon" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Avalon · Qwen3.8-Flash-Next (125B MoE)</h2><span class="tag" id="avalonchip">checking…</span></div>
+    <div id="avalondetail" class="kvs" style="margin-bottom:10px"></div>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
+      <span class="hint">Avalon target</span>
+      <select id="avtargetsel" style="min-width:min(280px,100%);flex:1"><option>loading…</option></select>
+      <span class="hint" id="avtargetdraft"></span>
+    </div>
+    <div id="avalonprofiles"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
+      <button class="btn primary" id="avalonstart">Start selected profile</button>
+      <button class="btn danger" id="avalonstop">Stop</button>
+      <button class="btn acc2" id="avalontunebtn">Config Optimizer &amp; Tuning…</button>
+      <button class="btn acc2" data-agent-quick="avalon:tune">Agent Auto-Tune</button>
+      <button class="btn" data-agent-quick="avalon:diagnose">Diagnose</button>
+      <button class="btn" id="avalonagentsbtn" title="Point omp, opencode, codex, aider, zed, pi, claude-code, hermes, kimi… at this Avalon server">Register in coding agents…</button>
+      <span class="hint">OpenAI-compatible · streams <code>reasoning_content</code></span>
+    </div>
+
+    <div id="avalontunebox" class="card sub hide" style="margin-top:14px">
+      <div class="hd">
+        <h2>Avalon Config Optimizer &amp; Parameter Overrides</h2>
+        <div class="meta">
+          <button class="btn xs" data-avopt="speed">Preset: Max Speed (MTP)</button>
+          <button class="btn xs" data-avopt="balanced">Preset: Balanced 65k</button>
+          <button class="btn xs" data-avopt="max_ctx">Preset: 131k Flagship</button>
+          <button class="btn xs" data-avopt="reset">Reset overrides</button>
+        </div>
+      </div>
+      <div class="form-grid">
+        <div class="field"><label>Context window (-c) <span id="av-ctx-lbl">default</span></label>
+          <select id="av-ctx"><option value="0">Profile default</option><option value="32768">32,768 (32k)</option><option value="65536">65,536 (65k)</option><option value="98304">98,304 (96k)</option><option value="131072">131,072 (131k)</option></select></div>
+        <div class="field"><label>Batch / Ubatch (-b / -ub)</label>
+          <div style="display:flex;gap:6px"><input id="av-batch" type="number" placeholder="batch (2048)" min="128" max="8192" step="128" style="width:50%"><input id="av-ubatch" type="number" placeholder="ubatch (512)" min="64" max="4096" step="64" style="width:50%"></div></div>
+        <div class="field"><label>KV cache K / V (-ctk / -ctv)</label>
+          <div style="display:flex;gap:6px">
+            <select id="av-ctk" style="width:50%"><option value="">default (q8_0)</option><option value="f16">f16</option><option value="q8_0">q8_0</option><option value="q5_1">q5_1</option><option value="q4_0">q4_0</option><option value="iq4_nl">iq4_nl</option></select>
+            <select id="av-ctv" style="width:50%"><option value="">default</option><option value="f16">f16</option><option value="q8_0">q8_0</option><option value="q5_1">q5_1</option><option value="q4_0">q4_0</option><option value="iq4_nl">iq4_nl</option></select>
+          </div></div>
+        <div class="field"><label>MTP Draft (--draft-max / -ubd)</label>
+          <div style="display:flex;gap:6px"><input id="av-draft" type="number" placeholder="draft_n (3)" min="0" max="16" style="width:50%"><input id="av-ubd" type="number" placeholder="ubd (512)" min="64" max="2048" step="64" style="width:50%"></div></div>
+        <div class="field"><label>Parallel slots (-np)</label>
+          <select id="av-np"><option value="0">Profile default (1)</option><option value="1">1 slot</option><option value="2">2 slots</option><option value="4">4 slots</option></select></div>
+        <div class="field"><label>GPU device (--device)</label>
+          <select id="av-device">
+            <option value="ROCm0">ROCm0 · RX 7900 XT eGPU (20 GB, recommended)</option>
+            <option value="ROCm1">ROCm1 · 780M iGPU (32 GB GTT, shares system RAM)</option>
+            <option value="ROCm0,ROCm1">ROCm0 + ROCm1 split</option>
+          </select>
+          <div class="hint">ROCm0 only. The iGPU has no FA kernels in this ROCm build, so any launch that touches it dies with “invalid device function”.</div></div>
+        <div class="field"><label>GPU layers (-ngl) · empty = auto-fit</label>
+          <input id="av-ngl" type="number" placeholder="auto-fit (-fit on)" min="0" max="999">
+          <div class="hint">Recommended: leave empty. The fork’s <code>-fit</code> measures dense weights + KV + buffers against device memory and places what fits. A fixed <code>-ngl 99</code> only works when the whole model fits in VRAM.</div></div>
+        <div class="field"><label>MoE experts in CPU RAM (--n-cpu-moe)</label>
+          <input id="av-cmoe" type="number" placeholder="fork default (none forced)" min="0" max="999">
+          <div class="hint">Recommended: 999 for this pack. Expert weights are 48 GiB vs 20 GB VRAM; forcing them to CPU lets <code>-fit</code> keep attention + KV on the eGPU. Empty = fork decides.</div></div>
+        <div class="field"><label>Flash Attention (-fa)</label>
+          <select id="av-fa"><option value="">default (on)</option><option value="on">on (recommended on ROCm0)</option><option value="off">off</option></select>
+          <div class="hint">On cuts KV memory and speeds prefill on NAVI31. Only relevant if you force the iGPU, which lacks the kernels anyway.</div></div>
+        <div class="field"><label>CPU threads (-t)</label>
+          <input id="av-threads" type="number" placeholder="fork default (all cores)" min="1" max="256">
+          <div class="hint">Threads for layers that stay on CPU. Recommended: physical cores (8 on this box), since SMT threads add contention.</div></div>
+        <div class="field"><label>Lock weights in RAM (--mlock)</label>
+          <select id="av-mlock"><option value="">off (recommended)</option><option value="on">on</option></select>
+          <div class="hint">With 48 GiB of experts, mlock would pin them resident and OOM this 61 GB machine. Leave off; the page cache does the job.</div></div>
+      </div>
+      <div style="margin-top:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <span class="hint">Resolved Avalon command line</span>
+          <button class="btn xs" id="avcopycmd">Copy command</button>
+        </div>
+        <div class="cmdbox" id="avcmdpreview"></div>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+        <button class="btn sm" id="avsavetune">Save tuning</button>
+        <button class="btn sm primary" id="avapplystart">Save &amp; Restart Avalon</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="hd"><h2>One-click launches</h2>
+      <div style="display:flex;gap:6px;align-items:center">
+        <input id="avsnapname" type="text" placeholder="name this launch…" style="width:220px">
+        <button class="btn sm" id="avsnapsave">Save current</button>
+      </div></div>
+    <div class="hint" style="margin-bottom:8px">A snapshot freezes the profile and every tuning field exactly as resolved right now, and relaunches with one click using the same command line.</div>
+    <div id="avsnaps"></div>
+  </div>
+
+  <div class="card">
+    <div class="hd"><h2>Network access</h2>
+      <label class="switch"><input type="checkbox" id="avalonlan"><span class="track"></span><span class="hint">Expose to LAN (0.0.0.0)</span></label></div>
+    <div id="avalonaccess" class="kvs"></div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Avalon log</h2><span class="tag mut" id="avlogn"></span></div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="avlogfilter" type="search" placeholder="Filter Avalon log…" aria-label="Filter Avalon log"></div>
+      <label class="switch"><input type="checkbox" id="avlogauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <button class="btn sm" id="avlogcopy">Copy</button>
+    </div>
+    <pre class="log" id="avalonlog" style="max-height:280px"></pre>
+  </div>
+</section>
+
+<!-- ==================== MAYA ==================== -->
+<section id="t-maya" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Project Maya</h2><span class="tag mut" id="mayachip">checking…</span></div>
+    <div id="mayadetail" class="kvs" style="margin-bottom:10px"></div>
+
+    <div class="grid g4" style="margin-bottom:12px">
+      <div class="card sub" style="margin:0">
+        <div class="hd" style="margin-bottom:4px"><h2>Decode speed</h2><span class="tag mut" id="m-state-tag">idle</span></div>
+        <div class="stat"><span id="m-dec-tps">—</span> <small>tok/s</small></div>
+        <p class="hint" style="margin:4px 0 0" id="m-dec-sub">Waiting for log telemetry</p>
+      </div>
+      <div class="card sub" style="margin:0">
+        <div class="hd" style="margin-bottom:4px"><h2>Prefill speed</h2></div>
+        <div class="stat"><span id="m-pre-tps">—</span> <small>tok/s</small></div>
+        <p class="hint" style="margin:4px 0 0">Prompt processing rate</p>
+      </div>
+      <div class="card sub" style="margin:0">
+        <div class="hd" style="margin-bottom:4px"><h2>VRAM &amp; Experts</h2></div>
+        <div class="stat"><span id="m-vram">—</span> <small>GB</small></div>
+        <p class="hint" style="margin:4px 0 0" id="m-exp-sub">Experts in VRAM: —</p>
+      </div>
+      <div class="card sub" style="margin:0">
+        <div class="hd" style="margin-bottom:4px"><h2>Context &amp; Load</h2></div>
+        <div class="stat"><span id="m-ctx">—</span> <small>ctx</small></div>
+        <p class="hint" style="margin:4px 0 0" id="m-load-sub">Load / warmup: —</p>
+      </div>
+    </div>
+
+    <div id="mayaconfigs"></div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
+      <button class="btn primary" id="mayastart">Start selected</button>
+      <button class="btn acc2" id="mayaswitch" title="Stop the running Maya config and start the selected one">Switch to selected</button>
+      <button class="btn danger" id="mayastop">Stop</button>
+      <button class="btn acc2" data-agent-quick="maya:tune">Agent Auto-Tune</button>
+      <button class="btn" data-agent-quick="maya:diagnose">Diagnose</button>
+      <button class="btn" id="mayaagentsbtn" title="Point coding agents at this Maya server">Register in coding agents…</button>
+      <button class="btn sm" id="mayakeybtn" title="Reveal masked API key for the active Maya config">Reveal API key</button>
+      <span class="hint">OpenAI &amp; Anthropic API · exclusive GPU · <code>ROCM_PATH</code> managed automatically</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="hd">
+      <h2>Maya engine log</h2>
+      <div class="meta">
+        <span class="hint mono" id="mayalogpath"></span>
+        <button class="btn sm" id="mayalogref">Refresh</button>
+      </div>
+    </div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="mayalogfilter" type="search" placeholder="Filter Maya log…" aria-label="Filter Maya log"></div>
+      <label class="switch"><input type="checkbox" id="mayalogauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <button class="btn sm" id="mayalogcopy">Copy</button>
+      <span class="tag mut" id="mayalogn"></span>
+    </div>
+    <pre class="log" id="mayalog" style="max-height:300px"></pre>
+  </div>
+</section>
+
+<!-- ==================== AGENT / OPTIMIZER ==================== -->
+<section id="t-agent" class="hide">
+  <div class="card">
+    <div class="hd">
+      <h2>Engine Optimization Agent</h2>
+      <div class="meta">
+        <span class="tag mut" id="ag-llm-chip" title="No LLM configured: advice comes from built-in rules and docs">rules only</span>
+        <span class="tag mut" id="ag-tune-chip">idle</span>
+        <button class="btn sm" id="ag-open-sidebar">Open Chat Sidebar</button>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 12px">MoE-aware, doc-grounded optimizer across llama.cpp, Avalon, Strata, and Project Maya. Every Apply or Auto-Tune run automatically creates a safety checkpoint first so you can revert at any time.</p>
+    <div class="form-grid">
+      <div class="field">
+        <label>Target engine</label>
+        <select id="ag-engine">
+          <option value="llama">llama.cpp</option>
+          <option value="avalon">Avalon</option>
+          <option value="strata">Strata</option>
+          <option value="maya">Project Maya</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Optimization goal</label>
+        <select id="ag-goal">
+          <option value="fastest">Fastest (max gen tok/s)</option>
+          <option value="low_latency">Lowest latency (min TTFT / prefill)</option>
+          <option value="max_context">Longest stable context</option>
+          <option value="balanced" selected>Balanced</option>
+          <option value="low_vram">Low VRAM / cool</option>
+          <option value="multi_user">Multi-user / parallel slots</option>
+        </select>
+      </div>
+      <div class="field" id="ag-model-wrap">
+        <label>Model / profile</label>
+        <select id="ag-model"><option value="">(auto-select active / pinned)</option></select>
+      </div>
+      <div class="field">
+        <label>Min context constraint (optional)</label>
+        <input id="ag-minctx" type="number" min="0" step="4096" placeholder="e.g. 32768">
+      </div>
+      <div class="field">
+        <label>Extra VRAM headroom MB (optional)</label>
+        <input id="ag-headroom" type="number" min="0" step="512" placeholder="e.g. 4096">
+      </div>
+      <div class="field">
+        <label>Max auto-tune trials</label>
+        <input id="ag-trials" type="number" min="1" max="12" value="5">
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label>Custom preference / constraint (natural language — works deterministically + with optional LLM)</label>
+        <input id="ag-prompt" type="text" placeholder="e.g. longest context with at least 64k tokens and leave 4 GB VRAM free">
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
+      <button class="btn primary" id="ag-advise">Dry-Run Advise</button>
+      <button class="btn acc2" id="ag-tune-start">Start Active Auto-Tune</button>
+      <button class="btn" id="ag-diagnose">Diagnose Engine Failure</button>
+      <button class="btn" id="ag-cp-now">Create Checkpoint</button>
+    </div>
+  </div>
+
+  <!-- Agent LLM Provider (Hermes-style presets + Custom OpenAI-compatible + Always-On Model Polling) -->
+  <div class="card">
+    <div class="hd">
+      <h2>Agent LLM Provider</h2>
+      <div class="meta">
+        <span class="tag mut" id="ag-prov-models-chip">models: —</span>
+        <button class="btn xs" id="ag-prov-poll">Poll Models</button>
+        <button class="btn xs" id="ag-prov-test">Test Connection</button>
+        <button class="btn primary xs" id="ag-prov-save">Save Provider</button>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 10px">Choose any common provider (OpenAI, Anthropic, OpenRouter, Gemini, DeepSeek, xAI, Groq, Together, Fireworks, Mistral, Moonshot/Kimi, Z.ai, Nous/Hermes, Ollama, LM Studio, vLLM) or a custom OpenAI-compatible URL. Models are polled automatically.</p>
+    <div class="form-grid">
+      <div class="field">
+        <label>Provider</label>
+        <select id="ag-prov-select"></select>
+      </div>
+      <div class="field">
+        <label>Base URL (editable for custom providers)</label>
+        <input id="ag-prov-url" type="text" placeholder="https://api.example.com/v1">
+      </div>
+      <div class="field">
+        <label>API Key <span id="ag-prov-key-status"></span></label>
+        <input id="ag-prov-key" type="password" placeholder="(leave blank to keep existing; type 'clear' to remove)">
+      </div>
+      <div class="field">
+        <label>Model (auto-polled or type custom ID)</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <input id="ag-prov-model" type="text" list="ag-prov-models-dl" placeholder="select or type model id" style="flex:1 1 9rem;min-width:0">
+          <select id="ag-prov-model-pick" aria-label="Polled models" style="flex:1 1 9rem;min-width:0"><option value="">— polled models —</option></select>
+        </div>
+        <datalist id="ag-prov-models-dl"></datalist>
+      </div>
+      <div class="field">
+        <label>Custom Headers JSON (optional)</label>
+        <input id="ag-prov-headers" type="text" placeholder='e.g. {"HTTP-Referer":"https://localhost"}'>
+      </div>
+      <div class="field" style="justify-content:center">
+        <label class="switch"><input type="checkbox" id="ag-prov-fallback" checked><span class="track"></span><span class="hint">Fall back to active local engine when external LLM is unset</span></label>
+      </div>
+    </div>
+    <div id="ag-prov-msg" class="hint" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card hide" id="ag-result-card">
+    <div class="hd">
+      <h2 id="ag-result-title">Recommendation</h2>
+      <div class="meta">
+        <button class="btn primary sm hide" id="ag-apply-btn">Checkpoint, Apply &amp; Launch</button>
+        <button class="btn sm hide" id="ag-save-preset-btn">Save as Preset</button>
+      </div>
+    </div>
+    <div id="ag-result-moe" class="kvs" style="margin-bottom:8px"></div>
+    <div id="ag-result-notes" style="margin-bottom:10px;font-size:12.5px;line-height:1.5"></div>
+    <pre class="cmdbox" id="ag-result-cfg" style="white-space:pre-wrap;max-height:240px;overflow:auto"></pre>
+  </div>
+
+  <div class="card hide" id="ag-tune-card">
+    <div class="hd">
+      <h2>Active Auto-Tune Session</h2>
+      <div class="meta">
+        <span class="tag acc" id="ag-tune-state">running</span>
+        <button class="btn danger sm" id="ag-tune-stop">Stop</button>
+        <button class="btn danger sm" id="ag-tune-rollback">Stop &amp; Rollback</button>
+      </div>
+    </div>
+    <div id="ag-tune-trials" style="margin-bottom:10px"></div>
+    <pre class="log" id="ag-tune-log" style="max-height:200px"></pre>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="hd">
+        <h2>Safety Checkpoints</h2>
+        <button class="btn xs" id="ag-cp-refresh">Refresh</button>
+      </div>
+      <div id="ag-checkpoints"><span class="hint">No checkpoints yet.</span></div>
+    </div>
+    <div class="card">
+      <div class="hd">
+        <h2>Reusable Presets</h2>
+        <button class="btn xs" id="ag-pre-refresh">Refresh</button>
+      </div>
+      <div id="ag-presets"><span class="hint">Loading presets…</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="hd">
+      <h2>Persistent Memory &amp; VRAM Calibration</h2>
+      <div class="meta">
+        <button class="btn xs" id="ag-mem-refresh">Refresh</button>
+        <button class="btn xs danger" id="ag-mem-clear">Clear Memory</button>
+      </div>
+    </div>
+    <div id="ag-memory"><span class="hint">No empirical trials recorded yet.</span></div>
+  </div>
+
+  <!-- Phase 2: Workload Router & Speculative Decoding -->
+  <div class="grid">
+    <div class="card">
+      <div class="hd"><h2>Workload Router &amp; Coding-Agent Sync</h2></div>
+      <p class="hint" style="margin:0 0 10px">Pick a workload — the agent selects the best local model + engine + config (MoE-aware &amp; memory-backed) and can sync coding agents automatically.</p>
+      <div class="form-grid">
+        <div class="field">
+          <label>Workload / Task</label>
+          <select id="ag-route-task">
+            <option value="coding">Coding Agent (≥32k ctx, fast)</option>
+            <option value="long_doc">Long-Doc Analysis (max context)</option>
+            <option value="fast_chat">Fast Chat (low latency / TTFT)</option>
+            <option value="vision">Vision (mmproj)</option>
+            <option value="reasoning">Deep Reasoning / Large MoE</option>
+          </select>
+        </div>
+        <div class="field" style="justify-content:center">
+          <label class="switch"><input type="checkbox" id="ag-route-sync" checked><span class="track"></span><span class="hint">Auto-sync coding agents (omp, claude-code, codex, aider…)</span></label>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button class="btn" id="ag-route-preview">Preview Selection</button>
+        <button class="btn primary" id="ag-route-apply">Launch &amp; Sync</button>
+      </div>
+      <div id="ag-route-out" style="margin-top:10px;font-size:12.5px"></div>
+    </div>
+
+    <div class="card">
+      <div class="hd"><h2>Speculative Decoding Auto-Pairing</h2></div>
+      <p class="hint" style="margin:0 0 10px">Benchmarks baseline (no draft) vs candidate draft/MTP models in your library and disables speculation automatically if overhead hurts net tok/s.</p>
+      <div class="field">
+        <label>Target model (llama.cpp)</label>
+        <select id="ag-spec-model"><option value="">(auto-select active / pinned)</option></select>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button class="btn acc2" id="ag-spec-run">Auto-Pair &amp; Benchmark Drafts</button>
+      </div>
+      <div id="ag-spec-out" style="margin-top:10px;font-size:12.5px"></div>
+    </div>
+  </div>
+
+  <!-- Phase 2: Graduated Thermal & Shared-GPU Guard -->
+  <div class="card">
+    <div class="hd">
+      <h2>Graduated Thermal &amp; Shared-GPU Guard</h2>
+      <div class="meta">
+        <span class="tag mut" id="tg-state-chip">normal</span>
+        <button class="btn xs" id="tg-eval-now">Evaluate Now</button>
+      </div>
+    </div>
+    <p class="hint" id="tg-hw-hint" style="margin:0 0 10px">Ladder: (1) Ramp GPU fans to 100% &amp; throttle power cap → (2) Checkpoint &amp; downshift to low-VRAM profile → (3) Emergency killswitch. Auto-restores fans &amp; power once cool.</p>
+    <div class="form-grid">
+      <div class="field"><label>Warn / Fan+Power (°C)</label><input id="tg-warn" type="number" value="80"></div>
+      <div class="field"><label>Downshift (°C)</label><input id="tg-throttle" type="number" value="88"></div>
+      <div class="field"><label>Killswitch (°C)</label><input id="tg-kill" type="number" value="95"></div>
+      <div class="field"><label>Cool / Auto-Restore (°C)</label><input id="tg-cool" type="number" value="70"></div>
+      <div class="field"><label>Power Throttle (%)</label><input id="tg-pwrpct" type="number" value="15" min="5" max="40"></div>
+      <div class="field"><label>VRAM Pressure (%)</label><input id="tg-vrampct" type="number" value="92" min="60" max="99"></div>
+    </div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;margin:10px 0;align-items:center">
+      <label class="switch"><input type="checkbox" id="tg-enabled"><span class="track"></span><span class="hint">Enable background watchdog</span></label>
+      <label class="switch"><input type="checkbox" id="tg-autoact"><span class="track"></span><span class="hint">Auto-execute ladder actions</span></label>
+      <button class="btn primary sm" id="tg-save">Save Guard Policy</button>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+      <button class="btn xs" data-tg-act="max_fans">Max Fans</button>
+      <button class="btn xs" data-tg-act="throttle_power">Throttle Power</button>
+      <button class="btn xs" data-tg-act="restore_hw">Restore Auto Fan/Power</button>
+      <button class="btn xs" data-tg-act="downshift">Downshift Profile</button>
+      <button class="btn xs danger" data-tg-act="killswitch">Emergency Killswitch</button>
+    </div>
+    <div id="tg-events" class="hint"></div>
+  </div>
+
+  <!-- Phase 2: Hardware-Aware HF Model / Quant Recommender -->
+  <div class="card">
+    <div class="hd"><h2>Hardware-Aware Hugging Face Recommender</h2></div>
+    <p class="hint" style="margin:0 0 10px">Searches Hugging Face GGUF repos and scores quants against your real VRAM + RAM with MoE-aware hybrid placement (pairs matching mmproj/draft files automatically).</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <input id="ag-hf-q" type="text" placeholder="e.g. Qwen3-Coder, DeepSeek, Llama-3.3, Gemma-3…" style="flex:1;min-width:220px">
+      <select id="ag-hf-goal">
+        <option value="balanced">Balanced</option>
+        <option value="fastest">Fastest (Full GPU)</option>
+        <option value="max_context">Max Context</option>
+        <option value="low_vram">Low VRAM</option>
+      </select>
+      <button class="btn primary" id="ag-hf-go">Recommend Quants</button>
+    </div>
+    <div id="ag-hf-out" style="margin-top:10px"></div>
+  </div>
+</section>
+
+<!-- ==================== VITALS ==================== -->
+<section id="t-vitals" class="hide">
+  <div class="hd" style="margin-bottom:10px"><h2>System vitals</h2>
+    <div class="meta"><span class="tag mut" id="vupdatetime">ready</span><button class="btn sm" id="vrefresh">Refresh</button></div></div>
+  <div id="vitals" class="grid"></div>
+</section>
+
+<!-- ==================== CHAT ==================== -->
+<section id="t-chat" class="hide">
+  <div class="two">
+    <div class="card side">
+      <div class="hd"><h2>Chats</h2><button class="btn sm primary" id="newchat">+ New</button></div>
+      <div class="search" style="margin-bottom:8px">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="csearch" type="search" placeholder="Search conversations…" aria-label="Search conversations">
+      </div>
+      <div id="chatlist" class="clist"></div>
+    </div>
+    <div class="card main">
+      <div class="hd">
+        <h2 id="chattitle">Conversation</h2>
+        <div class="meta">
+          <span class="tag" id="chatmodel">no model</span>
+          <select id="chatremote" class="hide" aria-label="Chat target" title="Chat with the local engine or a remote host" style="max-width:180px"></select>
+          <button class="btn xs" id="sysbtn" title="System prompt &amp; sampling parameters">Prompt &amp; Sampling</button>
+          <button class="btn xs" id="chatexportmd" title="Export chat as Markdown">Export MD</button>
+          <button class="btn xs" id="chatexportjson" title="Export chat as JSON">JSON</button>
+        </div>
+      </div>
+      <div id="sysbox" class="card sub hide">
+        <div class="field" style="margin-bottom:10px">
+          <label>System Prompt <button type="button" class="btn xs" id="sp-reset">Reset defaults</button></label>
+          <textarea id="sysprompt" rows="2" style="width:100%"></textarea>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Temperature <span id="sp-temp-v">0.70</span></label>
+            <input id="sp-temp" type="range" min="0" max="2" step="0.05" value="0.7"></div>
+          <div class="field"><label>Top P <span id="sp-topp-v">0.95</span></label>
+            <input id="sp-topp" type="range" min="0.05" max="1" step="0.05" value="0.95"></div>
+          <div class="field"><label>Min P <span id="sp-minp-v">0.05</span></label>
+            <input id="sp-minp" type="range" min="0" max="0.5" step="0.01" value="0.05"></div>
+          <div class="field"><label>Repeat Penalty <span id="sp-rep-v">1.05</span></label>
+            <input id="sp-rep" type="range" min="1" max="1.5" step="0.01" value="1.05"></div>
+          <div class="field"><label>Max Tokens <span id="sp-max-v">default</span></label>
+            <input id="sp-max" type="number" placeholder="0 = unlimited" min="0" max="65536" step="128" value="0"></div>
+        </div>
+      </div>
+      <div id="chat" class="thread"></div>
+      <div class="composer">
+        <textarea id="prompt" rows="1" placeholder="Message… Enter to send, Shift+Enter for a new line" aria-label="Message"></textarea>
+        <button class="btn danger" id="stopbtn" style="display:none">Stop</button>
+        <button class="btn primary" id="sendbtn">Send</button>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:7px 2px 0">
+        <span class="hint" id="chatnote"></span>
+        <span class="hint mono" id="chatcount"></span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== HF PULL ==================== -->
+<section id="t-hf" class="hide">
+  <div class="hf-shell">
+    <div>
+      <div class="card">
+        <div class="hd"><h2>Search Hugging Face GGUF</h2><span class="tag mut" id="hfinfo"></span></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <input id="hfq" type="search" placeholder="Search GGUF repositories (e.g. Qwen3, Llama-3.3, Gemma-3)… press Enter" aria-label="Search Hugging Face"></div>
+          <button class="btn primary" id="hfsearch">Search</button>
+        </div>
+        <div id="hfresults" style="margin-top:12px"></div>
+      </div>
+      <div class="card hide" id="hffilesbox">
+        <div class="hd"><h2 id="hfrepo"></h2><div class="meta"><span class="tag mut" id="hftotal"></span>
+          <button class="btn sm" id="hfnone">Clear</button></div></div>
+        <div id="hffiles"></div>
+        <button class="btn primary" id="hfpull" style="margin-top:12px">Pull selected (resumable)</button>
+      </div>
+    </div>
+    <aside class="card rail-sticky" aria-label="Downloads queue">
+      <div class="hd"><h2>Downloads queue</h2><span class="tag mut" id="dlinfo"></span></div>
+      <div id="downloads"><span class="hint">No downloads queued. Partial <code>.part</code> files automatically resume where they left off.</span></div>
+    </aside>
+  </div>
+</section>
+
+<!-- ==================== SETTINGS ==================== -->
+<section id="t-settings" class="hide">
+  <div class="card" style="margin-bottom:16px">
+    <div class="hd"><h2>Engine setup</h2><span class="tag mut" id="setupjobchip">idle</span></div>
+    <p class="hint" style="margin:0 0 12px">One-click installs pull official upstream artifacts (llama.cpp GitHub releases, the official Strata installer). Avalon builds from your local source tree. Each action asks for confirmation and streams its log below.</p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+      <div class="setup-card">
+        <div class="field">
+          <label>llama.cpp <span id="setup-llama-chip" class="tag mut">checking…</span></label>
+          <div class="kvs" id="setup-llama-detail" style="margin-top:4px"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="setup-llama-variant" style="width:136px">
+            <option value="auto">auto backend</option>
+            <option value="cpu">cpu only</option>
+            <option value="vulkan">vulkan</option>
+            <option value="cuda">cuda</option>
+          </select>
+          <button class="btn primary sm" id="setup-llama-btn">Install latest</button>
+        </div>
+      </div>
+      <div class="setup-card">
+        <div class="field">
+          <label>Strata <span id="setup-strata-chip" class="tag mut">checking…</span></label>
+          <div class="kvs" id="setup-strata-detail" style="margin-top:4px"></div>
+        </div>
+        <div><button class="btn primary sm" id="setup-strata-btn">Install (official installer)</button></div>
+      </div>
+      <div class="setup-card">
+        <div class="field">
+          <label>Avalon <span id="setup-avalon-chip" class="tag mut">checking…</span></label>
+          <div class="kvs" id="setup-avalon-detail" style="margin-top:4px"></div>
+        </div>
+        <div><button class="btn sm" id="setup-avalon-btn">Build from source</button></div>
+      </div>
+    </div>
+    <pre class="log hide" id="setuplog" style="max-height:220px;margin-top:12px"></pre>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Panel &amp; Runtime Settings</h2><span class="tag mut" id="set-caps-badge"></span></div>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+      <div class="field" style="grid-column:1 / -1">
+        <label>Model directories (one absolute path per line; first existing dir receives Downloads) <span id="set-disks"></span></label>
+        <textarea id="set-dirs" rows="3"></textarea>
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label>llama-server binary path <span id="set-bin-ver"></span></label>
+        <input id="set-bin" type="text" placeholder="e.g. /usr/local/bin/llama-server">
+        <div class="kvs" id="set-bin-flags" style="margin-top:4px"></div>
+      </div>
+      <div class="field">
+        <label>Default Context Window (tokens)</label>
+        <input id="set-ctx" type="number" min="512" max="262144" step="512">
+      </div>
+      <div class="field">
+        <label>Default Server Port</label>
+        <input id="set-port" type="number" min="1024" max="65535">
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label>Model server bind host (llama.cpp, Avalon, Strata)</label>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:2px">
+          <label class="host-toggle" id="sethostwrap">
+            <input type="checkbox" switch id="set-modelhost">
+            <span>Host model servers on 0.0.0.0</span>
+          </label>
+          <span class="hint" id="set-modelhost-hint">Binds 127.0.0.1 (this machine only)</span>
+        </div>
+      </div>
+      <div class="field">
+        <label>Auto-unload when idle (minutes, 0 = disabled)</label>
+        <input id="set-idle" type="number" min="0" max="1440">
+      </div>
+      <div class="field">
+        <label>VRAM safety reserve (MB kept free for display/OS)</label>
+        <input id="set-reserve" type="number" min="0" max="16384" step="128">
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label>Hugging Face Token (optional, for gated repos or higher rate limits) <span id="set-hf-status"></span></label>
+        <input id="set-hftok" type="password" placeholder="hf_… (leave blank to keep existing)">
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label>Strata CLI path (optional; blank = auto-detect: $STRATA_BIN, PATH, ~/.strata/bin, /usr/local/bin, app bundle) <span id="set-strata-status"></span></label>
+        <input id="set-stratabin" type="text" placeholder="blank = auto-detect">
+      </div>
+      <div class="field">
+        <label>Strata model alias (advertised to coding agents)</label>
+        <input id="set-strataalias" type="text" placeholder="blank = use last launched model name">
+      </div>
+      <div class="field">
+        <label>Strata API key override (only if you manage the key yourself) <span id="set-stratakey-status"></span></label>
+        <input id="set-stratakey" type="password" placeholder="(leave blank to keep existing)">
+      </div>
+      <div class="field" style="grid-column:1 / -1;border-top:1px solid var(--bd);padding-top:10px;margin-top:4px">
+        <label style="font-weight:650">Optimization Agent · Optional OpenAI-Compatible LLM</label>
+        <span class="hint">Leave blank to run purely deterministically (or fall back to the active local model for dry-run advice).</span>
+      </div>
+      <div class="field">
+        <label>Agent LLM Base URL</label>
+        <input id="set-agenturl" type="text" placeholder="e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1">
+      </div>
+      <div class="field">
+        <label>Agent LLM Model</label>
+        <input id="set-agentmodel" type="text" placeholder="e.g. gpt-4o-mini, claude-3-5-sonnet, qwen3-14b">
+      </div>
+      <div class="field">
+        <label>Agent LLM API Key <span id="set-agentkey-status"></span></label>
+        <input id="set-agentkey" type="password" placeholder="(leave blank to keep existing; type 'clear' to remove)">
+      </div>
+      <div class="field" style="justify-content:center">
+        <label class="switch"><input type="checkbox" id="set-agentfallback" checked><span class="track"></span><span class="hint">Fall back to active local engine when external LLM is unset</span></label>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+      <button class="btn" id="set-reload">Reload</button>
+      <button class="btn primary" id="set-save">Save settings</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Panel process</h2><span class="tag mut" id="panel-proc-chip">—</span></div>
+    <div class="hint" style="margin-bottom:10px">Restart re-execs the panel in place. Running llama-server, Avalon, and Strata processes keep serving, and this tab reconnects on its own.</div>
+    <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+      <span class="hint mono" id="panel-proc-detail"></span>
+      <button class="btn danger" id="panelrestart">Restart panel</button>
+    </div>
+  </div>
+</section>
+<!-- ==================== feature:proxy (Requests tab) ==================== -->
+<section id="t-requests" class="hide">
+  <style>
+  #t-requests .rq-url { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+  #t-requests .rq-url code { font-family: var(--font-mono); padding: 0.25rem 0.5rem; border: 1px solid var(--outline-variant); border-radius: var(--r-md); background: var(--surface-lowest); }
+  #t-requests .rq-filters { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.75rem; }
+  #t-requests .rq-filters select, #t-requests .rq-filters input[type="text"] { width: auto; min-width: 8rem; }
+  #t-requests table.tbl td { white-space: nowrap; padding: 0.4375rem 0.625rem; }
+  #t-requests table.tbl tbody tr { cursor: pointer; }
+  #t-requests .rq-slots { display: flex; gap: 0.25rem; flex-wrap: wrap; margin: 0.375rem 0; }
+  #t-requests .rq-slot { min-width: 1.75rem; padding: 0.125rem 0.375rem; border-radius: 0.375rem; border: 1px solid var(--outline-variant); font-family: var(--font-mono); font-size: 0.75rem; text-align: center; }
+  #t-requests .rq-slot.busy { background: var(--primary-container, #2a3b6b); border-color: transparent; }
+  #rq-dlg pre { max-height: 32vh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  </style>
+  <div class="card">
+    <div class="hd"><h2>Stable /v1 proxy</h2>
+      <div class="meta"><span class="tag mut" id="rq-chip">checking…</span><span class="tag mut hide" id="rq-route"></span></div></div>
+    <p class="hint" style="margin:0 0 10px">Point clients here once. The proxy routes each request to the live engine (or the one its <code>model</code> names), adds the engine key, and holds requests while an engine is loading.</p>
+    <div class="rq-url" style="margin-bottom:10px">
+      <span class="hint">OpenAI base URL</span><code id="rq-baseurl">—</code><button class="btn xs" id="rq-copyurl">Copy</button>
+      <span class="hint">Anthropic base URL</span><code id="rq-anthurl">—</code><button class="btn xs" id="rq-copyanth">Copy</button>
+    </div>
+    <p class="hint hide" id="rq-err" style="color:var(--warn,#c80);margin:0 0 10px"></p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
+      <div class="field"><label>Enabled</label><label class="switch"><input type="checkbox" id="rq-enabled"><span class="track"></span><span class="hint">Listen on the proxy port</span></label></div>
+      <div class="field"><label>Port</label><input id="rq-port" type="number" min="1024" max="65535" placeholder="8800"></div>
+      <div class="field"><label>Bind address</label><input id="rq-bind" type="text" placeholder="empty = this machine only (127.0.0.1)" title="Empty = this machine only (127.0.0.1). Set 0.0.0.0 to allow LAN/tailnet clients, and set a Client key."><span class="hint">Empty = this machine only (127.0.0.1). Set 0.0.0.0 to allow LAN/tailnet clients, and set a Client key.</span></div>
+      <div class="field"><label>Queue timeout (s)</label><input id="rq-qto" type="number" min="0" max="3600" placeholder="120"></div>
+      <div class="field"><label>Client key (optional)</label><input id="rq-key" type="text" autocomplete="off" spellcheck="false" placeholder="none: no key required"></div>
+      <div class="field"><label>Body capture</label><label class="switch"><input type="checkbox" id="rq-capture"><span class="track"></span><span class="hint">Keep request/response bodies (64KB each, memory only)</span></label></div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px">
+      <button class="btn" id="rq-copykey">Copy key</button>
+      <button class="btn" id="rq-genkey">Generate key</button>
+      <button class="btn primary" id="rq-save">Save &amp; restart proxy</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Queue</h2><div class="meta"><span class="tag mut" id="rq-qchip">—</span></div></div>
+    <div class="grid4" id="rq-queue"><div class="empty">No engine is running.</div></div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Requests</h2>
+      <div class="meta"><span class="tag mut" id="rq-count">0</span>
+        <label class="switch"><input type="checkbox" id="rq-live" checked><span class="track"></span><span class="hint">Live</span></label>
+        <button class="btn sm danger" id="rq-clear">Clear</button></div></div>
+    <div class="rq-filters">
+      <select id="rq-f-engine" aria-label="Engine filter"><option value="">all engines</option></select>
+      <select id="rq-f-status" aria-label="Status filter"><option value="">all statuses</option><option value="ok">ok</option><option value="error">errors</option></select>
+      <input id="rq-f-q" type="text" placeholder="search model, route, client, error" aria-label="Search requests">
+      <select id="rq-f-limit" aria-label="Rows"><option>50</option><option selected>100</option><option>250</option><option>500</option></select>
+    </div>
+    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Time</th><th>Route</th><th>Model</th><th>Engine</th><th>Status</th><th>Prompt</th><th>Cached</th><th>Out</th><th>TTFT</th><th>Prefill t/s</th><th>Decode t/s</th><th>Draft acc</th><th>Duration</th></tr></thead>
+      <tbody id="rq-rows"><tr><td colspan="13" class="hint">No requests yet.</td></tr></tbody></table></div>
+  </div>
+  <dialog id="rq-dlg" closedby="any" style="max-width:min(820px,96vw)">
+    <div class="dlg-hd"><h2 id="rq-dlg-title">Request</h2>
+      <button class="icon" data-close="rq-dlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+    <div class="dlg-bd" id="rq-dlg-body"></div>
+    <div class="dlg-ft"><button type="button" class="btn" data-close="rq-dlg">Close</button></div>
+  </dialog>
+</section>
+<!-- ==================== end feature:proxy ==================== -->
+
+<!-- ==================== feature:remote ==================== -->
+<section id="t-remote" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Remote engines</h2>
+      <div class="meta"><span class="hint" id="rm-sum"></span><button class="btn sm primary" id="rm-add">+ Add host</button></div></div>
+    <p class="hint" style="margin:0 0 12px">llama-server instances on other machines (for example over the tailnet). Polled every few seconds:
+      <code>/health</code>, <code>/props</code>, <code>/slots</code>, <code>/metrics</code> (needs <code>--metrics</code> on the remote) and <code>/v1/models</code>.
+      Healthy hosts can be chatted with, benchmarked, and are offered to the <code>/v1</code> proxy.</p>
+    <div id="rm-list" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem"></div>
+  </div>
+  <div class="card hide" id="rm-logcard">
+    <div class="hd"><h2 id="rm-logtitle">Remote log</h2>
+      <div class="meta"><button class="btn sm" id="rm-logref">Refresh</button><button class="btn sm" id="rm-logclose">Close</button></div></div>
+    <pre class="log" id="rm-log" style="max-height:340px"></pre>
+  </div>
+  <dialog id="rmdlg" closedby="closerequest" style="max-width:min(580px,95vw)">
+    <div class="dlg-hd">
+      <h2 id="rm-dlgtitle">Add remote host</h2>
+      <button class="icon" data-close="rmdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+    <form id="rm-form">
+      <div class="dlg-bd">
+        <div class="form-grid">
+          <div class="field"><label for="rm-name">Name</label><input id="rm-name" type="text" maxlength="64" placeholder="e.g. Acer laptop"></div>
+          <div class="field"><label for="rm-url">Base URL</label><input id="rm-url" type="url" required placeholder="e.g. http://192.168.1.50:8080"></div>
+          <div class="field"><label for="rm-key">API key (optional)</label><input id="rm-key" type="password" autocomplete="off" placeholder="--api-key of the remote server"></div>
+          <div class="field"><label for="rm-prio">Proxy priority</label><input id="rm-prio" type="number" step="1" value="0"><span class="hint">Only used when no local engine is ready; higher wins.</span></div>
+          <div class="field" style="grid-column:1 / -1"><label class="switch"><input type="checkbox" id="rm-enabled" checked><span class="track"></span><span class="hint">Enabled (polled, offered to chat and the proxy)</span></label></div>
+        </div>
+        <details style="margin-top:10px"><summary>SSH control (optional)</summary>
+          <p class="hint">Runs <code>ssh -o BatchMode=yes user@host systemctl --user start|stop|restart &lt;unit&gt;</code> and <code>journalctl --user -u &lt;unit&gt;</code>. Needs key-based ssh from the panel host; nothing is installed remotely.</p>
+          <div class="form-grid">
+            <div class="field"><label for="rm-sshhost">SSH host</label><input id="rm-sshhost" type="text" placeholder="e.g. 192.168.1.50"></div>
+            <div class="field"><label for="rm-sshuser">SSH user</label><input id="rm-sshuser" type="text" placeholder="e.g. jane"></div>
+            <div class="field"><label for="rm-sshunit">systemd --user unit</label><input id="rm-sshunit" type="text" placeholder="e.g. llama-server.service"></div>
+          </div>
+        </details>
+        <details style="margin-top:10px"><summary>RPC offload endpoint (experimental)</summary>
+          <p class="hint">A ggml <code>rpc-server</code> on this host (<code>host:port</code>). When set, the llama.cpp launch dialog offers <code>--rpc</code>. Usually slower than local over a LAN; off unless you tick it at launch.</p>
+          <div class="field"><label for="rm-rpc">RPC endpoint (host:port)</label><input id="rm-rpc" type="text" placeholder="e.g. 192.168.1.50:50052"></div>
+        </details>
+        <div id="rm-testres" class="hint" style="margin-top:10px"></div>
+      </div>
+      <div class="dlg-ft">
+        <button type="button" class="btn" id="rm-test">Test connection</button>
+        <button type="button" class="btn" data-close="rmdlg">Cancel</button>
+        <button type="submit" class="btn primary" id="rm-save">Save</button>
+      </div>
+    </form>
+  </dialog>
+</section>
+<!-- ==================== end feature:remote ==================== -->
+</main>
+
+<!-- ==================== AGENT CHAT SIDEBAR ==================== -->
+<aside id="agentdrawer" class="agent-drawer" aria-label="Optimization Agent Chat">
+  <div class="agent-drawer-hd">
+    <h2>Agent</h2>
+    <div style="display:flex;gap:6px;align-items:center">
+      <button type="button" class="btn xs" id="ag-menu-toggle" aria-expanded="false" aria-controls="ag-menu-panel">Actions Menu</button>
+      <button type="button" class="btn xs" id="ag-sb-clear" title="Clear chat">Clear</button>
+      <span class="tag mut" id="ag-sb-llm" title="No LLM configured: answers come from built-in rules and docs">rules only</span>
+      <button class="icon" id="ag-sb-close" aria-label="Close sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+  </div>
+  <div id="ag-menu-panel" class="ag-menu-panel" hidden>
+    <div class="ag-menu-bar">
+      <label for="ag-menu-filter" class="sr-only">Filter agent actions</label>
+      <input id="ag-menu-filter" type="search" placeholder="Filter actions (quant, pull, tune, stop, bench, sync)…">
+      <button type="button" class="btn xs ag-menu-toggle-all" id="ag-menu-expand-all" aria-expanded="false">
+        <span class="expand">Expand all</span>
+        <span class="collapse">Collapse all</span>
+      </button>
+    </div>
+    <div id="ag-menu-acc" class="ag-menu-acc" aria-label="Agent action categories"></div>
+  </div>
+  <div class="agent-drawer-bd" id="ag-sb-msgs">
+    <div class="agent-msg bot">Pick any workflow from <b>Actions Menu</b> above (quant calculator &amp; downloads, engine optimization, auto-tune, benchmarks, diagnostics, thermal guard, coding-agent sync) or type freely below.</div>
+  </div>
+  <div class="agent-drawer-ft">
+    <form id="ag-tpl-form" class="ag-tpl-form" hidden>
+      <div class="ag-tpl-hd">
+        <span class="ag-tpl-title" id="ag-tpl-title">Action Template</span>
+        <button type="button" class="btn xs" id="ag-tpl-cancel">Cancel</button>
+      </div>
+      <div class="hint" id="ag-tpl-desc"></div>
+      <div class="ag-tpl-fields" id="ag-tpl-fields"></div>
+      <div class="ag-tpl-btns">
+        <button type="button" class="btn xs" id="ag-tpl-insert">Insert as Prompt</button>
+        <button type="submit" class="btn xs primary" id="ag-tpl-run">Run Action</button>
+      </div>
+    </form>
+    <div class="agent-chips">
+      <button type="button" class="btn xs primary" data-ag-tpl="hf_quant_empty_gpu">Calc &amp; Pull Quant (Empty GPU)</button>
+      <button type="button" class="btn xs" data-ag-tpl="optimize_engine">Optimize Engine</button>
+      <button type="button" class="btn xs" data-ag-tpl="system_status">System Status</button>
+      <button type="button" class="btn xs" data-ag-tpl="diagnose_engine">Diagnose Crash</button>
+      <button type="button" class="btn xs" data-ag-tpl="stop_all_engines">Free GPU</button>
+    </div>
+    <form id="ag-sb-form" style="display:flex;gap:6px">
+      <label for="ag-sb-in" class="sr-only">Message the agent</label>
+      <input id="ag-sb-in" type="text" placeholder="Ask anything or pick an action template…" style="flex:1">
+      <button type="submit" class="btn primary sm" id="ag-sb-send">Send</button>
+    </form>
+  </div>
+</aside>
+
+<!-- ==================== MODALS (<dialog>) ==================== -->
+<dialog id="launchdlg" closedby="closerequest">
+  <div class="dlg-hd">
+    <div>
+      <div class="dlg-eyebrow">Tune &amp; Launch</div>
+      <h2 id="ld-title">Tune &amp; Launch Model</h2>
+    </div>
+    <button class="icon" data-close="launchdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+  <div class="dlg-bd">
+    <div class="card sub" style="margin-bottom:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <span style="font-weight:650;font-size:12.5px">Auto-Config Optimizer</span>
+        <div class="segs" id="ld-opt-btns">
+          <button type="button" data-opt="balanced">Balanced</button>
+          <button type="button" data-opt="speed">Max Speed</button>
+          <button type="button" data-opt="max_ctx">Max Context</button>
+          <button type="button" data-opt="low_vram">Low VRAM</button>
+        </div>
+      </div>
+      <div id="ld-opt-notes" class="kvs"></div>
+    </div>
+
+    <div class="card sub" style="margin-bottom:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="font-weight:650;font-size:12.5px" id="ld-fit-label">VRAM / Memory Fit</span>
+        <span class="tag" id="ld-fit-badge">calculating…</span>
+      </div>
+      <div class="meter" id="ld-fit-meter" style="height:9px;margin:8px 0 6px"></div>
+      <div class="kvs" id="ld-fit-breakdown"></div>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label>Base Preset</label>
+        <select id="ld-preset">
+          <option value="auto">auto preset</option>
+          <option value="dense-gpu">dense · full offload</option>
+          <option value="moe-split">MoE · split experts</option>
+          <option value="vision">vision + mmproj</option>
+          <option value="igpu-full">iGPU full (780M)</option>
+          <option value="igpu-vision">iGPU vision (780M)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Context Window (-c) <span id="ld-ctx-val">16384</span></label>
+        <input id="ld-ctx" type="range" min="2048" max="131072" step="2048" value="16384">
+        <div class="kvs" style="margin-top:2px">
+          <button type="button" class="btn xs" data-ctx="4096">4k</button>
+          <button type="button" class="btn xs" data-ctx="8192">8k</button>
+          <button type="button" class="btn xs" data-ctx="16384">16k</button>
+          <button type="button" class="btn xs" data-ctx="32768">32k</button>
+          <button type="button" class="btn xs" data-ctx="65536">65k</button>
+          <button type="button" class="btn xs" data-ctx="131072">131k</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>GPU Layers (-ngl) <span id="ld-ngl-val">99</span></label>
+        <input id="ld-ngl" type="range" min="0" max="99" step="1" value="99">
+      </div>
+      <div class="field">
+        <label>CPU Threads (-t, 0 = auto)</label>
+        <input id="ld-threads" type="number" min="0" max="128" value="0">
+      </div>
+      <div class="field">
+        <label>Flash Attention (-fa)</label>
+        <select id="ld-fa">
+          <option value="auto">auto (recommended)</option>
+          <option value="on">on</option>
+          <option value="off">off</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>KV Cache K / V (-ctk / -ctv)</label>
+        <div style="display:flex;gap:6px">
+          <select id="ld-ctk" style="width:50%">
+            <option value="f16">K: f16</option><option value="bf16">K: bf16</option>
+            <option value="q8_0">K: q8_0</option><option value="q5_1">K: q5_1</option>
+            <option value="q4_0">K: q4_0</option><option value="iq4_nl">K: iq4_nl</option>
+          </select>
+          <select id="ld-ctv" style="width:50%">
+            <option value="f16">V: f16</option><option value="bf16">V: bf16</option>
+            <option value="q8_0">V: q8_0</option><option value="q5_1">V: q5_1</option>
+            <option value="q4_0">V: q4_0</option><option value="iq4_nl">V: iq4_nl</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Parallel Slots (--parallel)</label>
+        <select id="ld-parallel">
+          <option value="1">1 slot</option><option value="2">2 slots</option>
+          <option value="4">4 slots</option><option value="8">8 slots</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Batch / Ubatch (-b / -ub)</label>
+        <div style="display:flex;gap:6px">
+          <input id="ld-batch" type="number" min="128" max="8192" step="128" value="2048" style="width:50%">
+          <input id="ld-ubatch" type="number" min="64" max="4096" step="64" value="512" style="width:50%">
+        </div>
+      </div>
+      <div class="field" id="ld-ncmoe-wrap">
+        <label>MoE CPU Expert Layers (--n-cpu-moe)</label>
+        <input id="ld-ncmoe" type="number" min="0" max="128" value="0">
+      </div>
+      <div class="field" id="ld-draft-wrap">
+        <label>Speculative draft model (--model-draft)</label>
+        <input id="ld-draft" type="text" list="draftlist" placeholder="MTP / draft GGUF beside the model (blank = off)">
+        <datalist id="draftlist"></datalist>
+      </div>
+      <div class="field" id="ld-draftmax-wrap">
+        <label>Draft max / min tokens</label>
+        <div style="display:flex;gap:6px">
+          <input id="ld-draftmax" type="number" min="1" max="64" value="16" style="width:50%">
+          <input id="ld-draftmin" type="number" min="0" max="16" value="0" style="width:50%">
+        </div>
+      </div>
+      <div class="field">
+        <label>Tensor overrides (-ot, e.g. <code>*.ffn_.*_exps.=CPU</code>)</label>
+        <input id="ld-ot" type="text" placeholder="blank = preset default">
+      </div>
+      <div class="field">
+        <label>Tensor split (--tensor-split, per-device)</label>
+        <input id="ld-tsplit" type="text" placeholder="e.g. 1 1 or 0,3 (blank = off)">
+      </div>
+      <div class="field">
+        <label>Batch threads (--threads-batch)</label>
+        <input id="ld-tbatch" type="number" min="0" max="256" value="0">
+      </div>
+      <div class="field">
+        <label>Keep system prompt in cache (--keep tokens)</label>
+        <input id="ld-keep" type="number" min="0" max="65536" value="0">
+      </div>
+      <div class="field">
+        <label>Chat template (--jinja)</label>
+        <select id="ld-jinja">
+          <option value="on">on (recommended)</option>
+          <option value="off">off (legacy template)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Memory Policy</label>
+        <div style="display:flex;gap:12px;padding-top:5px">
+          <label class="switch"><input type="checkbox" id="ld-mlock"><span class="track"></span><span class="hint">mlock</span></label>
+          <label class="switch"><input type="checkbox" id="ld-nommap"><span class="track"></span><span class="hint">no-mmap</span></label>
+        </div>
+      </div>
+      <div class="field hide" id="ld-rpc-field" style="grid-column:1 / -1">
+        <label class="switch"><input type="checkbox" id="ld-rpc"><span class="track"></span><span class="hint"><b>Experimental:</b> offload layers to remote ggml rpc-server(s) <code id="ld-rpc-eps"></code> via <code>--rpc</code>. Usually slower than local over a LAN.</span></label>
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label>Extra CLI flags (appended to llama-server command)</label>
+        <input id="ld-extra" type="text" placeholder="e.g. --temp 0.6 --cache-reuse 256">
+      </div>
+    </div>
+
+    <!-- ==== feature:launch-knobs ==== -->
+    <details class="card sub" id="lk-adv" style="margin-top:12px">
+      <summary style="cursor:pointer;font-weight:650;font-size:12.5px">Advanced: speculation, reasoning, cache, misc <span class="tag mut" id="lk-count"></span></summary>
+      <div class="kvs" id="lk-notes" style="margin:8px 0"></div>
+      <div class="form-grid">
+        <div class="field"><label>Speculation type (--spec-type)</label>
+          <select id="lk-spec_type" data-lk="spec_type"><option value="">auto (draft-simple with a draft model)</option></select></div>
+        <div class="field"><label>Draft devices (-devd)</label>
+          <input id="lk-device_draft" data-lk="device_draft" type="text" placeholder="e.g. ROCm0, Vulkan1, none"></div>
+        <div class="field"><label>Draft GPU layers (-ngld)</label>
+          <input id="lk-gpu_layers_draft" data-lk="gpu_layers_draft" type="text" placeholder="auto / all / N"></div>
+        <div class="field"><label>Draft MoE CPU layers (--n-cpu-moe-draft)</label>
+          <input id="lk-n_cpu_moe_draft" data-lk="n_cpu_moe_draft" type="number" min="0" max="256" placeholder="off"></div>
+        <div class="field"><label>Draft KV K / V (-ctkd / -ctvd)</label>
+          <div style="display:flex;gap:6px">
+            <select id="lk-ctk_draft" data-lk="ctk_draft" style="width:50%"><option value="">K: default</option></select>
+            <select id="lk-ctv_draft" data-lk="ctv_draft" style="width:50%"><option value="">V: default</option></select>
+          </div></div>
+        <div class="field"><label>Reasoning (--reasoning)</label>
+          <select id="lk-reasoning" data-lk="reasoning"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning format (--reasoning-format)</label>
+          <select id="lk-reasoning_format" data-lk="reasoning_format"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning effort (--reasoning-effort)</label>
+          <select id="lk-reasoning_effort" data-lk="reasoning_effort"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning budget tokens (-1 = unlimited)</label>
+          <input id="lk-reasoning_budget" data-lk="reasoning_budget" type="number" min="-1" placeholder="default"></div>
+        <div class="field"><label>Budget-exhausted message</label>
+          <input id="lk-reasoning_budget_message" data-lk="reasoning_budget_message" type="text" placeholder="--reasoning-budget-message"></div>
+        <div class="field"><label>Built-in chat template (--chat-template)</label>
+          <select id="lk-chat_template" data-lk="chat_template"><option value="">from model metadata</option></select></div>
+        <div class="field"><label>Template file (--chat-template-file)</label>
+          <input id="lk-chat_template_file" data-lk="chat_template_file" type="text" placeholder="/path/to/template.jinja"></div>
+        <div class="field"><label>Server built-in tools (--tools, comma list or all)</label>
+          <input id="lk-tools" data-lk="tools" type="text" list="lk-toollist" placeholder="off"><datalist id="lk-toollist"></datalist></div>
+        <div class="field"><label>Cache reuse chunk (--cache-reuse)</label>
+          <input id="lk-cache_reuse" data-lk="cache_reuse" type="number" min="0" placeholder="0 = off"></div>
+        <div class="field"><label>Prompt cache RAM MiB (--cache-ram, -1 = no limit)</label>
+          <input id="lk-cache_ram" data-lk="cache_ram" type="number" min="-1" placeholder="default 8192"></div>
+        <div class="field"><label>Context checkpoints per slot (--ctx-checkpoints)</label>
+          <input id="lk-ctx_checkpoints" data-lk="ctx_checkpoints" type="number" min="0" placeholder="default 32"></div>
+        <div class="field"><label>Unified KV (--kv-unified)</label>
+          <select id="lk-kv_unified" data-lk="kv_unified"><option value="">default</option><option value="on">on</option><option value="off">off</option></select></div>
+        <div class="field"><label>Slot save path (--slot-save-path, off = disable)</label>
+          <input id="lk-slot_save_path" data-lk="slot_save_path" type="text" placeholder="default: panel slots dir"></div>
+        <div class="field"><label>Sleep when idle, seconds (--sleep-idle-seconds)</label>
+          <input id="lk-sleep_idle_seconds" data-lk="sleep_idle_seconds" type="number" min="1" placeholder="off (panel idle-unload kills instead)"></div>
+        <div class="field"><label>Fit margin MiB per device (--fit-target)</label>
+          <input id="lk-fit_target" data-lk="fit_target" type="text" placeholder="e.g. 1024 or 1024,512"></div>
+        <div class="field"><label>Fit minimum ctx (--fit-ctx)</label>
+          <input id="lk-fit_ctx" data-lk="fit_ctx" type="number" min="0" placeholder="default 4096"></div>
+        <div class="field"><label>Toggles</label>
+          <div style="display:flex;gap:12px;padding-top:5px;flex-wrap:wrap">
+            <label class="switch"><input type="checkbox" id="lk-swa_full" data-lk="swa_full"><span class="track"></span><span class="hint">swa-full</span></label>
+            <label class="switch"><input type="checkbox" id="lk-no_kv_offload" data-lk="no_kv_offload"><span class="track"></span><span class="hint">no-kv-offload</span></label>
+            <label class="switch"><input type="checkbox" id="lk-no_webui" data-lk="no_webui"><span class="track"></span><span class="hint">no-webui</span></label>
+          </div></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;align-items:center">
+        <button type="button" class="btn xs" id="lk-tpl-preview" title="POST a sample conversation to the running server's /apply-template">Preview template</button>
+        <span class="hint">Export:</span>
+        <button type="button" class="btn xs" data-lk-export="sh">bash</button>
+        <button type="button" class="btn xs" data-lk-export="systemd">systemd unit</button>
+        <button type="button" class="btn xs" data-lk-export="docker">docker</button>
+        <button type="button" class="btn xs" data-lk-export="ini">preset INI</button>
+      </div>
+    </details>
+    <!-- ==== end feature:launch-knobs ==== -->
+
+    <div style="margin-top:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <span class="hint">Live command preview</span>
+        <button type="button" class="btn xs" id="ld-copycmd">Copy command</button>
+      </div>
+      <div class="cmdbox" id="ld-cmd"></div>
+    </div>
+  </div>
+  <div class="dlg-ft">
+    <button type="button" class="btn" data-close="launchdlg">Cancel</button>
+    <button type="button" class="btn primary" id="ld-launch">Save &amp; Launch</button>
+  </div>
+</dialog>
+
+<dialog id="cmdpal" closedby="any" style="max-width:min(640px,95vw)">
+  <div class="pal-search-bar">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <input id="pal-q" type="search" placeholder="Jump to view, launch model, or run action…" aria-label="Command palette search">
+    <kbd>ESC</kbd>
+  </div>
+  <div id="pal-list" class="pal-list"></div>
+  <div class="pal-ft">
+    <span>↑↓ Navigate · Enter Select</span>
+    <span>Inference Console</span>
+  </div>
+</dialog>
+
+<dialog id="confirmdlg" closedby="any" style="max-width:min(460px,94vw)">
+  <div class="dlg-hd">
+    <h2 id="cf-title">Confirm</h2>
+    <button class="icon" data-close="confirmdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+  <div class="dlg-bd"><p id="cf-msg" style="margin:0;color:var(--fg-2);line-height:1.6"></p></div>
+  <div class="dlg-ft">
+    <button type="button" class="btn" id="cf-no" autofocus>Cancel</button>
+    <button type="button" class="btn primary" id="cf-yes">Confirm</button>
+  </div>
+</dialog>
+
+<dialog id="agentsdlg" closedby="any" style="max-width:min(600px,94vw)">
+  <div class="dlg-hd">
+    <h2>Register into coding agents</h2>
+    <button class="icon" data-close="agentsdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+  <div class="dlg-bd" id="ag-body"></div>
+  <div class="dlg-ft">
+    <button type="button" class="btn" data-close="agentsdlg">Close</button>
+    <button type="button" class="btn primary" id="ag-apply">Apply</button>
+  </div>
+</dialog>
+
+<dialog id="renamedlg" closedby="any" style="max-width:min(440px,94vw)">
+  <div class="dlg-hd">
+    <h2>Rename conversation</h2>
+    <button class="icon" data-close="renamedlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+  <form id="ren-form">
+    <div class="dlg-bd">
+      <div class="field">
+        <label for="ren-input">Conversation title</label>
+        <input id="ren-input" type="text" maxlength="120" required style="width:100%">
+      </div>
+    </div>
+    <div class="dlg-ft">
+      <button type="button" class="btn" data-close="renamedlg">Cancel</button>
+      <button type="submit" class="btn primary">Save title</button>
+    </div>
+  </form>
+</dialog>
+
+<footer>
+  <div class="ft-group">
+    <span><kbd>⌘K</kbd> command palette</span>
+    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Requests · 9 Remote · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (sidebar order)</span>
+    <span><kbd>/</kbd> filter</span>
+    <span><kbd>Esc</kbd> close</span>
+  </div>
+  <div class="ft-group">
+    <span id="footnote"></span>
+  </div>
+</footer>
+</div></div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="{{asset:app.js}}"></script>
+</body></html>

@@ -252,7 +252,9 @@ needs its own toolchain on the box; a missing one fails that task's setup step.
 ## Layout
 
 ```
-panel.py                          the app and inline HTML UI
+panel.py                          the app (API, auth, serving)
+web/index.html, web/login.html    page shells ({{asset:NAME}} links to web/static)
+web/static/                       app.css, app.js, login.css, login.js
 optimizer_agent.py                hybrid engine-config optimization agent
 agent_memory.py                   agent presets, checkpoints, persistent memory
 thermal_guard.py                  graduated GPU thermal & VRAM guard
@@ -274,9 +276,13 @@ tests/test_panel_maya.py          Maya discovery, start/stop, telemetry parsing
 tests/test_optimizer_agent.py     advisor, auto-tune, memory, provider presets
 tests/test_eval_bench.py          eval registry, break/verify, edit protocol, guards
 tests/test_panel_eval_api.py      eval HTTP surface incl. the threaded run
+tests/test_web_assets.py          web/ assets: node --check, /static serving, cache headers
 ~/.config/inference-console/      config.json
 ~/.local/share/inference-console/ runtime state (logs, benchmarks, chats, agent/, evals/, sessions.json)
 ```
+
+panel.py reads `web/` from its own directory, not the working directory, so a
+deploy must copy the whole tree (`git archive` or `git clone`), not panel.py alone.
 
 ## Tests
 
