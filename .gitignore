@@ -32,3 +32,6 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Local audit write-ups
+/AUDIT-*.md
