@@ -1289,7 +1289,7 @@ class ServerManager:
         return {"stopped": True}
 
     def _save_state(self):
-        STATE_PATH.write_text(json.dumps(self.info))
+        _atomic_write(STATE_PATH, json.dumps(self.info))
 
 MGR = ServerManager()
 
@@ -1660,7 +1660,7 @@ class AvalonManager:
             return s.connect_ex(("127.0.0.1", AVALON_PORT)) != 0
 
     def _save_state(self):
-        AVALON_STATE_PATH.write_text(json.dumps(self.info))
+        _atomic_write(AVALON_STATE_PATH, json.dumps(self.info))
 
 SMGR = AvalonManager()
 
@@ -2321,7 +2321,7 @@ class MayaMgr:
         return {"log": _redact_cmd(text), "path": source_path}
 
     def _save_state(self):
-        MAYA_STATE_PATH.write_text(json.dumps(self.info))
+        _atomic_write(MAYA_STATE_PATH, json.dumps(self.info))
 
 
 MAYA = MayaMgr()
@@ -2829,7 +2829,7 @@ def api_chat_append(b: AppendBody):
     if not chat["title"]:
         first = next((m["content"] for m in chat["messages"] if m["role"] == "user"), "")
         chat["title"] = first[:70] or "(untitled)"
-    (CHATS_DIR / f"{cid}.json").write_text(json.dumps(chat))
+    _atomic_write(CHATS_DIR / f"{cid}.json", json.dumps(chat))
     return {"id": cid, "title": chat["title"], "msgs": len(chat["messages"])}
 
 @app.delete("/api/chats/{cid}")
@@ -2848,7 +2848,7 @@ def api_chat_rename(cid: str, b: RenameChatBody):
     c = json.loads(f.read_text())
     c["title"] = (b.title or "").strip()[:100] or "(untitled)"
     c["updated"] = time.time()
-    f.write_text(json.dumps(c))
+    _atomic_write(f, json.dumps(c))
     return {"id": cid, "title": c["title"]}
 
 class TruncateChatBody(BaseModel):
@@ -2870,7 +2870,7 @@ def api_chat_truncate(cid: str, b: TruncateChatBody):
         msgs[-1]["ts"] = time.time()
     c["messages"] = msgs
     c["updated"] = time.time()
-    f.write_text(json.dumps(c))
+    _atomic_write(f, json.dumps(c))
     return {"id": cid, "msgs": len(msgs)}
 
 def _hf_headers():

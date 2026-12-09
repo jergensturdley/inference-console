@@ -278,3 +278,24 @@ def test_pi_writer_uses_merge_with_default_schema():
     d = json.loads(p.read_text())
     assert d["$schema"].startswith("https://pi.dev/")
     assert "inference-console" in d["providers"]
+
+
+# ------------------------------------------------------------------ 4. chats + state files
+def test_chat_writes_are_atomic(monkeypatch, tmp_path):
+    monkeypatch.setattr(panel, "CHATS_DIR", tmp_path / "chats")
+    calls = []
+    real = panel._atomic_write
+    monkeypatch.setattr(panel, "_atomic_write", lambda p, d, **kw: calls.append(Path(p).name) or real(p, d, **kw))
+    r = panel.api_chat_append(panel.AppendBody(role="user", content="hi"))
+    cid = r["id"]
+    panel.api_chat_rename(cid, panel.RenameChatBody(title="t"))
+    panel.api_chat_truncate(cid, panel.TruncateChatBody(keep=0))
+    assert calls == [f"{cid}.json"] * 3
+    assert json.loads((tmp_path / "chats" / f"{cid}.json").read_text())["title"] == "t"
+    assert not list((tmp_path / "chats").glob("*.tmp"))
+
+
+def test_no_bare_write_text_left_for_state_or_chats():
+    src = Path(panel.__file__).read_text()
+    for needle in ("STATE_PATH.write_text(", "f.write_text(json.dumps(c))", ".json\").write_text("):
+        assert needle not in src, needle
