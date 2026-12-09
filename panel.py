@@ -6463,6 +6463,7 @@ class AgentChatBody(BaseModel):
     model: str = ""
     action_id: str = ""
     params: dict | None = None
+    tab: str = ""          # UI tab the chat was sent from
 
 @app.get("/api/agent/actions")
 def api_agent_actions():
@@ -6592,6 +6593,7 @@ def api_agent_chat(b: AgentChatBody):
         model=b.model,
         action_id=b.action_id,
         params=b.params,
+        tab=b.tab,
     )
 
 @app.delete("/api/agent/chat")
@@ -12480,6 +12482,11 @@ let AG_ACTIVE_TPL=null;
 function currentAgentEngine(){
   return (tab==='strata'||tab==='avalon'||tab==='maya')?tab:($('#ag-engine')?.value||'llama');
 }
+/* The model picked in the Agent panel, sent with drawer chats so "optimize"/"restart" act on it
+   rather than on whatever the server would guess. Only valid while it belongs to this engine. */
+function agentSelectedModel(eng){
+  return eng===($('#ag-engine')?.value||'llama')?($('#ag-model')?.value||''):'';
+}
 function toggleAgentMenu(force){
   const p=$('#ag-menu-panel'),btn=$('#ag-menu-toggle');if(!p||!btn)return;
   const open=typeof force==='boolean'?force:p.hidden;
@@ -12633,7 +12640,7 @@ async function runAgentActionTemplate(tpl,params){
   appendAgentBubble('user',displayMsg);
   try{
     const eng=params.engine||currentAgentEngine();
-    const r=await post('/api/agent/chat',{message:displayMsg,engine:eng,model:params.model||'',action_id:tpl.id,params});
+    const r=await post('/api/agent/chat',{message:displayMsg,engine:eng,model:params.model||agentSelectedModel(eng),action_id:tpl.id,params,tab});
     if(r.llm)renderAgentLlmChip(r.llm);
     appendAgentBubble('bot',r.reply,r.actions||[]);
   }catch(e){appendAgentBubble('bot','Error: '+e.message);}
@@ -12725,6 +12732,9 @@ function appendAgentBubble(role,text,actions){
           }else if(a.type==='stop_engine'){
             const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
             USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
+          }else if(a.type==='stop_all'){
+            USER_STOP_AT=Date.now();const r=await post('/api/agent/chat',{message:'Stop all engines',engine:currentAgentEngine(),action_id:'stop_all_engines',tab});
+            appendAgentBubble('bot',r.reply,r.actions||[]);pollStatus(true);
           }else if(a.type==='killswitch'){
             USER_STOP_AT=Date.now();const r=await post('/api/agent/thermal/action',{action:'killswitch'});
             toast(r.detail||'Stopped all engines','ok');pollStatus(true);
@@ -12769,7 +12779,7 @@ async function sendAgentChat(text){
   appendAgentBubble('user',msg);
   try{
     const eng=currentAgentEngine();
-    const r=await post('/api/agent/chat',{message:msg,engine:eng});
+    const r=await post('/api/agent/chat',{message:msg,engine:eng,model:agentSelectedModel(eng),tab});
     if(r.llm)renderAgentLlmChip(r.llm);
     appendAgentBubble('bot',r.reply,r.actions||[]);
   }catch(e){appendAgentBubble('bot','Error: '+e.message);}

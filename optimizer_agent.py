@@ -771,6 +771,25 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
 # Main Hybrid Optimization Agent
 # ----------------------------------------------------------------------------
 
+# Launch settings a saved llama profile can hold beyond the ones the advisor tunes. apply_config
+# forwards them so a fix or a "restart with 8k context" changes only what it says it changes.
+_PASSTHROUGH_LAUNCH_KEYS = ("mlock", "no_mmap", "draft_min", "ot", "tensor_split", "tbatch", "keep", "knobs")
+
+# Words that show up in agent requests and must never be read as part of a model name.
+_MODEL_NAME_STOPWORDS = frozenset({
+    "llama", "llama.cpp", "avalon", "strata", "maya", "model", "models", "gguf", "instruct",
+    "optimize", "optimise", "restart", "relaunch", "reload", "launch", "context", "fastest",
+    "balanced", "longest", "latency", "recommend", "settings", "config", "configure",
+    "diagnose", "benchmark", "tokens", "please", "memory", "should", "would", "could",
+})
+
+_AFFIRM_RE = re.compile(
+    r"^\s*(yes|yep|yeah|y|ok|okay|sure|confirm(ed)?|do it|go ahead|proceed|apply it|apply that|"
+    r"launch it|launch that|run it|fix it|apply the fix|restart it|stop it|go)\b"
+)
+_PRONOUN_RE = re.compile(r"\b(it|that|this|that one|this one|same one)\b")
+
+
 class OptimizerAgent:
     """Unified 3-engine hybrid optimization agent."""
 
@@ -787,10 +806,13 @@ class OptimizerAgent:
         self._chat_history: list[dict[str, Any]] = []
         self._last_context: dict[str, Any] = {}
         self._last_llm_error: str = ""
+        self._focus_model: str = ""          # llama model the conversation is about ("it")
+        self._ui_ctx: dict[str, Any] = {}    # tab and selection the chat was sent from
 
     def clear_chat_history(self) -> dict[str, Any]:
         self._chat_history = []
         self._last_context = {}
+        self._focus_model = ""
         return {"ok": True}
 
     # ------------------------------------------------------------ thermal lockout
@@ -1090,8 +1112,13 @@ class OptimizerAgent:
             goal = "multi_user"
 
         m_ctx = re.search(r"(\d+)\s*k\s*(?:ctx|context|tokens?)?", t)
-        if m_ctx and "min_ctx" not in c:
-            c["min_ctx"] = int(m_ctx.group(1)) * 1024
+        if m_ctx and "min_ctx" not in c and "ctx" not in c:
+            # "at least 64k" is a floor; "with 8k context" is the exact size the user asked for.
+            pre = t[max(0, m_ctx.start() - 16):m_ctx.start()]
+            if re.search(r"(at least|minimum|min\.?|>=)\s*$", pre):
+                c["min_ctx"] = int(m_ctx.group(1)) * 1024
+            else:
+                c["ctx"] = int(m_ctx.group(1)) * 1024
         m_free = re.search(r"leave\s+(\d+(?:\.\d+)?)\s*gb", t)
         if m_free and "vram_headroom_mb" not in c:
             c["vram_headroom_mb"] = int(float(m_free.group(1)) * 1024)
@@ -1148,6 +1175,8 @@ class OptimizerAgent:
 
         if constraints.get("min_ctx"):
             ctx = max(ctx, min(native_ctx or 262144, int(constraints["min_ctx"])))
+        if constraints.get("ctx"):
+            ctx = min(native_ctx or 262144, int(constraints["ctx"]))
         if constraints.get("parallel"):
             parallel = max(1, min(8, int(constraints["parallel"])))
 
@@ -1201,7 +1230,7 @@ class OptimizerAgent:
                 fit_now = self.calibrated_estimate_vram(
                     meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, engine="llama"
                 )
-            if fit_now["total_vram_mb"] > usable_vram and goal != "max_context":
+            if fit_now["total_vram_mb"] > usable_vram and goal != "max_context" and not constraints.get("ctx"):
                 while ctx > 4096 and self.calibrated_estimate_vram(
                     meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, engine="llama"
                 )["total_vram_mb"] > usable_vram:
@@ -1616,6 +1645,9 @@ class OptimizerAgent:
                     draft=str(config.get("draft") or ""),
                     draft_max=int(config.get("draft_max") or 16),
                     jinja=str(config.get("jinja") or "auto"),
+                    # A fix or relaunch built from a saved profile carries the user's other
+                    # launch settings; dropping them here silently changed the argv.
+                    **{k: config[k] for k in _PASSTHROUGH_LAUNCH_KEYS if config.get(k) not in (None, "", {})},
                 )
         elif engine == "avalon":
             profile = config.get("profile") or "flagship"
@@ -3220,7 +3252,10 @@ class OptimizerAgent:
             diag = res.get("diagnosis") or {}
             reply = f"**Auto-Heal ({eng})**: {diag.get('title', 'Completed')}\n"
             if res.get("ok"):
-                reply += f"Applied fix and relaunched (checkpoint `{(res.get('applied') or {}).get('checkpoint_id', '')}`)."
+                fixed = (res.get("applied") or {}).get("config") or {}
+                what = f" `{Path(str(fixed['model'])).stem}`" if fixed.get("model") else ""
+                reply += (f"Relaunched{what} with this fix (checkpoint `{(res.get('applied') or {}).get('checkpoint_id', '')}` "
+                          "holds the previous settings):\n" + "\n".join(f"- {s}" for s in diag.get("remediation_steps") or []))
             else:
                 reply += res.get("error") or diag.get("cause") or "No automatic fix was required."
 
@@ -3388,7 +3423,11 @@ class OptimizerAgent:
             "You support every app workflow: calculating and pulling Hugging Face GGUF quants (empty GPU or free VRAM), "
             "optimizing/auto-tuning llama.cpp, Avalon, Strata, and Maya, diagnosing crashes, benchmarking, "
             "workload routing, speculative decoding, thermal guard, checkpoints, and coding-agent sync. "
-            "Be concise, technical, and grounded in the live state.\n\n"
+            "Be concise, technical, and grounded in the live state. You cannot run actions yourself: never "
+            "say you started, stopped or changed anything. To make a change, tell the user what to type "
+            "(for example 'restart it with 16k context', 'optimize <model> for fastest', 'stop llama') "
+            "or which button to use; those requests are confirmed before anything runs.\n\n"
+            f"UI context: {json.dumps({**self._ui_ctx, 'model_under_discussion': self._focus_model})}\n"
             f"Live Hardware: {json.dumps(vit)}\n"
             f"Engines: {json.dumps(engines_st)}\n"
             f"Local models: {json.dumps(local_models)}\n"
@@ -3485,32 +3524,24 @@ class OptimizerAgent:
                 except Exception as e:
                     return {"reply": f"Could not recalculate quants for `{ctx['query']}`: {e}", "actions": []}
 
-        # B. Follow-up to apply/launch/fix the last proposed config
-        last_apply = next((a for a in (ctx.get("last_actions") or []) if a.get("type") == "apply"), None)
-        if last_apply and re.search(r"\b(apply it|apply that|launch it|launch that|run it|fix it|apply the fix|yes|do it|go ahead)\b", low) and not low.endswith("?"):
+        # B. "yes" / "do it" / "fix it" carries out what the previous turn proposed (apply, stop).
+        #    A yes that also changes something ("yes, but 16k context") is a new request instead.
+        pending = next((a for a in (ctx.get("last_actions") or [])
+                        if a.get("type") in ("apply", "stop_engine", "stop_all")), None)
+        if pending and _AFFIRM_RE.search(low) and not low.endswith("?") \
+                and self._explicit_ctx(msg) is None and not re.search(r"\b(but|instead|except)\b", low):
             try:
-                applied = self.apply_config(
-                    engine=last_apply["engine"],
-                    config=last_apply["config"],
-                    launch=True,
-                    goal=last_apply.get("goal") or "balanced",
-                )
-                return {
-                    "reply": f"Applied & launched **{last_apply['engine']}** (safety checkpoint `{applied.get('checkpoint_id', '')}`).",
-                    "actions": [{"label": f"Restore checkpoint ({applied.get('checkpoint_id', '')})", "type": "restore_checkpoint", "checkpoint_id": applied.get("checkpoint_id", "")}] if applied.get("checkpoint_id") else [],
-                }
+                return self._run_pending(pending)
             except Exception as e:
-                return {"reply": f"Failed to apply config for {last_apply['engine']}: {e}", "actions": []}
+                return {"reply": f"That did not work: {e}", "actions": []}
 
-        # C. Follow-up to stop the active engine shown in previous turn
+        if pending and re.match(r"^\s*(no|nope|cancel|don'?t|do not|never ?mind|leave it|keep it|not now)\b", low):
+            self._last_context = {"kind": "declined", "last_actions": [], "last_reply": ""}
+            return {"reply": "Okay, I left everything as it is.", "actions": []}
+
+        # C. "stop it" without a pending proposal: confirm first, and ask which when several run
         if re.search(r"\b(stop it|unload it|kill it|shut it down)\b", low) and not low.endswith("?"):
-            running = [e for e in self._active_engines_summary() if e.get("running")]
-            if len(running) == 1:
-                res = self.execute_action("stop_engine", {"engine": running[0]["engine"]}, engine=running[0]["engine"])
-                return {"reply": res["reply"], "actions": res["actions"]}
-            if len(running) > 1:
-                res = self.execute_action("stop_all_engines", {}, engine=engine)
-                return {"reply": res["reply"], "actions": res["actions"]}
+            return self._propose_stop(None)
 
         # D. Analytical / conversational follow-up question -> route to multi-turn LLM with full history!
         # Prevents broad keywords like "context", "recommend", "quant", "error" inside a follow-up question
@@ -3534,6 +3565,7 @@ class OptimizerAgent:
         if followup_question and self._chat_history:
             llm_reply = self._llm_chat_with_context(msg)
             if llm_reply:
+                self._note_focus_from_text(msg if self._models_named_in(msg) else llm_reply)
                 # Keep previous turn's actionable buttons handy if relevant
                 carry_acts = [a for a in (ctx.get("last_actions") or []) if a.get("type") in ("hf_pull", "apply", "killswitch")][:3]
                 return {"reply": llm_reply, "actions": carry_acts}
@@ -3562,6 +3594,186 @@ class OptimizerAgent:
                 }
         return None
 
+    # ------------------------------------------------------------ chat targeting & confirmations
+    def _models_named_in(self, text: str) -> list[dict[str, Any]]:
+        """Local models the text names, earliest mention first. A full name wins outright;
+        otherwise distinctive tokens (with a digit, or 6+ letters) are matched inside names."""
+        models = (self.host.scan_models() or {}).get("models") or []
+        low = (text or "").lower()
+        if not low or not models:
+            return []
+        exact = [m for m in models if (m.get("name") or "").lower() and (
+            (m.get("name") or "").lower() in low or (m.get("path") or "").lower() in low)]
+        if exact:
+            return [max(exact, key=lambda m: len(m.get("name") or ""))]
+        hits: dict[str, tuple[int, dict[str, Any]]] = {}
+        for tm in re.finditer(r"[a-z0-9][a-z0-9._-]{3,}", low):
+            tok = tm.group(0).strip("._-")
+            if tok in _MODEL_NAME_STOPWORDS or not (any(ch.isdigit() for ch in tok) or len(tok) >= 6):
+                continue
+            if re.fullmatch(r"[\d.]+k?", tok) or re.fullmatch(r"i?q\d[a-z0-9_]*|b?f16|f32", tok):
+                continue   # sizes ("4096", "16k") and quant tags ("q4_k_m") are not names
+            for m in models:
+                name = (m.get("name") or "").lower()
+                if tok in name and m.get("path") not in hits:
+                    hits[m["path"]] = (tm.start(), m)
+        return [m for _, m in sorted(hits.values(), key=lambda x: x[0])]
+
+    def _resolve_chat_model(self, msg: str, model: str, engine: str) -> tuple[str, list[dict[str, Any]]]:
+        """Which llama model a chat turn is about: one named in the message, else the model the
+        conversation is about when the user says "it"/"that", else the UI selection.
+        Returns (model, ambiguous_candidates)."""
+        if engine != "llama":
+            return model, []
+        named = self._models_named_in(msg)
+        if len(named) == 1:
+            return named[0]["path"], []
+        if len(named) > 1:
+            return "", named
+        if _PRONOUN_RE.search(msg.lower()) and self._focus_model:
+            return self._focus_model, []
+        return model, []
+
+    def _note_focus_from_text(self, text: str) -> None:
+        named = self._models_named_in(text)
+        if named:
+            self._focus_model = named[0]["path"]
+
+    @staticmethod
+    def _explicit_ctx(msg: str) -> int | None:
+        low = msg.lower()
+        m = re.search(r"(\d+)\s*k\b", low)
+        if m and re.search(r"\b(ctx|context|window|tokens?)\b", low):
+            return int(m.group(1)) * 1024
+        m = re.search(r"\b(?:ctx|context)(?:\s+(?:size|window|length))?\s*(?:to|of|=|at)?\s*(\d{3,7})\b", low)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _cfg_summary(cfg: dict[str, Any]) -> str:
+        parts = [f"context {int(cfg.get('ctx') or 0):,}"]
+        if cfg.get("ngl") is not None:
+            parts.append(f"-ngl {cfg.get('ngl')}")
+        if int(cfg.get("ncmoe") or 0):
+            parts.append(f"--n-cpu-moe {cfg.get('ncmoe')}")
+        if cfg.get("threads"):
+            parts.append(f"{cfg.get('threads')} threads")
+        if cfg.get("ctk") or cfg.get("ctv"):
+            parts.append(f"KV {cfg.get('ctk') or 'f16'}/{cfg.get('ctv') or 'f16'}")
+        if cfg.get("fa"):
+            parts.append(f"flash-attn {cfg.get('fa')}")
+        if cfg.get("batch"):
+            parts.append(f"batch {cfg.get('batch')}/{cfg.get('ubatch') or '-'}")
+        if int(cfg.get("parallel") or 1) > 1:
+            parts.append(f"{cfg.get('parallel')} slots")
+        if cfg.get("draft"):
+            parts.append(f"draft {Path(str(cfg['draft'])).name}")
+        return " · ".join(parts)
+
+    def _llm_label(self) -> str:
+        st = self.llm_status()
+        if st.get("mode") == "external":
+            return f"{st.get('provider_label') or st.get('provider')} · {st.get('model')}"
+        if st.get("mode") == "local_fallback":
+            return "the model you are serving locally"
+        return "LLM"
+
+    def _remember_proposal(self, kind: str, engine: str, model: str, actions: list[dict[str, Any]], reply: str) -> None:
+        self._last_context = {"kind": kind, "engine": engine, "model": model,
+                              "last_actions": list(actions), "last_reply": reply}
+
+    def _propose_relaunch_ctx(self, model: str, ctx: int) -> dict[str, Any]:
+        """Restart (or launch) one llama model with a new context size and nothing else changed.
+        Nothing runs until the user confirms."""
+        st = self.host.mgr.status() or {}
+        running_model = str(st.get("model") or "") if st.get("running") else ""
+        meta = self._find_model(model or running_model)
+        if not meta:
+            return {"reply": "I could not find that model in your model folders. Which one do you mean?", "actions": []}
+        path = meta["path"]
+        profiles = self.host.read_json(self.host.launch_profiles_path, {}) or {}
+        base = dict(profiles.get(path) or {})
+        if not base and running_model == path:
+            base = {"preset": st.get("preset") or "auto", "ctx": st.get("ctx")}
+        source = "its saved launch settings"
+        if not base:
+            rec = self._advise_llama(model=path, goal="balanced", constraints={}, vit=self.host.vitals(refresh=False))
+            base = {k: v for k, v in rec["config"].items() if k != "model"}
+            source = "a balanced recommendation (no saved settings for it yet)"
+        base.pop("updated_at", None)
+        native = int(meta.get("ctx_len") or 0)
+        new_ctx = min(int(ctx), native) if native else int(ctx)
+        old_ctx = base.get("ctx")
+        cfg = {**base, "model": path, "ctx": new_ctx}
+        name = meta.get("name") or Path(path).stem
+        restarting = running_model == path
+        verb = "Restart" if restarting else "Launch"
+        lines = [f"{verb} `{name}` with context {new_ctx:,}"
+                 + (f" (now {int(old_ctx):,})" if old_ctx else "") + f". Everything else stays as in {source}:",
+                 f"- {self._cfg_summary(cfg)}"]
+        if native and int(ctx) > native:
+            lines.append(f"- {name} was trained for {native:,} tokens, so I capped the request at that.")
+        if running_model and not restarting:
+            lines.append(f"- This replaces the running `{Path(running_model).stem}`.")
+        lines.append("Reply **yes** or use the button to go ahead. Nothing has changed yet.")
+        reply = "\n".join(lines)
+        actions = [{"label": f"{verb} with {new_ctx // 1024}k context", "type": "apply", "engine": "llama",
+                    "goal": "custom", "config": cfg}]
+        self._focus_model = path
+        self._remember_proposal("relaunch_ctx", "llama", path, actions, reply)
+        return {"reply": reply, "actions": actions}
+
+    def _propose_stop(self, engine: str | None) -> dict[str, Any]:
+        """Stopping drops a loaded model, so free-text stop requests are confirmed first."""
+        running = [e for e in self._active_engines_summary() if e.get("running")]
+        if not running:
+            return {"reply": "Nothing is running, so there is nothing to stop.", "actions": []}
+        if engine is None and len(running) > 1:
+            names = ", ".join(f"**{e['engine']}**" for e in running)
+            acts = [{"label": f"Stop {e['engine']}", "type": "stop_engine", "engine": e["engine"]} for e in running]
+            acts.append({"label": "Stop all engines", "type": "stop_all"})
+            reply = f"Several engines are running ({names}). Which one should I stop?"
+            self._remember_proposal("stop_choice", "", "", [], reply)
+            return {"reply": reply, "actions": acts}
+        if engine == "all":
+            names = ", ".join(f"**{e['engine']}**" + (f" (`{Path(str(e['model'])).stem}`)" if e.get("model") else "") for e in running)
+            reply = (f"This will stop every running engine: {names}. A checkpoint is saved first so you can "
+                     "restore them. Reply **yes** or use the button to go ahead.")
+            acts = [{"label": "Stop all engines", "type": "stop_all"}]
+            self._remember_proposal("stop_all", "", "", acts, reply)
+            return {"reply": reply, "actions": acts}
+        target = next((e for e in running if e["engine"] == (engine or running[0]["engine"])), None)
+        if not target:
+            return {"reply": f"**{engine}** is not running.", "actions": []}
+        what = f"`{Path(str(target['model'])).stem}`" if target.get("model") else "its model"
+        where = f" on :{target['port']}" if target.get("port") else ""
+        reply = f"Stop **{target['engine']}**? It unloads {what}{where}. Reply **yes** or use the button to go ahead."
+        acts = [{"label": f"Stop {target['engine']}", "type": "stop_engine", "engine": target["engine"]}]
+        self._remember_proposal("stop_engine", target["engine"], str(target.get("model") or ""), acts, reply)
+        return {"reply": reply, "actions": acts}
+
+    def _run_pending(self, act: dict[str, Any]) -> dict[str, Any]:
+        """Carry out the action the previous turn proposed, after the user said yes."""
+        typ = act.get("type")
+        if typ == "apply":
+            applied = self.apply_config(engine=act["engine"], config=act["config"], launch=True,
+                                        goal=act.get("goal") or "balanced")
+            cfg = act.get("config") or {}
+            what = f" `{Path(str(cfg['model'])).stem}`" if cfg.get("model") else ""
+            reply = (f"Applied & launched **{act['engine']}**{what} with {self._cfg_summary(cfg)}. "
+                     f"Safety checkpoint `{applied.get('checkpoint_id', '')}` holds the previous settings.")
+            acts = [{"label": f"Restore checkpoint ({applied.get('checkpoint_id', '')})", "type": "restore_checkpoint",
+                     "checkpoint_id": applied.get("checkpoint_id", "")}] if applied.get("checkpoint_id") else []
+        elif typ == "stop_engine":
+            res = self.execute_action("stop_engine", {"engine": act["engine"]}, engine=act["engine"])
+            reply, acts = res["reply"], res["actions"]
+        elif typ in ("stop_all", "killswitch"):
+            res = self.execute_action("stop_all_engines", {}, engine="llama")
+            reply, acts = res["reply"], res["actions"]
+        else:
+            return {"reply": "There is nothing waiting for a yes.", "actions": []}
+        self._last_context = {"kind": f"done_{typ}", "last_actions": [], "last_reply": reply}
+        return {"reply": reply, "actions": acts}
+
     def chat(
         self,
         message: str = "",
@@ -3569,7 +3781,9 @@ class OptimizerAgent:
         model: str = "",
         action_id: str = "",
         params: dict[str, Any] | None = None,
+        tab: str = "",
     ) -> dict[str, Any]:
+        self._ui_ctx = {"tab": tab or "", "engine": engine, "selected_model": model or ""}
         if action_id:
             res = self.execute_action(action_id=action_id, params=params, engine=engine, model=model)
             entry = {"ts": time.time(), "user": message or f"[{action_id}]", "reply": res["reply"], "actions": res["actions"]}
@@ -3604,6 +3818,53 @@ class OptimizerAgent:
             self._chat_history.append(entry)
             self._chat_history = self._chat_history[-40:]
             return {"reply": reply, "actions": acts, "llm": self.llm_status()}
+
+        def _done(reply: str, acts: list[dict[str, Any]]) -> dict[str, Any]:
+            self._chat_history.append({"ts": time.time(), "user": msg, "reply": reply, "actions": acts})
+            self._chat_history = self._chat_history[-40:]
+            return {"reply": reply, "actions": acts, "llm": self.llm_status()}
+
+        # 0b. Which model this turn is about: named in the message, "it" = the model we were
+        #     discussing, else the model selected in the UI. Ask when a name matches several.
+        model_intent = bool(re.search(r"\b(optimi[sz]e|tune|advise|recommend|restart|relaunch|reload|launch|start|run)\b", low)) \
+            or self._explicit_ctx(msg) is not None
+        target_model, ambiguous = self._resolve_chat_model(msg, model, engine)
+        if ambiguous and model_intent:
+            names = [m.get("name") or Path(m["path"]).stem for m in ambiguous[:5]]
+            return _done(
+                "That matches more than one local model: " + ", ".join(f"`{n}`" for n in names) + ". Which one do you mean?",
+                [{"label": n[:40], "type": "send_chat", "message": f"{msg} ({n})"} for n in names],
+            )
+        if target_model:
+            model = target_model
+            if engine == "llama":
+                self._focus_model = (self._find_model(model) or {}).get("path") or self._focus_model
+
+        # 0c. "restart it with 8k context": same model and settings, only the context changes
+        req_ctx = self._explicit_ctx(msg)
+        if engine == "llama" and req_ctx and not re.search(r"\b(at least|minimum)\b", low) \
+                and re.search(r"\b(restart|relaunch|reload|reboot|start|launch|run|switch|change|set|use)\b", low):
+            res = self._propose_relaunch_ctx(model, req_ctx)
+            return _done(res["reply"], res["actions"])
+
+        # 0d. With an LLM available, a plain question goes to it instead of being hijacked by a
+        #     keyword ("my models", "status") into a canned list that does not answer it.
+        action_kws = ("quant", "pull", "download", "hugging face", "huggingface", "hf ", "gguf", "diagnose",
+                      "crash", "oom", "error", "fail", "fix", "heal", "checkpoint", "rollback", "revert",
+                      "undo", "stop", "unload", "killswitch", "free gpu", "route ", "workload", "speculat",
+                      "draft model", "benchmark", "speed test", "sync coding", "register", "optimi", "tune",
+                      "recommend", "thermal", "downshift")
+        explicit_cmd = any(k in low for k in ("what is running", "what's running", "show status", "list models",
+                                              "show checkpoints", "show presets"))
+        question_like = low.endswith("?") or bool(re.match(
+            r"^(why|which|how|what|should|could|would|is|are|does|do|can|explain|compare)\b", low))
+        if question_like and not explicit_cmd and not any(k in low for k in action_kws) \
+                and self.llm_status().get("available"):
+            llm_reply = self._llm_chat_with_context(msg)
+            if llm_reply:
+                self._note_focus_from_text(msg if self._models_named_in(msg) else llm_reply)
+                self._last_context = {"kind": "llm_answer", "last_actions": [], "last_reply": llm_reply}
+                return _done(llm_reply, [])
 
         # 1. Hugging Face Quant Calculation & Pull intent (checked BEFORE generic 'recommend' -> advise!)
         hf_quant_kws = ("quant", "quantiz", "pull", "download", "hugging face", "huggingface", "hf ", "gguf")
@@ -3656,9 +3917,12 @@ class OptimizerAgent:
                 actions.extend(res["actions"])
             else:
                 diag = self.diagnose_failure(engine=engine, use_llm=True)
-                reply_parts.append(f"**{diag['title']}** ({engine})\n{diag['cause']}")
+                fix_model = str((diag.get("fix_config") or {}).get("model") or "")
+                about = f" · `{Path(fix_model).stem}`" if fix_model else ""
+                reply_parts.append(f"**{diag['title']}** ({engine}{about})\n{diag['cause']}")
                 if diag["remediation_steps"]:
-                    reply_parts.append("Proposed fix:\n" + "\n".join(f"- {s}" for s in diag["remediation_steps"]))
+                    reply_parts.append("Proposed fix (reply **yes** or use the button to relaunch with it):\n"
+                                       + "\n".join(f"- {s}" for s in diag["remediation_steps"]))
                     actions.append({
                         "label": f"Fix & Relaunch ({engine})",
                         "type": "apply",
@@ -3666,7 +3930,9 @@ class OptimizerAgent:
                         "config": diag["fix_config"],
                     })
                 if diag.get("llm_diagnosis"):
-                    reply_parts.append(diag["llm_diagnosis"])
+                    reply_parts.append(f"_Commentary from {self._llm_label()}:_\n" + diag["llm_diagnosis"])
+                # keep the proposal so "fix it" / "yes" applies it instead of diagnosing again
+                self._remember_proposal("diagnose", engine, fix_model, actions, "\n\n".join(reply_parts))
 
         # 3. Checkpoints
         elif any(k in low for k in ("checkpoint", "rollback", "revert", "undo")):
@@ -3676,11 +3942,15 @@ class OptimizerAgent:
 
         # 4. Stop / Unload / Free GPU
         elif any(k in low for k in ("stop all", "killswitch", "free gpu", "clear vram", "unload all")):
-            res = self.execute_action("stop_all_engines", {}, engine=engine, model=model)
+            res = self._propose_stop("all")
+            reply_parts.append(res["reply"])
+            actions.extend(res["actions"])
+        elif re.search(r"\b(stop it|unload it|kill it|shut it down)\b", low) and not low.endswith("?"):
+            res = self._propose_stop(None)
             reply_parts.append(res["reply"])
             actions.extend(res["actions"])
         elif re.search(r"\b(stop|unload)\s+(llama|avalon|strata|maya)\b", low):
-            res = self.execute_action("stop_engine", {"engine": engine}, engine=engine, model=model)
+            res = self._propose_stop(engine)
             reply_parts.append(res["reply"])
             actions.extend(res["actions"])
 
@@ -3744,12 +4014,19 @@ class OptimizerAgent:
             goal, constraints = self._parse_prompt_constraints(msg, "balanced", {})
             try:
                 rec = self.advise(engine=engine, goal=goal, model=model, constraints=constraints, user_prompt=msg, use_llm=True)
-                reply_parts.append(
-                    f"**{engine.upper()} recommendation ({rec['goal']})** for `{rec['model_key']}`:\n"
+                body = f"**{engine.upper()} recommendation ({rec['goal']})** for `{rec['model_key']}`:\n" \
                     + "\n".join(f"- {n}" for n in rec.get("notes", [])[:5])
-                )
+                if engine == "llama" and rec.get("config"):
+                    fit = rec.get("fit") or {}
+                    body += f"\n- Proposed launch: {self._cfg_summary(rec['config'])}"
+                    if fit.get("total_vram_mb"):
+                        body += f" (about {fit['total_vram_mb']:,} MB VRAM of {fit.get('usable_mb', 0):,} MB usable)"
+                    body += "\n\nNothing has changed yet: reply **yes** or use **Apply & Launch** to start it."
+                reply_parts.append(body)
                 if rec.get("llm_analysis"):
-                    reply_parts.append(rec["llm_analysis"])
+                    reply_parts.append(f"_Commentary from {self._llm_label()}:_\n" + rec["llm_analysis"])
+                elif self.llm_status().get("available") and self._last_llm_error:
+                    reply_parts.append(f"_LLM commentary unavailable ({self._last_llm_error[:160]}); the plan above is from the rules engine._")
                 actions.append({
                     "label": f"Apply & Launch ({engine})",
                     "type": "apply",
@@ -3779,6 +4056,7 @@ class OptimizerAgent:
         else:
             llm_reply = self._llm_chat_with_context(msg)
             if llm_reply:
+                self._note_focus_from_text(msg if self._models_named_in(msg) else llm_reply)
                 reply_parts.append(llm_reply)
             else:
                 st = self.llm_status()
