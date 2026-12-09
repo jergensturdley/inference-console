@@ -394,9 +394,10 @@ def test_tabs_follow_rail_order_and_zero_is_settings():
     rail = re.findall(r'<button data-t="(\w+)"', panel.HTML)
     m = re.search(r"const TABS=\[(.*?)\];", main_script())
     tabs = re.findall(r"'(\w+)'", m.group(1))
-    assert tabs == rail and len(tabs) == 10 and tabs[9] == "settings"
+    assert tabs == rail and tabs[-1] == "settings"
     js = main_script()
-    assert "e.key==='0'?9:Number(e.key)-1" in js
+    assert "e.key==='0'?TABS.indexOf('settings'):Number(e.key)-1" in js
+    assert "TABS[i]==='settings'?'0':i<9?String(i+1):''" in js
     assert "<kbd>0</kbd> switch tabs" in panel.HTML
     assert "aria-keyshortcuts" in js and "aria-current','page'" in js
 
