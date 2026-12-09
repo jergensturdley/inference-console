@@ -1,0 +1,32 @@
+{
+  "_comment": "Template. Copy to ~/.local/share/inference-console/evals/tasks.json and replace with tasks from your own repos. See evals/README.md for every field.",
+  "tasks": [
+    {
+      "id": "example-config-timeout",
+      "repo": "your-project",
+      "url": "https://github.com/you/your-project.git",
+      "sha": "0000000000000000000000000000000000000000",
+      "language": "python",
+      "domain": "example: CLI config loader",
+      "type": "fix",
+      "setup": ["uv venv -q .venv && uv pip install -q --python .venv/bin/python -r requirements.txt pytest"],
+      "verifier": [".venv/bin/python -m pytest -q tests/test_config.py -k timeout"],
+      "break": {"patch": "patches/example-config-timeout.patch", "reverse": true},
+      "test_paths": ["tests/test_config.py"],
+      "prompt": "example-config-timeout.prompt.md"
+    },
+    {
+      "id": "example-bug-hunt",
+      "repo": "your-project",
+      "url": "https://github.com/you/your-project.git",
+      "sha": "0000000000000000000000000000000000000000",
+      "language": "typescript",
+      "domain": "example: injected defect, existing suite is the spec",
+      "type": "bug-hunt",
+      "setup": ["npm install --no-audit --no-fund"],
+      "verifier": ["npx vitest run src/parser/parse.test.ts"],
+      "break": {"patch": "patches/example-bug-hunt.patch", "reverse": false},
+      "test_paths": ["src/parser/parse.test.ts"]
+    }
+  ]
+}

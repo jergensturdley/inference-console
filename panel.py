@@ -5,14 +5,23 @@ Single-file FastAPI app. Dependencies: fastapi, uvicorn, httpx.
 Config: ~/.config/inference-console/config.json (created with defaults on first run).
 """
 import json, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, tarfile, threading, time, uuid, zipfile, platform
+import shlex
 from collections import deque
+from functools import wraps
 from pathlib import Path
+import tempfile
 
 import httpx
 import yaml
+import remote_engines
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
+
+import launch_knobs
+import gguf_tensors
+import vram_budget
 
 HOME = Path.home()
 APP_DIR = HOME / ".local/share/inference-console"
@@ -53,7 +62,15 @@ DEFAULT_CONFIG = {
     "agent_llm_model": "",
     "agent_llm_headers": "",
     "agent_llm_fallback_local": True,
+    # Fallback commentary from the served model is skipped below this size (params from the
+    # GGUF size label, else file size): small models hallucinate launch advice.
+    "agent_llm_local_min_params_b": 7,
+    "agent_llm_local_min_file_gb": 4,
     "thermal_guard": {},         # graduated GPU thermal & VRAM pressure guard settings
+    # Private coding eval (eval_bench.py): real repo tasks graded by their own test command.
+    "eval_tasks": "",            # manifest path; empty = ~/.local/share/inference-console/evals/tasks.json
+    "eval_max_turns": 4,         # fix attempts per task before the run is scored a fail
+    "eval_verifier_timeout": 900,
     # Project Maya (~/project-maya). Empty means use MAYA_DIR / MAYA_ROCM_PATH defaults.
     "maya_dir": "",
     "maya_rocm_path": "",
@@ -75,11 +92,85 @@ def _migrate_legacy_paths():
     except OSError:
         pass  # a failed migration must not brick the panel; it just starts with defaults
 
+def _atomic_write(path, data, mode=None, backup=False):
+    """Crash-safe replace of `path` with `data` (str or bytes).
+
+    Writes the real target when `path` is a symlink (so dotfile managers keep their link),
+    optionally copies the original to `<name>.bak` first, creates the temp file with the
+    final permissions (`mode`, else the existing file's mode, else 0o644) so a secret file is
+    never briefly world-readable, fsyncs it, renames it over the target and fsyncs the
+    directory best-effort. Returns the path actually written."""
+    real = Path(os.path.realpath(Path(path).expanduser()))
+    real.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cur_mode = os.stat(real).st_mode & 0o7777
+    except FileNotFoundError:
+        cur_mode = None
+    if backup and cur_mode is not None:
+        shutil.copy2(real, real.with_name(real.name + ".bak"))
+    perm = mode if mode is not None else (cur_mode if cur_mode is not None else 0o644)
+    buf = data.encode() if isinstance(data, str) else bytes(data)
+    tmp = real.with_name(f".{real.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_EXCL, perm)
+    try:
+        try:
+            os.fchmod(fd, perm)  # umask may have narrowed the create mode
+        except (AttributeError, OSError):
+            pass
+        view = memoryview(buf)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(real.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+    return real
+
 def load_config():
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2))
-    cfg = json.loads(CONFIG_PATH.read_text())
+        _atomic_write(CONFIG_PATH, json.dumps(DEFAULT_CONFIG, indent=2), mode=0o600)
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+        if not isinstance(cfg, dict):
+            raise ValueError("config root is not a JSON object")
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+        # A torn or hand-broken config must not crash-loop the unit under systemd: park it
+        # next to the original for inspection and start from defaults.
+        bad = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(CONFIG_PATH, bad)
+        except OSError:
+            bad = None
+        print(f"config: {CONFIG_PATH} is unreadable ({e}); moved to {bad}, using defaults",
+              file=sys.stderr, flush=True)
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        try:
+            _atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2), mode=0o600)
+        except OSError:
+            pass
     for k, v in DEFAULT_CONFIG.items():
         cfg.setdefault(k, v)
     return cfg
@@ -105,19 +196,208 @@ def _host_from_cmd(cmd: str) -> str:
     m = re.search(r"--host(?:=|\s+)(\S+)", cmd or "")
     return m.group(1) if m else "127.0.0.1"
 
+_PROC_ROOT = "/proc"     # tests point this at a fake tree; Linux-only probes fall back without it
+_REAPED: dict = {}       # pid -> exit code, for former children reaped by _reap() (adopted after re-exec)
+
+def _proc_stat_fields(pid) -> list | None:
+    """Fields of /proc/<pid>/stat after the ')' of comm: [state, ppid, pgrp, ...], so
+    field N of proc(5) is index N-3 (starttime, field 22, is index 19). None if unreadable."""
+    try:
+        data = Path(_PROC_ROOT, str(int(pid)), "stat").read_text()
+        return data.rsplit(")", 1)[1].split()
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+def _reap(pid) -> int | None:
+    """waitpid(WNOHANG) a former child. After an execv the panel is still the parent of the
+    engines it launched, so an exited one stays a zombie until reaped here. Returns the exit
+    code if it was reaped now, else None (still running, or not our child)."""
+    try:
+        got, status = os.waitpid(int(pid), os.WNOHANG)
+    except (ChildProcessError, OSError, ValueError, TypeError):
+        return None
+    if got == 0:
+        return None
+    try:
+        rc = os.waitstatus_to_exitcode(status)
+    except (AttributeError, ValueError):
+        rc = None
+    _REAPED[int(pid)] = rc
+    return rc
+
 def _pid_alive(pid) -> bool:
-    """True if the process exists (portable: no /proc needed)."""
+    """True if the process exists and is not a zombie. The zombie check needs /proc; without
+    it (non-Linux) this falls back to the signal-0 probe."""
     if not pid:
         return False
     try:
         os.kill(int(pid), 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except Exception:
         return False
+    fields = _proc_stat_fields(pid)
+    if fields and fields[0] in ("Z", "X"):
+        _reap(pid)
+        return False
+    return True
+
+def _boot_id() -> str:
+    try:
+        return Path(_PROC_ROOT, "sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+def _proc_starttime(pid) -> str:
+    f = _proc_stat_fields(pid)
+    return f[19] if f and len(f) > 19 else ""
+
+def _proc_cmdline(pid) -> str | None:
+    try:
+        return Path(_PROC_ROOT, str(int(pid)), "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except (OSError, ValueError, TypeError):
+        return None
+
+def _proc_identity(pid, marker: str) -> dict:
+    """What a state file stores so a later load can tell its process from a reused PID."""
+    return {"boot_id": _boot_id(), "starttime": _proc_starttime(pid), "cmd_marker": marker}
+
+def _identity_ok(st: dict, marker: str) -> bool:
+    """True if the PID in a state file is still the process that wrote it: same boot, same
+    start time, and a cmdline carrying the expected marker. Without /proc (non-Linux) only
+    liveness can be checked. A legacy state file (no boot_id) is accepted on the cmdline
+    marker alone, so upgrading the panel does not drop a running engine."""
+    pid = st.get("pid")
+    if not _pid_alive(pid):
+        return False
+    if not Path(_PROC_ROOT).is_dir():
+        return True
+    cmd = _proc_cmdline(pid)
+    if cmd is None or (marker and marker not in cmd):
+        return False
+    if "boot_id" not in st:
+        return True
+    return st.get("boot_id") == _boot_id() and str(st.get("starttime")) == _proc_starttime(pid)
+
+def _signal_group(pid, sig) -> None:
+    """killpg only when pid leads its own group (the session start_new_session created);
+    otherwise signal just the pid, so a stray PID never takes an unrelated group down."""
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+def _stop_popen(proc, timeout: float = 5.0, group: bool = False) -> int | None:
+    """Terminate an owned Popen and wait for it, escalating to SIGKILL. Returns its rc."""
+    if proc is None:
+        return None
+    if proc.poll() is None:
+        if group:
+            _signal_group(proc.pid, signal.SIGTERM)
+        else:
+            try: proc.terminate()
+            except (ProcessLookupError, OSError): pass
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if group:
+                _signal_group(proc.pid, signal.SIGKILL)
+            else:
+                try: proc.kill()
+                except (ProcessLookupError, OSError): pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+    return proc.returncode
+
+# One lock serialises every engine start/stop/switch (llama.cpp, Avalon, Maya, Strata and the
+# idle watchdog), so two requests cannot both pick the same port or both pass a GPU check.
+ENGINE_LOCK = threading.RLock()
+
+def _engine_locked(fn):
+    @wraps(fn)
+    def wrapper(*a, **kw):
+        with ENGINE_LOCK:
+            return fn(*a, **kw)
+    return wrapper
+
+# ---------------------------------------------------------------- engine log files
+# Engines write straight to a file (never a pipe), so a panel execv or systemd restart
+# with KillMode=process cannot SIGPIPE them; the panel tails the file into logbuf.
+ENGINE_LOG_CAP = 64 * 1024 * 1024
+LLAMA_LOG_PATH = APP_DIR / "llama-server.log"
+AVALON_LOG_PATH = APP_DIR / "avalon-server.log"
+_LOG_ERR_RE = re.compile(r"error|fail|abort|exception|fatal|terminate|out of memory|\boom\b|"
+                         r"cannot|unable|segmentation|core dumped|panic|what\(\)", re.I)
+
+def _open_engine_log(path: Path):
+    """Rotate the previous run's log to <name>.1 and open a fresh one for the child."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.exists() and path.stat().st_size > 0:
+            path.replace(path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+    return open(path, "ab")
+
+def _follow_engine_log(path: Path, offset: int, on_line, keep_going, poll: float = 0.5,
+                       cap: int = ENGINE_LOG_CAP):
+    """Feed lines appended to `path` (from byte `offset`) to on_line until keep_going()
+    is False, then drain once more. Truncates the file in place past `cap`; the child
+    opened it O_APPEND, so its next write lands at the new end."""
+    partial = b""
+    def drain() -> bool:
+        nonlocal offset, partial
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        if size < offset:
+            offset, partial = 0, b""
+        if size == offset:
+            return False
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                data = fh.read(min(size - offset, 1 << 20))
+        except OSError:
+            return False
+        offset += len(data)
+        chunks = (partial + data).split(b"\n")
+        partial = chunks.pop()
+        for c in chunks:
+            on_line(c.decode("utf-8", errors="replace").rstrip("\r"))
+        if offset > cap:
+            try:
+                os.truncate(path, 0)
+                offset, partial = 0, b""
+            except OSError:
+                pass
+        return True
+    while True:
+        if drain():
+            continue
+        if not keep_going():
+            drain()
+            if partial:
+                on_line(partial.decode("utf-8", errors="replace"))
+            return
+        time.sleep(poll)
+
+def _exit_tail(lines: list, n: int = 8) -> list:
+    """Last n error-looking lines, else the last n lines."""
+    lines = [ln for ln in lines if ln and ln.strip()]
+    errs = [ln for ln in lines if _LOG_ERR_RE.search(ln)]
+    return [_redact_cmd(ln) for ln in (errs or lines)[-n:]]
 
 def _read_json(path: Path, default):
     try:
@@ -126,9 +406,7 @@ def _read_json(path: Path, default):
         return default
 
 def _write_json(path: Path, data):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1))
-    tmp.replace(path)
+    _atomic_write(path, json.dumps(data, indent=1))
 
 # ---------------------------------------------------------------- llama-server capabilities
 _caps_cache: dict = {}
@@ -153,6 +431,20 @@ def bin_caps(binary: str) -> dict:
         ver = m.group(1).strip() if m else ""
     except Exception:
         pass
+
+    def _flag_live(flag: str) -> bool:
+        """Advertised in --help and not marked removed/deprecated on its help entry."""
+        lines = help_txt.splitlines()
+        for i, ln in enumerate(lines):
+            # only the flag-name column counts, not "use --x instead" in another entry's text
+            head = re.split(r"\s{2,}", ln.strip(), maxsplit=1)[0]
+            if re.search(r"(?:^|[\s,])" + re.escape(flag) + r"(?![\w-])", head):
+                entry = ln
+                if i + 1 < len(lines) and not lines[i + 1].lstrip().startswith("-"):
+                    entry += " " + lines[i + 1]   # wrapped description line
+                return not re.search(r"\b(removed|deprecated)\b", entry, re.I)
+        return False
+
     caps = {
         "exists": True, "version": ver,
         "fa_value": bool(re.search(r"--flash-attn \[on\|off", help_txt)),
@@ -164,16 +456,22 @@ def bin_caps(binary: str) -> dict:
         "no_mmap": "--no-mmap" in help_txt,
         "parallel": "--parallel" in help_txt,
         "draft": ("--model-draft" in help_txt) or ("--spec-type" in help_txt),
-        "draft_max": "--draft-max" in help_txt,
+        # llama.cpp removed --draft-max/--draft-min but still lists them (marked removed)
+        # in --help, so a plain substring check would pass and the launch would fail.
+        "draft_max": _flag_live("--draft-max"),
+        "spec_draft_n_max": _flag_live("--spec-draft-n-max"),
+        "spec_draft_n_min": _flag_live("--spec-draft-n-min"),
         "ot": "--override-tensor" in help_txt,
         "tensor_split": "--tensor-split" in help_txt,
         "tbatch": "--threads-batch" in help_txt,
         "keep": bool(re.search(r"--keep\s", help_txt)),
         "jinja": "--jinja" in help_txt,
+        "rpc": _flag_live("--rpc"),
     }
     if not help_txt:   # unknown build: assume a modern llama.cpp
         caps.update(fa_value=True, ncmoe=True, metrics=True, ctk=True, mlock=True, no_mmap=True,
-                    parallel=True, draft=True, draft_max=True, ot=True, tensor_split=True,
+                    parallel=True, draft=True, draft_max=False, spec_draft_n_max=True,
+                    spec_draft_n_min=True, ot=True, tensor_split=True,
                     tbatch=True, keep=True, jinja=True)
     _caps_cache.clear()
     _caps_cache[key] = caps
@@ -227,6 +525,10 @@ def gguf_metadata(path: Path, limit_mb: int = 64):
                 # converter emits a single element, so collapse numeric arrays to element 0 —
                 # dropping them made GQA models look like MHA and inflated the KV estimate.
                 if isinstance(val, list):
+                    # Hybrid recurrent/attention stacks (Qwen3-Next style) flag each layer;
+                    # only the attention layers hold a KV cache, so keep that count.
+                    if key.endswith(".attention.recurrent_layers") and val:
+                        out[arch + ".attention_layer_count"] = sum(1 for x in val if not x)
                     if val and not isinstance(val[0], str):
                         out[key] = val[0]
                 else:
@@ -378,6 +680,10 @@ def scan_models():
             k_len = md.get(f"{arch}.attention.key_length", (embd // n_head) if n_head else 128) or 128
             v_len = md.get(f"{arch}.attention.value_length", k_len) or k_len
             blocks = md.get(f"{arch}.block_count", 0) or 0
+            attn_layers = md.get(f"{arch}.attention_layer_count", 0) or 0
+            fai = md.get(f"{arch}.full_attention_interval", 0) or 0
+            if not attn_layers and fai and blocks and fai > 1:
+                attn_layers = blocks // fai
             mmproj = find_mmproj(str(f))
             m = {
                 "path": str(f), "name": disp_name, "arch": arch,
@@ -386,6 +692,7 @@ def scan_models():
                 "params": name_label, "ctx_len": md.get(f"{arch}.context_length", 0),
                 "blocks": blocks, "embd": embd, "n_head": n_head, "n_kv": n_kv,
                 "k_len": k_len, "v_len": v_len,
+                "attn_layers": attn_layers,
                 "experts": expert_count, "experts_used": expert_used,
                 "imatrix": bool(md.get("general.quantization_imatrix", False)),
                 "mmproj": mmproj,
@@ -430,25 +737,114 @@ VL_NAME_RE = re.compile(
     r"(?i)(?:vlm|internvl|llava|pixtral|molmo|minicpm-v|vision|visual"
     r"|omni(?![a-z])|vl(?![a-z]))")
 
+_own_pids_cache: dict = {"ts": 0.0, "pids": None}
+_own_vram_cache: dict = {"ts": 0.0, "key": None, "mb": None}
+
+def _own_engine_pids(ttl: float = 3.0) -> set:
+    """Pids of engines this panel manages (llama.cpp incl. adopted, Avalon, Maya) plus their
+    direct children; their VRAM is reclaimable because a relaunch replaces them. Cached for a
+    few seconds: status() probes /health, and the Models tab estimates once per model."""
+    now = time.time()
+    if _own_pids_cache["pids"] is not None and now - _own_pids_cache["ts"] < ttl:
+        return set(_own_pids_cache["pids"])
+    pids: set = set()
+    for getter in (lambda: MGR.status(), lambda: SMGR.status(),
+                   lambda: globals()["MAYA"].status() if "MAYA" in globals() else {}):
+        try:
+            st = getter() or {}
+        except Exception:
+            continue
+        if st.get("running") and st.get("pid"):
+            pids.add(int(st["pid"]))
+    for pid in list(pids):
+        try:
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                pids.update(int(k) for k in (task / "children").read_text().split() if k.isdigit())
+        except OSError:
+            pass
+    _own_pids_cache.update(ts=now, pids=set(pids))
+    return pids
+
+def _own_amd_vram_mb(pids: set) -> int | None:
+    """VRAM the panel's own engines hold on amdgpu (fdinfo), cached a few seconds."""
+    key = tuple(sorted(pids))
+    now = time.time()
+    if _own_vram_cache["key"] == key and now - _own_vram_cache["ts"] < 3.0:
+        return _own_vram_cache["mb"]
+    try:
+        from thermal_guard import proc_vram_mb
+        mb = proc_vram_mb(list(pids))
+    except Exception:
+        mb = None
+    mb = None if mb is None else int(mb)
+    _own_vram_cache.update(ts=now, key=key, mb=mb)
+    return mb
+
+def _weight_split_for(model_meta: dict) -> dict | None:
+    """Expert vs hot-path byte split from the GGUF tensor table (cached by file stat).
+    None for models without a readable file, which keeps the file-size heuristics."""
+    if "weight_split" in model_meta:
+        return model_meta.get("weight_split") or None
+    paths = [sh["path"] for sh in (model_meta.get("shards") or []) if sh.get("path")]
+    if not paths and model_meta.get("path"):
+        paths = [model_meta["path"]]
+    if not paths or not all(Path(p).is_file() for p in paths):
+        return None
+    ws = gguf_tensors.weight_split(paths)
+    if not ws or (ws.get("hot_bytes", 0) + ws.get("expert_bytes", 0)) <= 0:
+        return None
+    return ws
+
 def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
                   ctk: str = "f16", ctv: str = "f16", parallel: int = 1,
                   preset: str = "auto", ncmoe: int = 0,
-                  vit: dict | None = None, srv_running: bool | None = None) -> dict:
-    """Estimate VRAM & RAM footprint in MB for loading `model_meta` with given launch settings."""
-    size_mb = (model_meta.get("size", 0) or 0) / 1048576.0
+                  vit: dict | None = None, srv_running: bool | None = None,
+                  no_kv_offload: bool = False, ubatch: int = 512,
+                  own_pids: set | None = None, reclaim_pids=()) -> dict:
+    """Estimate VRAM & RAM footprint in MB for loading `model_meta` with given launch settings.
+
+    Weights: from the GGUF tensor table when the file is readable (routed experts vs the
+    hot path, input embeddings on the host), else from file-size fractions.
+    Budget: measured per process when the GPU reports it (vram_budget), else the old
+    heuristic. own_pids' VRAM is reclaimable; reclaim_pids adds other processes the caller
+    plans to replace."""
+    MB = 1048576.0
+    size_mb = (model_meta.get("size", 0) or 0) / MB
     blocks = int(model_meta.get("blocks") or 32)
     n_kv = int(model_meta.get("n_kv") or 8)
     k_len = int(model_meta.get("k_len") or 128)
     v_len = int(model_meta.get("v_len") or 128)
+    attn_layers = int(model_meta.get("attn_layers") or 0) or blocks
     moe = bool(model_meta.get("moe"))
     if preset in ("auto", ""):
         preset = "moe-split" if moe else ("vision" if (model_meta.get("vl") and model_meta.get("mmproj")) else "dense-gpu")
 
     eff_ngl = min(blocks, max(0, int(ngl))) if blocks > 0 else 32
     layer_frac = (eff_ngl / blocks) if blocks > 0 else 1.0
+    ws = _weight_split_for(model_meta)
+    staging_mb = 0.0
+    cpu_expert_layers = 0
 
+    if ws:
+        hot_mb = ws["hot_bytes"] / MB
+        per_layer_exp = [b / MB for b in ws.get("per_layer_expert_bytes") or []]
+        if moe and per_layer_exp:
+            n_exp_layers = len(per_layer_exp)
+            if preset == "moe-split" and not (ncmoe and ncmoe > 0):
+                cpu_expert_layers = n_exp_layers          # -ot ".ffn_.*_exps.=CPU"
+            elif ncmoe and ncmoe > 0:
+                cpu_expert_layers = min(n_exp_layers, int(ncmoe))   # first N layers' experts
+            gpu_exp_mb = sum(per_layer_exp[cpu_expert_layers:])
+            if cpu_expert_layers and eff_ngl > 0:
+                # Prompt batches run the CPU experts' matmuls on the GPU (op offload), copying
+                # one layer's expert weights at a time into the compute buffer.
+                staging_mb = max(per_layer_exp[:cpu_expert_layers])
+        else:
+            gpu_exp_mb = ws.get("expert_bytes", 0) / MB
+        weights_vram_mb = (hot_mb + gpu_exp_mb) * layer_frac
+        weights_ram_mb = max(0.0, size_mb - weights_vram_mb)
     # MoE expert split or --n-cpu-moe keeps expert FFN weights (~75% of MoE file) on CPU RAM
-    if preset == "moe-split" and moe:
+    elif preset == "moe-split" and moe:
         weights_vram_mb = size_mb * 0.24 * layer_frac
         weights_ram_mb = size_mb - weights_vram_mb
     elif ncmoe and ncmoe > 0 and moe and blocks > 0:
@@ -464,7 +860,7 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     mm_mb = 0.0
     if model_meta.get("mmproj") and (preset in ("vision", "igpu-vision") or model_meta.get("vl")):
         try:
-            mm_mb = Path(model_meta["mmproj"]).stat().st_size / 1048576.0
+            mm_mb = Path(model_meta["mmproj"]).stat().st_size / MB
         except OSError:
             mm_mb = 600.0
 
@@ -472,12 +868,23 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     vb = KV_TYPE_BYTES.get((ctv or "f16").lower(), 2.0)
     # KV cache scales with total context across slots (llama.cpp -c is total context across slots unless divided,
     # but users often scale -c with parallel; we compute KV for the configured -c plus a small slot overhead).
-    kv_per_tok_bytes = blocks * n_kv * (k_len * kb + v_len * vb)
-    kv_total_mb = (kv_per_tok_bytes * max(512, int(ctx))) / 1048576.0
-    kv_vram_mb = kv_total_mb * layer_frac
-    kv_ram_mb = kv_total_mb * (1.0 - layer_frac)
+    # Only attention layers hold KV: hybrid recurrent stacks report fewer than block_count.
+    kv_per_tok_bytes = attn_layers * n_kv * (k_len * kb + v_len * vb)
+    kv_total_mb = (kv_per_tok_bytes * max(512, int(ctx))) / MB
+    if no_kv_offload:
+        kv_vram_mb, kv_ram_mb = 0.0, kv_total_mb      # --no-kv-offload: KV stays in system RAM
+    else:
+        kv_vram_mb = kv_total_mb * layer_frac
+        kv_ram_mb = kv_total_mb * (1.0 - layer_frac)
 
     compute_mb = 280.0 + (120.0 if int(ctx) >= 32768 else 0.0) + (60.0 * max(0, int(parallel) - 1))
+    if ws:
+        ub = max(32, int(ubatch or 512))
+        if ws.get("n_vocab"):
+            compute_mb += ws["n_vocab"] * ub * 4 / MB          # f32 logits for one ubatch
+        if not no_kv_offload and eff_ngl > 0:
+            compute_mb += max(512, int(ctx)) * ub * 2 / MB      # f16 KQ mask over the context
+        compute_mb += staging_mb
     total_vram_mb = round(weights_vram_mb + mm_mb + kv_vram_mb + (compute_mb if eff_ngl > 0 else 0))
     total_ram_mb = round(weights_ram_mb + kv_ram_mb + 250.0)
 
@@ -485,25 +892,37 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     if vit is None:
         vit = vitals()
     igpu = preset.startswith("igpu")
+    reserve_mb = int(CFG.get("vram_reserve_mb", 512) or 512)
+    bud = None
     if igpu:
         _, free_mib = igpu_device()
         budget_mb = free_mib or int(vit.get("mem", {}).get("total_gb", 16) * 1024 * 0.6)
         device_label = "iGPU (780M)"
     elif "gpu" in vit and vit["gpu"].get("total_mb"):
         g = vit["gpu"]
-        # If our own managed server is currently holding VRAM, count its VRAM as reclaimable on reload
-        if srv_running is None:
-            srv_running = MGR.status().get("running") or SMGR.status().get("running")
-        used_other = 0 if srv_running else min(g.get("used_mb", 0), 1024)
-        budget_mb = max(0, g["total_mb"] - used_other)
         device_label = g.get("name", "dGPU VRAM")
+        measurable = isinstance(g.get("procs"), list) or g.get("source") == "amdgpu-sysfs"
+        if measurable:
+            if own_pids is None:
+                own_pids = set() if srv_running is False else _own_engine_pids()
+            if g.get("source") == "amdgpu-sysfs":
+                g = {**g, "own_vram_mb": _own_amd_vram_mb(set(own_pids)) if own_pids else 0}
+            bud = vram_budget.compute_budget(g, own_pids, reclaim_pids, reserve_mb)
+        if bud:
+            budget_mb = bud["budget_mb"]
+        else:
+            # Nothing attributable: our own managed server's VRAM is reclaimable on reload,
+            # and anything else is assumed to be at most 1 GB.
+            if srv_running is None:
+                srv_running = MGR.status().get("running") or SMGR.status().get("running")
+            used_other = 0 if srv_running else min(g.get("used_mb", 0), 1024)
+            budget_mb = max(0, g["total_mb"] - used_other)
     else:
         budget_mb = int(vit.get("mem", {}).get("total_gb", 16) * 1024 * 0.75)
         device_label = "Unified / System RAM"
 
-    reserve_mb = int(CFG.get("vram_reserve_mb", 512) or 512)
-    usable_mb = max(512, budget_mb - reserve_mb)
-    ratio = total_vram_mb / usable_mb if usable_mb > 0 else 1.0
+    usable_mb = bud["usable_mb"] if bud else max(512, budget_mb - reserve_mb)
+    ratio = total_vram_mb / usable_mb if usable_mb > 0 else 99.0
     if ratio <= 0.85:
         status, badge = "fit", "Comfortably fits"
     elif ratio <= 1.0:
@@ -514,8 +933,14 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     return {
         "weights_vram_mb": round(weights_vram_mb + mm_mb),
         "kv_vram_mb": round(kv_vram_mb),
+        "kv_total_mb": round(kv_total_mb),
+        "kv_ram_mb": round(kv_ram_mb),
+        "kv_offloaded": not no_kv_offload,
         "compute_vram_mb": round(compute_mb if eff_ngl > 0 else 0),
         "compute_mb": round(compute_mb if eff_ngl > 0 else 0),
+        "expert_staging_mb": round(staging_mb),
+        "cpu_expert_layers": cpu_expert_layers,
+        "weights_source": "gguf tensor table" if ws else "file size",
         "total_vram_mb": total_vram_mb,
         "vram_used_mb": total_vram_mb,
         "total_ram_mb": total_ram_mb,
@@ -524,6 +949,8 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
         "usable_mb": round(usable_mb),
         "device": device_label,
         "budget_source": device_label,
+        "vram_budget": bud,
+        "budget_breakdown": bud["text"] if bud else None,
         # Same denominator as `status`/`badge` above: the reserve is what the verdict is
         # measured against, so a "Tight fit" badge can't sit next to a smaller percentage.
         "pct": min(999, round(100 * total_vram_mb / max(1, usable_mb))),
@@ -613,7 +1040,7 @@ def recommend_model_config(model_meta: dict, target: str = "balanced") -> dict:
         if d:
             draft = d
             notes.append("Draft/MTP file found beside the weights — speculative decoding "
-                         "enabled (--model-draft --draft-max 16).")
+                         "enabled (--model-draft --spec-draft-n-max 16).")
     return {
         "preset": preset, "ctx": ctx, "ngl": ngl, "threads": phys_threads,
         "fa": "on", "ctk": ctk, "ctv": ctv, "parallel": parallel,
@@ -661,6 +1088,8 @@ def _redact_cmd(text: str) -> str:
     these strings, so masking is safe at every exposure point."""
     return _SECRET_ARG_RE.sub(r"\1***", text)
 
+import router_mode   # noqa: E402  F3 router mode (multi-model llama-server)
+
 class ServerManager:
     def __init__(self):
         self.proc = None
@@ -669,30 +1098,51 @@ class ServerManager:
         self.last_active = time.time()
         self.last_tok_s = 0.0
         self.last_prompt_s = 0.0
+        self.last_exit = None   # {rc, ts, model, tail} of the last exit the panel didn't ask for
+        self._log_gen = 0       # bumps per launch so an old log follower stops
+        self._idle_tok = None   # token counters at the last watchdog tick
         self._load_state()
         threading.Thread(target=self._idle_watchdog, daemon=True).start()
 
     def touch(self):
         self.last_active = time.time()
 
+    def _idle_tick(self):
+        mins = int(CFG.get("idle_unload_min", 0) or 0)
+        if mins <= 0 or not self.info:
+            self._idle_tok = None
+            return
+        if self.info.get("mode") == "router":   # the router unloads models itself (LRU)
+            return
+        st = self.status()
+        if not st.get("running"):
+            return
+        # Agents talk to :883x directly, bypassing the panel's touch(); the server's own
+        # token counters are the only sign of that traffic.
+        tel = self.telemetry(st["port"])
+        tok = int(tel.get("tokens_predicted_total") or 0) + int(tel.get("tokens_prompted_total") or 0)
+        if self._idle_tok is not None and tok > self._idle_tok:
+            self.touch()
+        self._idle_tok = tok
+        if time.time() - self.last_active < mins * 60:
+            return
+        # Don't unload if a slot is currently processing
+        if tel.get("active_slots", 0) > 0:
+            self.touch()
+            return
+        with ENGINE_LOCK:
+            # Re-check under the lock: a start/stop may have run since the probe above.
+            if not self.info or self.info.get("pid") != st.get("pid") \
+                    or time.time() - self.last_active < mins * 60:
+                return
+            self.log(f"idle watchdog: unloading {st.get('alias')} after {mins}m of inactivity")
+            self.stop()
+
     def _idle_watchdog(self):
         while True:
             time.sleep(15)
             try:
-                mins = int(CFG.get("idle_unload_min", 0) or 0)
-                if mins <= 0 or not self.info:
-                    continue
-                idle = time.time() - self.last_active
-                if idle >= mins * 60:
-                    st = self.status()
-                    if st.get("running"):
-                        # Don't unload if a slot is currently processing
-                        tel = self.telemetry(st["port"])
-                        if tel.get("active_slots", 0) > 0:
-                            self.touch()
-                            continue
-                        self.log(f"idle watchdog: unloading {st.get('alias')} after {mins}m of inactivity")
-                        self.stop()
+                self._idle_tick()
             except Exception:
                 pass
 
@@ -701,33 +1151,56 @@ class ServerManager:
             try:
                 st = json.loads(STATE_PATH.read_text())
                 pid, port = st.get("pid"), st.get("port")
-                if pid and port and self._health(port, timeout=1.0):
+                if pid and "boot_id" in st and not _identity_ok(st, st.get("cmd_marker") or ""):
+                    self.log("discarding stale state: pid %s is not the server that wrote it" % pid)
+                    STATE_PATH.unlink(missing_ok=True)
+                elif pid and port and self._health(port, timeout=1.0):
                     self.proc = None
                     self.info = {**st, "adopted": True}
                     self.last_active = time.time()
                     self.log("adopted running server pid=%s port=%s" % (pid, port))
+                    self._follow_adopted()
                 elif pid and not _pid_alive(pid):
                     self.log("discarding stale state: pid %s is gone" % pid)
                     STATE_PATH.unlink(missing_ok=True)
             except Exception:
                 pass
 
+    def _follow_adopted(self):
+        """After a panel restart, keep the adopted server's log flowing into logbuf."""
+        lp = self.info.get("log")
+        if not lp or not Path(lp).exists():
+            return
+        # Replay the recent tail (logbuf is bounded), then keep following from there.
+        self._start_follower(Path(lp), max(0, os.path.getsize(lp) - 65536), None, self.info.get("pid"))
+
+    def _start_follower(self, path: Path, offset: int, proc, pid):
+        self._log_gen += 1
+        gen = self._log_gen
+        alive = (lambda: proc.poll() is None) if proc is not None else (lambda: _pid_alive(pid))
+        threading.Thread(target=_follow_engine_log, daemon=True,
+                         args=(path, offset, self._ingest_line,
+                               lambda: self._log_gen == gen and alive())).start()
+
     @staticmethod
     def _discover_running():
-        """Find every running llama-server process via /proc; parse model, port, preset."""
-        if not Path("/proc").is_dir():
+        """Find every running llama-server process via /proc; parse model, port, preset.
+        Only the configured server binary counts, and never Avalon's port: Avalon's fork is
+        also named llama-server, and adopting it here let llama.cpp Stop kill Avalon."""
+        if not Path(_PROC_ROOT).is_dir():
             return []
+        want_bin = os.path.realpath(str(CFG.get("server_binary") or BIN))
         clk = os.sysconf("SC_CLK_TCK") or 100
         btime = 0
         try:
-            with open("/proc/stat") as f:
+            with open(os.path.join(_PROC_ROOT, "stat")) as f:
                 for ln in f:
                     if ln.startswith("btime"):
                         btime = int(ln.split()[1]); break
         except OSError:
             pass
         out = []
-        for pdir in Path("/proc").iterdir():
+        for pdir in Path(_PROC_ROOT).iterdir():
             if not pdir.name.isdigit():
                 continue
             try:
@@ -757,7 +1230,14 @@ class ServerManager:
                 elif a == "-ot":
                     ot = True
                 i += 1
-            if not (model and port):
+            if not (model and port) or port == AVALON_PORT:
+                continue
+            try:
+                exe = os.readlink(pdir / "exe").removesuffix(" (deleted)")
+            except OSError:
+                exe = ""
+            a0 = argv[0] if os.path.isabs(argv[0]) else ""
+            if want_bin not in {os.path.realpath(p) for p in (exe, a0) if p}:
                 continue
             if ot:
                 preset = "moe-split"
@@ -801,6 +1281,9 @@ class ServerManager:
                 return {"ready": False}
             port = st["port"]
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        # F3 router mode: the router proxies /slots and /metrics to one child, named by ?model=
+        rmodel = router_mode.model_for(port)
+        params = {"model": rmodel} if rmodel else None
         out = {
             "ready": True, "port": port,
             "active_slots": 0, "total_slots": 0,
@@ -813,7 +1296,7 @@ class ServerManager:
             "slots": [],
         }
         try:
-            r = httpx.get(f"http://127.0.0.1:{port}/slots", headers=headers, timeout=1.2)
+            r = httpx.get(f"http://127.0.0.1:{port}/slots", headers=headers, params=params, timeout=1.2)
             if r.status_code == 200 and isinstance(r.json(), list):
                 slots = r.json()
                 out["total_slots"] = len(slots)
@@ -846,7 +1329,7 @@ class ServerManager:
         except Exception:
             pass
         try:
-            r = httpx.get(f"http://127.0.0.1:{port}/metrics", headers=headers, timeout=1.2)
+            r = httpx.get(f"http://127.0.0.1:{port}/metrics", headers=headers, params=params, timeout=1.2)
             if r.status_code == 200:
                 seen = set()
                 for ln in r.text.splitlines():
@@ -906,7 +1389,7 @@ class ServerManager:
             alive = (self.proc and self.proc.poll() is None) or _pid_alive(pid)
             if alive:
                 idle_sec = int(max(0, time.time() - self.last_active))
-                return {
+                return router_mode.annotate_status(i, {
                     "running": True, "pid": pid, "alias": i.get("alias"), "model": i.get("model"),
                     "port": i.get("port"), "preset": i.get("preset"), "ctx": i.get("ctx"),
                     "host": i.get("host") or _host_from_cmd(i.get("cmd", "")),
@@ -918,8 +1401,9 @@ class ServerManager:
                     "idle_unload_min": idle_min,
                     "idle_remaining_s": max(0, idle_min * 60 - idle_sec) if idle_min > 0 else None,
                     "ready": self._health(i["port"], timeout=1.0), "adopted": i.get("adopted", False),
-                }
+                })
             self.log("server pid %s exited" % pid)
+            self._record_exit(i)
             self.info = {}
             STATE_PATH.unlink(missing_ok=True)
             i = {}
@@ -939,9 +1423,12 @@ class ServerManager:
                 i = self.info
                 break
         if not i:
-            return {"running": False, "configured_host": model_server_host()}
+            out = {"running": False, "configured_host": model_server_host()}
+            if self.last_exit:
+                out["last_exit"] = self.last_exit
+            return out
         idle_sec = int(max(0, time.time() - self.last_active))
-        return {
+        return router_mode.annotate_status(i, {
             "running": True, "pid": i.get("pid"), "alias": i.get("alias"), "model": i.get("model"),
             "port": i.get("port"), "preset": i.get("preset"), "ctx": i.get("ctx"),
             "host": i.get("host") or _host_from_cmd(i.get("cmd", "")),
@@ -953,7 +1440,7 @@ class ServerManager:
             "idle_unload_min": idle_min,
             "idle_remaining_s": max(0, idle_min * 60 - idle_sec) if idle_min > 0 else None,
             "ready": self._health(i["port"], timeout=1.0), "adopted": i.get("adopted", False),
-        }
+        })
 
     def build_args(self, model: str, preset: str = "auto", extra_args: str = "",
                    ctx: int | None = None, ngl: int | None = None, threads: int | None = None,
@@ -963,7 +1450,7 @@ class ServerManager:
                    draft: str = "", draft_max: int = 16, draft_min: int = 0,
                    ot: str = "", tensor_split: str = "", tbatch: int | None = None,
                    keep: int | None = None, jinja: str = "on",
-                   port: int | None = None, host: str | None = None):
+                   port: int | None = None, host: str | None = None, knobs: dict | None = None, rpc: str | bool = ""):
         mp = Path(model)
         meta = next((m for m in scan_models()["models"] if m["path"] == model), None)
         igpu = preset.startswith("igpu")
@@ -1055,7 +1542,11 @@ class ServerManager:
                 raise HTTPException(400, f"draft model not found: {dp}")
             if caps.get("draft"):
                 args += ["--model-draft", str(dp)]
-                if caps.get("draft_max"):
+                if caps.get("spec_draft_n_max"):
+                    args += ["--spec-draft-n-max", str(max(1, int(draft_max)))]
+                    if caps.get("spec_draft_n_min"):
+                        args += ["--spec-draft-n-min", str(max(0, int(draft_min)))]
+                elif caps.get("draft_max"):
                     args += ["--draft-max", str(max(1, int(draft_max))),
                              "--draft-min", str(max(0, int(draft_min)))]
         mm = find_mmproj(model)
@@ -1063,21 +1554,42 @@ class ServerManager:
             raise HTTPException(400, "vision preset needs an mmproj file next to the model")
         if mm:
             args += ["--mmproj", mm]
+        args += launch_knobs.extra_args({"draft": draft, "knobs": knobs or {}},
+                                        launch_knobs.knob_caps(binary, caps))
         if extra_args:
             args += extra_args.split()
+        if rpc is True:   # saved profiles / launch_opts keep the checkbox; resolve hosts now
+            rpc = remote_engines.rpc_endpoints()
+        args += remote_engines.rpc_args(rpc if isinstance(rpc, str) else "", caps)   # EXPERIMENTAL (F4)
         if port is not None:
             args += ["--port", str(port)]
         return args, preset, eff_ctx
 
+    @_engine_locked
     def start(self, model, preset="auto", extra_args="", ctx=None, ngl=None, threads=None,
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
-              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True):
+              ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True,
+              knobs=None, router=False, rpc=""):
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
+        if router:   # F3: llama-server --models-preset instead of -m
+            return self._start_router(model, save_profile, dict(
+                preset=preset, extra_args=extra_args, ctx=ctx, ngl=ngl, threads=threads, fa=fa,
+                ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch, ncmoe=ncmoe,
+                mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
+                draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
+                jinja=jinja, knobs=knobs))
         if preset not in ("cpu-only",) and not str(preset).startswith("igpu"):
-            if MAYA.status().get("running"):
-                raise HTTPException(409, "Stop Maya first — this model needs its GPU VRAM.")
+            busy = _gpu_busy("llama")
+            if busy:
+                raise HTTPException(409, f"Stop {busy} first — this model needs its GPU VRAM.")
         if self.status()["running"]:
             self.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc)   # never orphan a child the panel still owns
+        self.proc = None
         mp = Path(model)
         if not mp.exists():
             raise HTTPException(404, f"model not found: {model}")
@@ -1093,7 +1605,7 @@ class ServerManager:
             fa=fa, ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch,
             ncmoe=ncmoe, mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
             draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
-            jinja=jinja, port=port,
+            jinja=jinja, port=port, knobs=knobs, rpc=rpc,
         )
         if save_profile:
             profs = _read_json(LAUNCH_PROFILES_PATH, {})
@@ -1104,7 +1616,7 @@ class ServerManager:
                 "mlock": mlock, "no_mmap": no_mmap, "extra_args": extra_args,
                 "draft": draft, "draft_max": draft_max, "draft_min": draft_min,
                 "ot": ot, "tensor_split": tensor_split, "tbatch": tbatch, "keep": keep,
-                "jinja": jinja,
+                "jinja": jinja, "knobs": knobs or {}, "rpc": bool(rpc),
                 "updated_at": time.time(),
             }
             _write_json(LAUNCH_PROFILES_PATH, profs)
@@ -1113,17 +1625,22 @@ class ServerManager:
         mmeta.setdefault("recents", {})[model] = time.time()
         _write_json(MODEL_META_PATH, mmeta)
 
-        cmd_str = " ".join(args)
+        cmd_str = shlex.join(args)
         self.log("starting: " + cmd_str)
+        log_fh = _open_engine_log(LLAMA_LOG_PATH)
         try:
-            self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         text=True, errors="replace")
+            self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
         except FileNotFoundError:
             raise HTTPException(503, f"llama-server binary not found at {args[0]} — check Settings")
-        threading.Thread(target=self._pump_logs, daemon=True).start()
+        finally:
+            log_fh.close()
+        self.last_exit = None
+        self._idle_tok = None
         self.last_active = time.time()
         self.last_tok_s = 0.0
         self.last_prompt_s = 0.0
+        self._start_follower(LLAMA_LOG_PATH, 0, self.proc, self.proc.pid)
         eff_host = _host_from_cmd(cmd_str)
         launch_opts = {
             "preset": preset, "extra_args": extra_args, "ctx": eff_ctx, "ngl": ngl,
@@ -1131,16 +1648,76 @@ class ServerManager:
             "batch": batch, "ubatch": ubatch, "ncmoe": ncmoe, "mlock": mlock,
             "no_mmap": no_mmap, "draft": draft, "draft_max": draft_max,
             "draft_min": draft_min, "ot": ot, "tensor_split": tensor_split,
-            "tbatch": tbatch, "keep": keep, "jinja": jinja,
+            "tbatch": tbatch, "keep": keep, "jinja": jinja, "knobs": knobs or {},
+            "rpc": bool(rpc),
         }
         self.info = {"pid": self.proc.pid, "port": port, "alias": mp.stem, "model": model,
                      "preset": resolved_preset, "ctx": eff_ctx, "host": eff_host,
                      "cmd": _redact_cmd(cmd_str), "launch_opts": launch_opts,
+                     "log": str(LLAMA_LOG_PATH),
                      "started_at": time.time(), "adopted": False}
         self._save_state()
         return self.status()
 
+    @_engine_locked
+    def _start_router(self, model: str = "", save_profile: bool = True, opts: dict | None = None):
+        """Router mode launch (F3): same lock, GPU and thermal guards as start(); `model`, if
+        given, gets its profile saved and load-on-startup in the generated preset."""
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
+        busy = _gpu_busy("llama")
+        if busy:
+            raise HTTPException(409, f"Stop {busy} first — this model needs its GPU VRAM.")
+        if model and not Path(model).exists():
+            raise HTTPException(404, f"model not found: {model}")
+        if self.status()["running"]:
+            self.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc)
+        self.proc = None
+        if model:
+            if save_profile and opts:
+                profs = _read_json(LAUNCH_PROFILES_PATH, {})
+                profs[model] = {**opts, "updated_at": time.time()}
+                _write_json(LAUNCH_PROFILES_PATH, profs)
+            mmeta = _read_json(MODEL_META_PATH, {"pins": [], "recents": {}})
+            mmeta.setdefault("recents", {})[model] = time.time()
+            _write_json(MODEL_META_PATH, mmeta)
+        base_port = int(CFG.get("port_base", 8830) or 8830)
+        port = next((p for p in range(base_port, base_port + 10) if not self._port_busy(p)), None)
+        if port is None:
+            raise HTTPException(500, "no free child port")
+        binary = CFG.get("server_binary", BIN)
+        args = router_mode.prepare_launch(binary, port, model_server_host(), model)
+        cmd_str = shlex.join(args)
+        self.log("starting router: " + cmd_str)
+        log_fh = _open_engine_log(LLAMA_LOG_PATH)
+        try:
+            self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+        except FileNotFoundError:
+            raise HTTPException(503, f"llama-server binary not found at {args[0]} — check Settings")
+        finally:
+            log_fh.close()
+        self.last_exit = None
+        self._idle_tok = None
+        self.last_active = time.time()
+        self.last_tok_s = self.last_prompt_s = 0.0
+        self._start_follower(LLAMA_LOG_PATH, 0, self.proc, self.proc.pid)
+        self.info = {"pid": self.proc.pid, "port": port, "alias": "router", "model": "",
+                     "mode": "router", "preset": "router", "ctx": None,
+                     "preset_file": str(router_mode.preset_path()),
+                     "host": _host_from_cmd(cmd_str), "cmd": _redact_cmd(cmd_str),
+                     "log": str(LLAMA_LOG_PATH), "started_at": time.time(), "adopted": False}
+        self._save_state()
+        return self.status()
+
+    @_engine_locked
     def restart(self):
+        if self.info.get("mode") == "router":
+            self.stop()
+            return {"restarted": True, "status": self.start("", router=True)}
         st = self.status()
         if not st.get("running") or not st.get("model"):
             return {"restarted": False, "reason": "not running"}
@@ -1154,7 +1731,7 @@ class ServerManager:
             opts = {k: saved[k] for k in (
                 "preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv",
                 "parallel", "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft",
-                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja",
+                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs", "rpc",
             ) if k in saved}
             if "preset" not in opts and st.get("preset") and st["preset"] != "external":
                 opts["preset"] = st["preset"]
@@ -1167,28 +1744,48 @@ class ServerManager:
         with socket.socket() as s:
             return s.connect_ex(("127.0.0.1", port)) == 0
 
-    def _pump_logs(self):
-        proc = self.proc
-        for line in proc.stdout:
-            s = _redact_cmd(line.rstrip())
-            self.logbuf.append(s)
-            # Parse tok/s from llama-server log lines when /metrics isn't scraped yet
-            m = re.search(r"eval time\s*=.*?\(\s*([0-9.]+)\s*tokens per second\)", s)
-            if m:
-                try:
-                    v = float(m.group(1))
-                    if "prompt eval" in s:
-                        self.last_prompt_s = v
-                    else:
-                        self.last_tok_s = v
-                except ValueError:
-                    pass
+    def _ingest_line(self, line):
+        s = _redact_cmd(line.rstrip())
+        self.logbuf.append(s)
+        # Parse tok/s from llama-server log lines when /metrics isn't scraped yet
+        # llama.cpp prints "( 2.00 ms per token, 42.50 tokens per second)"
+        m = re.search(r"eval time\s*=.*?[(,]\s*([0-9.]+)\s*tokens per second\)", s)
+        if m:
+            try:
+                v = float(m.group(1))
+                if "prompt eval" in s:
+                    self.last_prompt_s = v
+                else:
+                    self.last_tok_s = v
+            except ValueError:
+                pass
 
+    def _record_exit(self, i: dict):
+        """Remember why a tracked server went away (crash during load, OOM, ...) for the UI.
+        Panel-initiated stops never land here as a 'last_exit'."""
+        pid = i.get("pid")
+        if not pid or pid == getattr(self, "_stop_pid", None):
+            return
+        rc = None
+        if self.proc is not None and self.proc.pid == pid:
+            rc = self.proc.returncode
+        if pid in _REAPED:
+            rc = _REAPED[pid] if _REAPED[pid] is not None else rc
+        lp = i.get("log")
+        lines = _tail_file_lines(Path(lp), 200) if lp and Path(lp).exists() else list(self.logbuf)
+        self.last_exit = {"rc": rc, "ts": time.time(), "model": i.get("model") or "",
+                          "tail": _exit_tail(lines)}
+
+    @_engine_locked
     def stop(self):
         i = self.info
         if not i:
             return {"stopped": False}
         pid = i.get("pid")
+        self._stop_pid = pid
+        self.last_exit = None
+        if self.proc is not None and pid == self.proc.pid:
+            _stop_popen(self.proc)
         if pid and _pid_alive(pid):
             try: os.kill(pid, signal.SIGTERM)
             except ProcessLookupError: pass
@@ -1207,13 +1804,23 @@ class ServerManager:
                 except ProcessLookupError: pass
                 except PermissionError:
                     self.log(f"pid {pid} survived SIGTERM and cannot be SIGKILLed (foreign owner)")
+            _reap(pid)
         self.log(f"stopped {i.get('alias')} (pid {pid})")
         self.proc, self.info = None, {}
+        self.last_exit = None
         STATE_PATH.unlink(missing_ok=True)
         return {"stopped": True}
 
     def _save_state(self):
-        STATE_PATH.write_text(json.dumps(self.info))
+        st = dict(self.info)
+        if st.get("pid") and "boot_id" not in st:
+            st.update(_proc_identity(st["pid"], os.path.basename(str(CFG.get("server_binary") or BIN))))
+            if st.get("starttime"):
+                self.info.update({k: st[k] for k in ("boot_id", "starttime", "cmd_marker")})
+            else:   # no /proc: nothing to verify against later
+                for k in ("boot_id", "starttime", "cmd_marker"):
+                    st.pop(k, None)
+        _atomic_write(STATE_PATH, json.dumps(st))
 
 MGR = ServerManager()
 
@@ -1346,6 +1953,52 @@ AVALON_PROFILES = {
     },
 }
 
+_SYS_DRM = "/sys/class/drm"
+_SYS_PCI = "/sys/bus/pci/devices"
+_EGPU_TTL = 300.0
+_egpu_cache: dict = {"at": 0.0, "dev": None, "warning": None}
+
+def _egpu_device() -> Path | None:
+    """sysfs device dir of the eGPU the VRAM guard watches. CFG['egpu_pci'] (e.g.
+    "0000:03:00.0") wins; otherwise the amdgpu card with the largest mem_info_vram_total,
+    since the iGPU only has its BIOS carve-out. That heuristic is unverified on hardware:
+    if the carve-out ever exceeds the eGPU's VRAM, set egpu_pci. Cached for _EGPU_TTL."""
+    now = time.time()
+    if _egpu_cache["at"] and now - _egpu_cache["at"] < _EGPU_TTL:
+        return _egpu_cache["dev"]
+    dev, warning = None, None
+    pin = str(CFG.get("egpu_pci") or "").strip()
+    if pin:
+        cand = Path(_SYS_PCI, pin)
+        if (cand / "mem_info_vram_used").exists():
+            dev = cand
+        else:
+            warning = f"egpu_pci {pin} has no mem_info_vram_used; VRAM conflict guard is off"
+    else:
+        best = -1
+        for total in sorted(Path(_SYS_DRM).glob("card*/device/mem_info_vram_total")):
+            try:
+                n = int(total.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if n > best:
+                best, dev = n, total.parent
+        if dev is not None:
+            try:
+                dev = dev.resolve()
+            except OSError:
+                pass
+        else:
+            warning = "no amdgpu card with mem_info_vram_total found; VRAM conflict guard is off"
+    if warning and warning != _egpu_cache.get("warning"):
+        print(f"panel: {warning}", flush=True)
+    _egpu_cache.update(at=now, dev=dev, warning=warning)
+    return dev
+
+def _egpu_warning() -> str | None:
+    _egpu_device()
+    return _egpu_cache.get("warning")
+
 class AvalonManager:
     """Runs the Avalon llama-server (Qwen3.8-Flash-Next 125B) on port 8086."""
 
@@ -1353,6 +2006,9 @@ class AvalonManager:
         self.proc = None
         self.info = {}   # profile, pid, started_at, adopted, cmd
         self.logbuf = deque(maxlen=400)
+        self.last_exit = None
+        self._log_gen = 0
+        self._stop_pid = None
         self._load_state()
 
     def _load_state(self):
@@ -1361,12 +2017,26 @@ class AvalonManager:
         try:
             st = json.loads(AVALON_STATE_PATH.read_text())
             pid = st.get("pid")
-            if pid and _pid_alive(pid):
+            if pid and _identity_ok(st, st.get("cmd_marker") or AVALON_BIN):
                 self.proc = None
                 self.info = {**st, "adopted": True}
                 self.log(f"adopted running avalon pid={pid} profile={st.get('profile')}")
+                lp = st.get("log")
+                if lp and Path(lp).exists():
+                    self._start_follower(Path(lp), max(0, os.path.getsize(lp) - 65536), None, pid)
+            else:
+                self.log(f"discarding stale avalon state: pid {pid} is gone or not the server that wrote it")
+                AVALON_STATE_PATH.unlink(missing_ok=True)
         except Exception:
             pass
+
+    def _start_follower(self, path: Path, offset: int, proc, pid):
+        self._log_gen += 1
+        gen = self._log_gen
+        alive = (lambda: proc.poll() is None) if proc is not None else (lambda: _pid_alive(pid))
+        threading.Thread(target=_follow_engine_log, daemon=True,
+                         args=(path, offset, lambda ln: self.logbuf.append(_redact_cmd(ln.rstrip())),
+                               lambda: self._log_gen == gen and alive())).start()
 
     def log(self, line):
         self.logbuf.append(f"[{time.strftime('%H:%M:%S')}] {_redact_cmd(line)}")
@@ -1392,11 +2062,29 @@ class AvalonManager:
             pid = st.get("pid")
             alive = (self.proc and self.proc.poll() is None) or _pid_alive(pid)
             if not alive:
-                return {"running": False, "last_exit": True, "profile": st.get("profile")}
+                self.log(f"avalon pid {pid} exited")
+                if pid != self._stop_pid:
+                    rc = self.proc.returncode if (self.proc is not None and self.proc.pid == pid) else None
+                    if _REAPED.get(pid) is not None:
+                        rc = _REAPED[pid]
+                    lp = st.get("log")
+                    lines = _tail_file_lines(Path(lp), 200) if lp and Path(lp).exists() else list(self.logbuf)
+                    self.last_exit = {"rc": rc, "ts": time.time(), "model": st.get("model") or "",
+                                      "profile": st.get("profile"), "tail": _exit_tail(lines)}
+                self.proc, self.info = None, {}
+                AVALON_STATE_PATH.unlink(missing_ok=True)
+                st = {}
         state, detail = self._health(timeout=1.0)
+        warn = _egpu_warning()
         if state == "down" and not st:
-            return {"running": False}
-        return {
+            out: dict = {"running": False}
+            if self.last_exit:
+                out["last_exit"] = self.last_exit
+                out["profile"] = self.last_exit.get("profile")
+            if warn:
+                out["gpu_warning"] = warn
+            return out
+        out = {
             "running": True, "state": state,
             "pid": st.get("pid"), "profile": st.get("profile"), "port": AVALON_PORT,
             "host": st.get("host") or _host_from_cmd(st.get("cmd", "")),
@@ -1405,6 +2093,9 @@ class AvalonManager:
             "cmd": st.get("cmd", ""),
             "adopted": st.get("adopted", False),
         }
+        if warn:
+            out["gpu_warning"] = warn
+        return out
 
     def build_args(self, profile: str, tune_override: dict | None = None, target: dict | None = None) -> list[str]:
         p = AVALON_PROFILES.get(profile) or AVALON_PROFILES["flagship"]
@@ -1461,7 +2152,11 @@ class AvalonManager:
                 args += ["--api-key", CFG["avalon_api_key"]]
         return args
 
+    @_engine_locked
     def start(self, profile: str, tune: dict | None = None):
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
         p = AVALON_PROFILES.get(profile)
         if not p:
             raise HTTPException(400, f"unknown avalon profile: {profile}")
@@ -1470,12 +2165,17 @@ class AvalonManager:
             raise HTTPException(503, "Avalon build not found — build ~/avalon first (cmake --build build --target llama-server).")
         if not tgt["model"] or not tgt["model"].exists():
             raise HTTPException(404, "no Flash-Next pack detected in the model dirs — finish a download first or set avalon_model in config.json.")
-        if p["exclusive"] and MAYA.status().get("running"):
-            raise HTTPException(409, "Stop Maya first — Avalon needs its GPU VRAM.")
-        if p["exclusive"] and self._gpu_conflict():
+        if p["exclusive"]:
+            busy = _gpu_busy("avalon")
+            if busy:
+                raise HTTPException(409, f"Stop {busy} first — Avalon needs its GPU VRAM.")
+        if p["exclusive"] and not self.status().get("running") and self._gpu_conflict() is True:
             raise HTTPException(409, "Stop the llama.cpp server first — this profile needs its VRAM.")
         if self.status()["running"] or not self._port_free():
             self.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc, group=True)   # never orphan a child the panel still owns
+        self.proc = None
         for _ in range(150):
             if self._port_free():
                 break
@@ -1486,45 +2186,45 @@ class AvalonManager:
             CFG.setdefault("avalon_tune", {})[profile] = tune
             _save_config_secure()
         args = self.build_args(profile, tune, target=tgt)
-        cmd_str = " ".join(args)
+        cmd_str = shlex.join(args)
         self.log(f"starting profile {profile}{' [lan]' if CFG.get('avalon_lan') else ''}: {cmd_str}")
-        self.proc = subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace", start_new_session=True)
-        threading.Thread(target=self._pump_logs, daemon=True).start()
+        log_fh = _open_engine_log(AVALON_LOG_PATH)
+        try:
+            self.proc = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+        finally:
+            log_fh.close()
+        self.last_exit = None
+        self._start_follower(AVALON_LOG_PATH, 0, self.proc, self.proc.pid)
         self.info = {"profile": profile, "pid": self.proc.pid, "cmd": _redact_cmd(cmd_str),
-                     "host": _host_from_cmd(cmd_str),
+                     "host": _host_from_cmd(cmd_str), "model": str(tgt["model"]),
+                     "log": str(AVALON_LOG_PATH),
                      "started_at": time.time(), "adopted": False}
         self._save_state()
         return self.status()
 
-    def _pump_logs(self):
-        proc = self.proc
-        for line in proc.stdout:
-            self.logbuf.append(_redact_cmd(line.rstrip()))
-
+    @_engine_locked
     def stop(self):
         st = self.info
         pid = st.get("pid")
+        self._stop_pid = pid
+        self.last_exit = None
         killed = False
+        if pid and self.proc is not None and self.proc.pid == pid:
+            _stop_popen(self.proc, timeout=10.0, group=True)
         if pid and _pid_alive(pid):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                try: os.kill(pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError): pass
+            _signal_group(pid, signal.SIGTERM)
             for _ in range(100):
                 if not (_pid_alive(pid) and not self._port_free()):
                     killed = True
                     break
                 time.sleep(0.1)
             if not killed:
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    try: os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError): pass
+                _signal_group(pid, signal.SIGKILL)
+            _reap(pid)
+            killed = True
+        elif pid and self.proc is not None and self.proc.pid == pid:
             killed = True
         self.log(f"stopped avalon (pid {pid})" if killed else "avalon not running")
         self.proc, self.info = None, {}
@@ -1571,11 +2271,18 @@ class AvalonManager:
 
     @staticmethod
     def _gpu_conflict():
-        """True if the eGPU holds a meaningful VRAM reservation (another server resident)."""
+        """True if the eGPU holds a meaningful VRAM reservation (another server resident),
+        False if not, "unknown" if the eGPU could not be found or read. Callers treat
+        "unknown" as no conflict (compare with `is True`) and surface _egpu_warning()."""
+        dev = _egpu_device()
+        if dev is None:
+            return "unknown"
         try:
-            used = int(Path("/sys/bus/pci/devices/0000:03:00.0/mem_info_vram_used").read_text())
+            used = int((dev / "mem_info_vram_used").read_text())
         except Exception:
-            return False
+            _egpu_cache["at"] = 0.0      # card may have been re-enumerated: rediscover next time
+            _egpu_cache["warning"] = f"eGPU VRAM unreadable at {dev}; VRAM conflict guard is off"
+            return "unknown"
         return used > 3 * 1024**3
 
     @staticmethod
@@ -1584,7 +2291,13 @@ class AvalonManager:
             return s.connect_ex(("127.0.0.1", AVALON_PORT)) != 0
 
     def _save_state(self):
-        AVALON_STATE_PATH.write_text(json.dumps(self.info))
+        st = dict(self.info)
+        if st.get("pid") and "boot_id" not in st:
+            ident = _proc_identity(st["pid"], AVALON_BIN)
+            if ident["starttime"]:
+                st.update(ident)
+                self.info.update(ident)
+        _atomic_write(AVALON_STATE_PATH, json.dumps(st))
 
 SMGR = AvalonManager()
 
@@ -1726,10 +2439,13 @@ class MayaMgr:
         try:
             st = json.loads(MAYA_STATE_PATH.read_text())
             pid = st.get("pid")
-            if pid and _pid_alive(pid):
+            if pid and _identity_ok(st, st.get("cmd_marker") or "maya.py"):
                 self.proc = None
                 self.info = {**st, "adopted": True}
                 self.log(f"adopted running maya pid={pid} config={st.get('config_id')}")
+            elif pid:
+                self.log(f"discarding stale maya state: pid {pid} is gone or not the server that wrote it")
+                MAYA_STATE_PATH.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -2035,6 +2751,9 @@ class MayaMgr:
         if not refresh and self._cache["val"] is not None and (now - self._cache["at"]) < _MAYA_STATUS_TTL:
             return self._cache["val"]
         val = self._status_now()
+        warn = _egpu_warning()
+        if warn:
+            val["gpu_warning"] = warn
         self._cache["val"] = val
         self._cache["at"] = now
         return val
@@ -2065,7 +2784,11 @@ class MayaMgr:
         env["ROCM_PATH"] = self._rocm_path()
         return argv, env, base_dir
 
+    @_engine_locked
     def start(self, config_ref: str) -> dict:
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
         found = self._find_config(config_ref)
         if not found:
             raise HTTPException(404, f"Maya config not found: {config_ref}")
@@ -2082,14 +2805,14 @@ class MayaMgr:
             )
 
         # GPU-conflict guard against other engines & VRAM.
-        if MGR.status().get("running"):
-            raise HTTPException(409, "Stop the llama.cpp server first — Maya needs the GPU VRAM.")
-        if SMGR.status().get("running"):
-            raise HTTPException(409, "Stop Avalon first — Maya needs the GPU VRAM.")
-        if strata_status().get("running"):
-            raise HTTPException(409, "Stop Strata first — Maya needs the GPU VRAM.")
-        if self._gpu_conflict():
+        busy = _gpu_busy("maya")
+        if busy:
+            raise HTTPException(409, f"Stop {busy} first — Maya needs the GPU VRAM.")
+        if self._gpu_conflict() is True:
             raise HTTPException(409, "Another engine is holding GPU VRAM — stop it first.")
+        if self.proc is not None and self.proc.poll() is None:
+            _stop_popen(self.proc, group=True)   # never orphan a child the panel still owns
+        self.proc = None
 
         argv, env, base_dir = self.build_start_spec(cfg_path, pub)
         if not Path(argv[0]).exists():
@@ -2097,7 +2820,7 @@ class MayaMgr:
         if not Path(argv[1]).exists():
             raise HTTPException(503, f"Maya launcher not found: {argv[1]}")
 
-        cmd_str = _redact_cmd(" ".join(argv))
+        cmd_str = _redact_cmd(shlex.join(argv))
         self.log(f"starting maya {pub['model_name']} ({pub['id']}) on :{pub['port']}: {cmd_str}")
         MAYA_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         log_fh = open(MAYA_LOG_PATH, "a", encoding="utf-8", errors="replace")
@@ -2149,13 +2872,7 @@ class MayaMgr:
             if "maya.py" in cmd or "build-hip/maya" in cmd:
                 victims.append(int(d.name))
         for v in victims:
-            try:
-                os.killpg(os.getpgid(v), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    os.kill(v, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            _signal_group(v, signal.SIGTERM)
         for _ in range(80):
             port_free = (not port) or (not MayaMgr._port_open(port))
             if port_free and not any(_pid_alive(v) for v in victims):
@@ -2173,34 +2890,27 @@ class MayaMgr:
             time.sleep(0.1)
         return bool(victims)
 
+    @_engine_locked
     def stop(self) -> dict:
         cur = self.status(refresh=True)
         st = self.info
         pid = st.get("pid") or cur.get("pid")
         port = st.get("port") or cur.get("port")
         killed = False
+        if pid and self.proc is not None and self.proc.pid == pid:
+            _stop_popen(self.proc, timeout=10.0, group=True)
+            killed = True
         if pid and _pid_alive(pid):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            _signal_group(pid, signal.SIGTERM)
             for _ in range(100):
                 port_free = (not port) or (not self._port_open(port))
-                if not _pid_alive(pid) and port_free and not self._gpu_conflict():
+                if not _pid_alive(pid) and port_free and self._gpu_conflict() is not True:
                     killed = True
                     break
                 time.sleep(0.1)
             if _pid_alive(pid):
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
+                _signal_group(pid, signal.SIGKILL)
+            _reap(pid)
             killed = True
         if port and self._port_open(port):
             if self._kill_orphans(port):
@@ -2213,6 +2923,7 @@ class MayaMgr:
         self.log(f"stopped maya (pid {pid})" if killed else ("maya not running" if stopped else f"stop failed: port {port} still busy"))
         return {"stopped": stopped}
 
+    @_engine_locked
     def switch(self, config_ref: str) -> dict:
         found = self._find_config(config_ref)
         if not found:
@@ -2245,10 +2956,33 @@ class MayaMgr:
         return {"log": _redact_cmd(text), "path": source_path}
 
     def _save_state(self):
-        MAYA_STATE_PATH.write_text(json.dumps(self.info))
+        st = dict(self.info)
+        if st.get("pid") and "boot_id" not in st:
+            ident = _proc_identity(st["pid"], str(self._maya_dir() / "maya.py"))
+            if ident["starttime"]:
+                st.update(ident)
+                self.info.update(ident)
+        _atomic_write(MAYA_STATE_PATH, json.dumps(st))
 
 
 MAYA = MayaMgr()
+
+def _gpu_busy(except_engine: str = "") -> str | None:
+    """Name of another engine currently holding the eGPU, else None. Every GPU start path
+    (llama.cpp, Avalon, Maya, Strata) asks this same question so they refuse each other
+    consistently. A llama.cpp server on a CPU or iGPU preset doesn't count."""
+    if except_engine != "llama":
+        m = MGR.status()
+        pr = str(m.get("preset") or "")
+        if m.get("running") and m.get("port") != AVALON_PORT and pr != "cpu-only" and not pr.startswith("igpu"):
+            return "the llama.cpp server"
+    if except_engine != "avalon" and SMGR.status().get("running"):
+        return "Avalon"
+    if except_engine != "maya" and MAYA.status(refresh=True).get("running"):
+        return "Maya"
+    if except_engine != "strata" and strata_status().get("running"):
+        return "Strata"
+    return None
 
 # ---------------------------------------------------------------- vitals
 _prev_cpu = None
@@ -2273,6 +3007,7 @@ def _read_amdgpu(hp):
     hw = lambda rel: (lambda f: f.read_text().strip())(hp / rel)
     failures = 0
     for key, rel, div in (("temp", "temp2_input", 1000), ("temp_mem", "temp3_input", 1000),
+                          ("temp_edge", "temp1_input", 1000),
                           ("power_w", "power1_average", 1_000_000),
                           ("fan_rpm", "fan1_input", 1), ("sclk_mhz", "freq1_input", 1e6),
                           ("mclk_mhz", "freq2_input", 1e6)):
@@ -2345,10 +3080,23 @@ def _vitals_now():
     global _prev_cpu, _gpu_last
     v = {}
     try:
-        out = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu",
+        out = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu,memory.free,name",
                                        "--format=csv,noheader,nounits"], text=True, timeout=2)
-        mu, mt, util, temp = [x.strip() for x in out.splitlines()[0].split(",")]
-        v["gpu"] = {"used_mb": int(mu), "total_mb": int(mt), "util": int(util), "temp": int(temp)}
+        mu, mt, util, temp, mf, *name = [x.strip() for x in out.splitlines()[0].split(",")]
+        v["gpu"] = {"used_mb": int(mu), "total_mb": int(mt), "util": int(util), "temp": int(temp),
+                    "source": "nvidia-smi"}
+        try:
+            # memory.free excludes what the driver reserves, which memory.used does not count.
+            v["gpu"]["free_mb"] = int(mf)
+        except ValueError:
+            v["gpu"]["free_mb"] = max(0, int(mt) - int(mu))
+        if name and name[0]:
+            v["gpu"]["name"] = ", ".join(name)
+        # Per-process usage, so the fit estimator can tell the panel's own engine from
+        # everything else holding VRAM (cached separately for a few seconds).
+        procs = vram_budget.probe_compute_apps()
+        if procs is not None:
+            v["gpu"]["procs"] = procs
     except Exception:
         pass
     if "gpu" not in v:
@@ -2356,6 +3104,7 @@ def _vitals_now():
         for hp in _discrete_gpu_candidates():
             try:
                 v["gpu"] = _read_amdgpu(hp)
+                v["gpu"]["source"] = "amdgpu-sysfs"
                 _gpu_last = {"g": v["gpu"], "ts": time.time()}
                 break
             except Exception as e:
@@ -2436,7 +3185,18 @@ app = FastAPI(title="Inference Console")
 SESSION_COOKIE = "ic_sid"
 SESSION_TTL = 7 * 24 * 3600
 _sessions: dict = {}   # token -> expiry (unix time)
-_fails: dict = {}      # ip -> deque(failure unix times)
+_fails: dict = {}      # ip -> deque(attempt unix times; reserved before sudo runs)
+_sess_lock = threading.Lock()
+# Login limiter. Attempts are reserved under _login_lock *before* sudo runs, so a burst of
+# concurrent requests cannot all pass the check. On top of the per-IP cap, a global cap
+# keeps every client together below PAM faillock's deny=10, and only one sudo check runs
+# at a time.
+_login_lock = threading.Lock()
+_sudo_sem = threading.BoundedSemaphore(1)
+_global_fails: deque = deque()
+LOGIN_WINDOW = 900   # matches pam_faillock's default fail_interval
+LOGIN_MAX_PER_IP = 5
+LOGIN_MAX_GLOBAL = 8
 
 SESSIONS_PATH = APP_DIR / "sessions.json"
 
@@ -2458,12 +3218,15 @@ def _load_sessions():
 
 def _save_sessions():
     try:
-        tmp = SESSIONS_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({k: v for k, v in _sessions.items() if v > time.time()}))
-        os.chmod(tmp, 0o600)
-        tmp.replace(SESSIONS_PATH)
-    except OSError:
-        pass  # a session mirror that cannot be written must not break sign-in
+        with _sess_lock:
+            now = time.time()
+            for k in [k for k, v in _sessions.items() if v <= now]:
+                _sessions.pop(k, None)
+            snap = dict(_sessions)
+            _atomic_write(SESSIONS_PATH, json.dumps(snap), mode=0o600)
+    except Exception as e:
+        # a session mirror that cannot be written must not break sign-in
+        print(f"sessions: could not persist ({e!r})", flush=True)
 
 _sessions.update(_load_sessions())
 
@@ -2618,12 +3381,17 @@ $('#theme').onclick=()=>{
  }catch(_){}
  syncTheme();
 };
+function safeNext(n){
+ n=String(n||'');
+ if(n.charAt(0)!=='/'||n.charAt(1)==='/'||n.charAt(1)==='\\'||/[\u0000-\u001f]/.test(n)||n.indexOf('/login')===0)return '/';
+ return n;
+}
 async function go(ev){ev.preventDefault();
  const m=$('#msg'),b=$('#go'),pw=$('#pw');m.textContent='';
  b.disabled=true;b.textContent='Verifying…';
- try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+ try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},
   body:JSON.stringify({password:pw.value})});
-  if(r.ok){location.replace('/');return}
+  if(r.ok){location.replace(safeNext(new URLSearchParams(location.search).get('next')));return}
   m.textContent=(r.status===429)?'Too many attempts — wait 5 minutes.':'Incorrect password.';
   pw.select();
  }catch(e){m.textContent='Failed: '+e}
@@ -2636,6 +3404,18 @@ def _sudo_ok(pw: str) -> bool:
         # Under NOPASSWD sudo, `sudo -S -k -v` never reads stdin and exits 0 for any input,
         # so an empty password must never open the panel.
         return False
+    if sys.platform == "darwin":
+        # macOS sudo tries Touch ID first (pam_tid) and blocks until timeout instead of
+        # reading stdin, so check the account password through PAM's chkpasswd service.
+        try:
+            import pam_check
+            ok = pam_check.pam_authenticate(pw)
+            if not ok:
+                print("password auth failed (pam chkpasswd)", flush=True)
+            return ok
+        except Exception as e:
+            print(f"pam auth error: {e!r}", flush=True)
+            return False
     try:
         r = subprocess.run(["sudo", "-S", "-k", "-v"], input=pw + "\n",
                            capture_output=True, text=True, timeout=10)
@@ -2651,28 +3431,59 @@ def _sudo_ok(pw: str) -> bool:
 class LoginBody(BaseModel):
     password: str
 
+def _safe_next(n) -> str:
+    """Only same-origin relative paths survive a ?next= round trip: no scheme, no host,
+    no protocol-relative `//` or `/\\` tricks, no control characters."""
+    n = str(n or "")
+    if (not n.startswith("/") or n.startswith("//") or n.startswith("/\\")
+            or any(ord(c) < 32 for c in n) or n.startswith("/login")):
+        return "/"
+    return n
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     tok = request.cookies.get(SESSION_COOKIE)
     if tok and _sessions.get(tok, 0) > time.time():
-        return RedirectResponse("/", status_code=302)
+        return RedirectResponse(_safe_next(request.query_params.get("next")), status_code=302)
     return HTMLResponse(content=LOGIN_HTML, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/login")
 def api_login(b: LoginBody, request: Request):
     ip = request.client.host if request.client else "?"
     now = time.time()
-    q = _fails.setdefault(ip, deque())
-    while q and now - q[0] > 300:
-        q.popleft()
-    if len(q) >= 5:
-        raise HTTPException(429, "too many attempts; wait 5 minutes")
-    if not _sudo_ok(b.password):
-        q.append(now)
-        raise HTTPException(401, "wrong password")
-    q.clear()
+    with _login_lock:
+        q = _fails.setdefault(ip, deque())
+        for dq in (q, _global_fails):
+            while dq and now - dq[0] > LOGIN_WINDOW:
+                dq.popleft()
+        if len(q) >= LOGIN_MAX_PER_IP or len(_global_fails) >= LOGIN_MAX_GLOBAL:
+            raise HTTPException(429, "too many attempts; wait 5 minutes")
+        q.append(now)              # reserve the slot before sudo can count a failure
+        _global_fails.append(now)
+
+    def release():
+        with _login_lock:
+            for dq in (q, _global_fails):
+                try:
+                    dq.remove(now)
+                except ValueError:
+                    pass
+
+    if not _sudo_sem.acquire(timeout=30):
+        release()
+        raise HTTPException(429, "another sign-in is being checked; try again")
+    try:
+        ok = _sudo_ok(b.password)
+    finally:
+        _sudo_sem.release()
+    if not ok:
+        raise HTTPException(401, "wrong password")  # reservation stays as the failure
+    release()
+    with _login_lock:
+        q.clear()
     tok = secrets.token_urlsafe(32)
-    _sessions[tok] = now + SESSION_TTL
+    with _sess_lock:
+        _sessions[tok] = now + SESSION_TTL
     _save_sessions()
     resp = JSONResponse({"ok": True})
     resp.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL, httponly=True,
@@ -2681,21 +3492,55 @@ def api_login(b: LoginBody, request: Request):
 
 @app.post("/api/logout")
 def api_logout(request: Request):
-    _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
+    with _sess_lock:
+        _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
     _save_sessions()
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(SESSION_COOKIE, path="/")
     return resp
 
+_CSRF_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+def _csrf_ok(request: Request) -> bool:
+    """State-changing /api/* calls must come from the console itself: either the UI's
+    `X-IC: 1` header (a cross-site form or no-cors fetch cannot set it) or an Origin equal
+    to the host the request was sent to. Host:port is compared rather than the scheme so a
+    TLS-terminating reverse proxy in front of the panel keeps working; a different port on
+    the same host (e.g. llama-server's web UI) is a different origin and is refused."""
+    if request.method in _CSRF_SAFE_METHODS or not request.url.path.startswith("/api/"):
+        return True
+    if request.headers.get("x-ic") == "1":
+        return True
+    origin = (request.headers.get("origin") or "").strip()
+    host = (request.headers.get("host") or "").strip().lower()
+    if not origin or origin == "null" or not host:
+        return False
+    from urllib.parse import urlsplit
+    try:
+        o = urlsplit(origin)
+    except ValueError:
+        return False
+    if o.scheme not in ("http", "https") or not o.netloc:
+        return False
+    netloc = o.netloc.lower()
+    default = {"http": ":80", "https": ":443"}[o.scheme]
+    return netloc == host or netloc + default == host or netloc == host + default
+
 @app.middleware("http")
 async def _auth_gate(request: Request, call_next):
+    if not _csrf_ok(request):
+        return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
     tok = request.cookies.get(SESSION_COOKIE)
     ok = tok is not None and _sessions.get(tok, 0) > time.time()
     if ok or request.url.path in ("/login", "/api/login"):
         return await call_next(request)
     if request.url.path.startswith("/api/"):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
-    return RedirectResponse("/login", status_code=302)
+    nxt = _safe_next(request.url.path + (("?" + request.url.query) if request.url.query else ""))
+    if nxt == "/":
+        return RedirectResponse("/login", status_code=302)
+    from urllib.parse import quote
+    return RedirectResponse("/login?next=" + quote(nxt, safe=""), status_code=302)
 
 
 @app.get("/api/chats")
@@ -2753,7 +3598,7 @@ def api_chat_append(b: AppendBody):
     if not chat["title"]:
         first = next((m["content"] for m in chat["messages"] if m["role"] == "user"), "")
         chat["title"] = first[:70] or "(untitled)"
-    (CHATS_DIR / f"{cid}.json").write_text(json.dumps(chat))
+    _atomic_write(CHATS_DIR / f"{cid}.json", json.dumps(chat))
     return {"id": cid, "title": chat["title"], "msgs": len(chat["messages"])}
 
 @app.delete("/api/chats/{cid}")
@@ -2772,7 +3617,7 @@ def api_chat_rename(cid: str, b: RenameChatBody):
     c = json.loads(f.read_text())
     c["title"] = (b.title or "").strip()[:100] or "(untitled)"
     c["updated"] = time.time()
-    f.write_text(json.dumps(c))
+    _atomic_write(f, json.dumps(c))
     return {"id": cid, "title": c["title"]}
 
 class TruncateChatBody(BaseModel):
@@ -2794,7 +3639,7 @@ def api_chat_truncate(cid: str, b: TruncateChatBody):
         msgs[-1]["ts"] = time.time()
     c["messages"] = msgs
     c["updated"] = time.time()
-    f.write_text(json.dumps(c))
+    _atomic_write(f, json.dumps(c))
     return {"id": cid, "msgs": len(msgs)}
 
 def _hf_headers():
@@ -2845,6 +3690,98 @@ def _dl_live(d: dict) -> bool:
     return bool(t and t.is_alive())
 
 
+def _content_range(h):
+    """(start, total) from a Content-Range header; either may be None."""
+    m = re.match(r"\s*bytes\s+(?:(\d+)-\d+|\*)/(\d+|\*)", h or "")
+    if not m:
+        return None, None
+    start = int(m.group(1)) if m.group(1) is not None else None
+    total = int(m.group(2)) if m.group(2) != "*" else None
+    return start, total
+
+
+def _dl_meta_path(tmp: Path) -> Path:
+    return tmp.with_name(tmp.name + ".meta")
+
+
+def _dl_discard(tmp: Path):
+    for p in (tmp, _dl_meta_path(tmp)):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _download_once(d: dict, tmp: Path) -> str:
+    """One HTTP pass. Returns "complete" when tmp holds the whole file as far as the
+    server is concerned, or "restart" when the partial file cannot be trusted and must be
+    fetched again from byte 0. A resume is only appended to when the server confirms the
+    same object (If-Range on the stored ETag) and the range starts exactly where the
+    partial file ends; otherwise a changed upstream file would be stitched into it."""
+    meta_path = _dl_meta_path(tmp)
+    resume_from = tmp.stat().st_size if tmp.exists() else 0
+    meta = _read_json(meta_path, {}) if resume_from > 0 else {}
+    if not isinstance(meta, dict):
+        meta = {}
+    d["done"] = resume_from
+    headers = dict(_hf_headers())
+    if resume_from > 0:
+        headers["Range"] = f"bytes={resume_from}-"
+        validator = str(meta.get("etag") or "")
+        if validator and not validator.startswith("W/"):  # If-Range needs a strong validator
+            headers["If-Range"] = validator
+    with httpx.stream("GET", d["url"], headers=headers, follow_redirects=True,
+                      timeout=httpx.Timeout(30, read=120)) as r:
+        if r.status_code == 416:
+            if d["cancel"]:
+                raise RuntimeError("paused")
+            _, total = _content_range(r.headers.get("content-range"))
+            total = total or int(meta.get("total") or 0) or int(d.get("total") or 0)
+            if resume_from > 0 and total and resume_from == total:
+                d["total"] = total
+                return "complete"
+            return "restart"
+        r.raise_for_status()
+        etag = r.headers.get("etag") or ""
+        linked = r.headers.get("x-linked-etag") or next(
+            (h.headers.get("x-linked-etag") for h in (getattr(r, "history", None) or [])
+             if h.headers.get("x-linked-etag")), "")
+        cl = int(r.headers.get("content-length") or 0)
+        if r.status_code == 206 and resume_from > 0:
+            start, total = _content_range(r.headers.get("content-range"))
+            if start != resume_from:
+                return "restart"
+            if total is None and cl:
+                total = resume_from + cl
+            known = int(meta.get("total") or 0)
+            if known and total and known != total:
+                return "restart"
+            if meta.get("etag") and etag and etag != meta["etag"]:
+                return "restart"
+            if not meta and total and d.get("total") and int(d["total"]) != total:
+                return "restart"  # legacy .part with no sidecar: at least the size must agree
+            mode = "ab"
+        else:
+            if r.status_code == 206:
+                start, total = _content_range(r.headers.get("content-range"))
+                if start not in (None, 0):
+                    return "restart"
+            else:
+                total = cl or None
+            d["done"] = 0
+            mode = "wb"
+        d["total"] = total or d["total"]
+        _write_json(meta_path, {"etag": etag or meta.get("etag", ""), "x_linked_etag": linked,
+                                "total": int(d["total"] or 0), "url": d["url"]})
+        with open(tmp, mode) as fh:
+            for chunk in r.iter_bytes(1 << 20):
+                if d["cancel"]:
+                    raise RuntimeError("paused")
+                fh.write(chunk)
+                d["done"] = fh.tell()
+    return "complete"
+
+
 def _download_worker(did: str):
     with _dl_lock:
         d = DOWNLOADS.get(did)
@@ -2854,45 +3791,30 @@ def _download_worker(did: str):
     dest = Path(d["dest"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    resume_from = tmp.stat().st_size if tmp.exists() else 0
-    d["done"] = resume_from
-    headers = dict(_hf_headers())
-    if resume_from > 0:
-        headers["Range"] = f"bytes={resume_from}-"
     try:
-        with httpx.stream("GET", d["url"], headers=headers, follow_redirects=True,
-                          timeout=httpx.Timeout(30, read=120)) as r:
-            if r.status_code == 416:  # range already complete
-                if d["cancel"]:
-                    raise RuntimeError("paused")
-                tmp.rename(dest)
-                d["status"] = "done"
-                _avalon_target_invalidate()
-                return
-            r.raise_for_status()
-            cl = int(r.headers.get("content-length", 0))
-            if r.status_code == 206 and resume_from > 0:
-                d["total"] = resume_from + cl if cl else d["total"]
-                mode = "ab"
-            else:
-                d["total"] = cl or d["total"]
-                d["done"] = 0
-                mode = "wb"
-            with open(tmp, mode) as fh:
-                for chunk in r.iter_bytes(1 << 20):
-                    if d["cancel"]:
-                        raise RuntimeError("paused")
-                    fh.write(chunk)
-                    d["done"] = fh.tell()
+        for attempt in range(2):
+            if _download_once(d, tmp) == "complete":
+                break
+            _dl_discard(tmp)   # upstream changed or the range was off: start over from 0
+        else:
+            raise RuntimeError("server range responses do not match the partial file; retry later")
         if d["cancel"]:
             # All chunks arrived before the cancel landed; don't publish a file the
             # user just cancelled.
             raise RuntimeError("paused")
-        tmp.rename(dest)
+        size = tmp.stat().st_size
+        total = int(d.get("total") or 0)
+        if total and size != total:
+            if size > total:
+                _dl_discard(tmp)
+            raise RuntimeError(f"size mismatch: have {size} of {total} bytes; not publishing")
+        os.replace(tmp, dest)
+        _dl_discard(tmp)       # drops the .part.meta sidecar
         d["status"] = "done"
         _avalon_target_invalidate()
         _model_cache.clear()
         MGR.log(f"pulled {dest.name}")
+        notify.send("download_done", "Download finished", f"{d.get('repo')}: {dest.name}")
     except Exception as e:
         cancelled = bool(d["cancel"])
         if cancelled:
@@ -2901,15 +3823,13 @@ def _download_worker(did: str):
             # to here: unlinking from the request thread would leave the worker writing
             # to an unlinked inode and then failing its rename.
             if d.get("delete_part"):
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                _dl_discard(tmp)
                 with _dl_lock:
                     DOWNLOADS.pop(did, None)
         else:
             d["status"] = "error"
             d["error"] = str(e)[:300]
+            notify.send("download_failed", "Download failed", f"{d.get('repo')}: {dest.name}: {d['error']}")
 
 class PullBody(BaseModel):
     repo: str
@@ -2983,10 +3903,7 @@ def api_cancel(b: CancelBody):
         if b.delete_part and not live:
             # No worker holds the file open, so unlink and forget it here. A live worker
             # does that itself once its handle closes.
-            try:
-                Path(d["dest"] + ".part").unlink(missing_ok=True)
-            except OSError:
-                pass
+            _dl_discard(Path(d["dest"] + ".part"))
             DOWNLOADS.pop(b.id, None)
     return {"ok": True, "deferred_to_worker": live}
 
@@ -3073,6 +3990,9 @@ def api_models():
     # nvidia-smi and probe both servers once per model.
     host_vit = vitals()
     srv_running = bool(MGR.status().get("running") or SMGR.status().get("running"))
+    _g = host_vit.get("gpu") or {}
+    own_pids = (_own_engine_pids() if srv_running else set()) \
+        if (isinstance(_g.get("procs"), list) or _g.get("source") == "amdgpu-sysfs") else None
     # Compute latest benchmark per model path
     best_bench = {}
     for b in benches:
@@ -3097,7 +4017,9 @@ def api_models():
             parallel=int(saved.get("parallel") or 1),
             preset=saved.get("preset") or "auto",
             ncmoe=int(saved.get("ncmoe") or 0),
-            vit=host_vit, srv_running=srv_running,
+            no_kv_offload=bool((saved.get("knobs") or {}).get("no_kv_offload")),
+            ubatch=int(saved.get("ubatch") or 512),
+            vit=host_vit, srv_running=srv_running, own_pids=own_pids,
         )
     data["caps"] = bin_caps(CFG.get("server_binary", BIN))
     data["default_ctx"] = int(CFG.get("ctx", 8192) or 8192)
@@ -3146,6 +4068,8 @@ class FitQueryBody(BaseModel):
     keep: int | None = None
     jinja: str = "on"
     extra_args: str = ""
+    knobs: dict = {}
+    rpc: bool = False
 
 @app.post("/api/models/fit")
 def api_model_fit(b: FitQueryBody):
@@ -3155,6 +4079,8 @@ def api_model_fit(b: FitQueryBody):
     fit = estimate_vram(
         meta, ctx=b.ctx, ngl=b.ngl, ctk=b.ctk, ctv=b.ctv,
         parallel=b.parallel, preset=b.preset, ncmoe=b.ncmoe,
+        no_kv_offload=bool((b.knobs or {}).get("no_kv_offload")),
+        ubatch=int(b.ubatch or 512),
     )
     try:
         args, resolved_preset, eff_ctx = MGR.build_args(
@@ -3164,9 +4090,10 @@ def api_model_fit(b: FitQueryBody):
             ncmoe=b.ncmoe, mlock=b.mlock, no_mmap=b.no_mmap,
             draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
             ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
-            jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830),
+            jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830), knobs=b.knobs,
+            rpc=b.rpc,
         )
-        cmd = " ".join(args)
+        cmd = _redact_cmd(shlex.join(args))
     except HTTPException as e:
         cmd = f"# {e.detail}"
     return {"fit": fit, "cmd": cmd}
@@ -3192,7 +4119,7 @@ def api_model_optimize(b: OptimizeBody):
             ncmoe=rec["ncmoe"], draft=rec.get("draft", ""), draft_max=rec.get("draft_max", 16),
             jinja=rec.get("jinja", "on"), port=int(CFG.get("port_base", 8830) or 8830),
         )
-        rec["cmd"] = " ".join(args)
+        rec["cmd"] = _redact_cmd(shlex.join(args))
     except Exception:
         rec["cmd"] = ""
     rec["recommended"] = dict(rec)
@@ -3202,13 +4129,28 @@ def api_model_optimize(b: OptimizeBody):
 def api_vitals():
     return vitals()
 
+_STATUS_CACHE = {"ts": 0.0, "st": None}
+_STATUS_CACHE_LOCK = threading.Lock()
+
+def _cached_mgr_status(ttl: float = 1.0) -> dict:
+    """MGR.status() probes the child's /health; the UI polls status and telemetry in the
+    same tick, so telemetry reuses a result younger than `ttl` seconds. ttl=0 refreshes."""
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        if ttl > 0 and _STATUS_CACHE["st"] is not None and now - _STATUS_CACHE["ts"] < ttl:
+            return dict(_STATUS_CACHE["st"])
+    st = MGR.status()
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.update(ts=now, st=dict(st))
+    return st
+
 @app.get("/api/server/status")
 def api_status():
-    return MGR.status()
+    return _cached_mgr_status(ttl=0)
 
 @app.get("/api/server/telemetry")
 def api_telemetry():
-    st = MGR.status()
+    st = _cached_mgr_status()
     if st.get("running") and st.get("ready") and st.get("port") != AVALON_PORT:
         tel = MGR.telemetry(st["port"])
         tel["source"] = "panel"
@@ -3232,6 +4174,8 @@ def api_log():
     return {"log": "\n".join(list(MGR.logbuf)[-250:])}
 
 # ---------------------------------------------------------------- benchmarks
+import statistics
+
 BENCH_PROMPTS = {
     "standard": (
         "Explain the architecture of a modern Transformer language model, comparing multi-head attention, "
@@ -3251,6 +4195,10 @@ BENCH_PROMPTS = {
 class BenchRunBody(BaseModel):
     prompt_key: str = "standard"
     max_tokens: int = 160
+    runs: int = 1              # measured runs, median reported (UI one-click: 1, auto-tune: 3)
+    warmup: bool = False       # send one discarded request first (cold caches, lazy allocs)
+    prefill_tokens: int = 0    # >0: extra long-prompt (~N tokens) prefill probe for batch/ubatch
+    engine: str = ""           # pin the engine to measure (llama/avalon/strata/maya); "" = chat target
 
 @app.get("/api/benchmarks")
 def api_benchmarks():
@@ -3261,76 +4209,163 @@ def api_benchmarks_clear():
     _write_json(BENCHMARKS_PATH, [])
     return {"cleared": True}
 
-@app.post("/api/benchmarks/run")
-def api_benchmark_run(b: BenchRunBody):
-    tgt = _chat_target()
-    if not tgt:
-        raise HTTPException(409, "No server ready — load a model or start Avalon first")
-    port, key = tgt
-    cur = _current_llm()
-    alias = cur[0] if cur else "model"
-    source = cur[4] if cur else "panel"
-    srv = MGR.status()
-    model_path = srv.get("model", "") if source == "panel" else str(_avalon_target().get("model") or "")
-    preset = srv.get("preset", "avalon") if source == "panel" else (SMGR.status().get("profile") or "avalon")
+def _bench_engine_target(engine: str):
+    """(port, api_key) of one specific engine when it is up and ready, else None.
 
-    prompt_txt = BENCH_PROMPTS.get(b.prompt_key, BENCH_PROMPTS["standard"])
-    max_toks = max(32, min(512, int(b.max_tokens or 160)))
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
-    MGR.touch()
+    The auto-tuner must measure the engine it just launched, not whichever engine
+    _chat_target() happens to prefer (llama wins over avalon/strata/maya there)."""
+    engine = (engine or "").lower()
+    if engine == "llama":
+        m = MGR.status()
+        if m.get("running") and m.get("ready") and m.get("port") and m["port"] != AVALON_PORT:
+            return m["port"], ""
+        return None
+    if engine == "avalon":
+        a = SMGR.status()
+        if a.get("running") and a.get("state") == "ready":
+            return AVALON_PORT, CFG.get("avalon_api_key", "")
+        m = MGR.status()
+        if m.get("running") and m.get("ready") and m.get("port") == AVALON_PORT:
+            return AVALON_PORT, CFG.get("avalon_api_key", "")
+        return None
+    if engine == "strata":
+        s = strata_status()
+        if s.get("running") and s.get("port") and s.get("health") == "ready":
+            return s["port"], CFG.get("strata_api_key", "")
+        return None
+    if engine == "maya":
+        my = MAYA.status()
+        if my.get("running") and my.get("state") == "ready" and my.get("port"):
+            return my["port"], MAYA.active_api_key()
+        return None
+    return _chat_target()
 
+_BENCH_FILLER = (
+    "Section {i}: the scheduler assigns each request a slot, tokenizes the prompt, evaluates it in "
+    "micro-batches, stores keys and values in the cache, then samples one token at a time until a stop "
+    "condition or the token budget is reached. "
+)
+
+def _bench_long_prompt(n_tokens: int) -> str:
+    """Deterministic filler of roughly n_tokens tokens (~4 chars/token) for a prefill probe."""
+    parts, chars, i = [], 0, 0
+    while chars < n_tokens * 4:
+        s = _BENCH_FILLER.format(i=i)
+        parts.append(s)
+        chars += len(s)
+        i += 1
+    return "".join(parts) + "\nReply with the single word OK."
+
+def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool, model: str | None = None) -> dict:
+    """One streamed completion. A random nonce prefix defeats prefix/prompt caching so every
+    run pays the full prefill; llama-server based engines also get cache_prompt=false."""
+    payload = {
+        "messages": [{"role": "user", "content": f"[bench {uuid.uuid4().hex[:12]}] {prompt_txt}"}],
+        "max_tokens": max_toks,
+        "temperature": 0.2,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if no_cache:
+        payload["cache_prompt"] = False
+    if model:   # router mode routes by the body's model field
+        payload["model"] = model
     t_start = time.perf_counter()
     t_first = None
     gen_chars = 0
     usage = {}
     timings = {}
-    try:
-        with httpx.stream(
-            "POST", f"http://127.0.0.1:{port}/v1/chat/completions",
-            headers=headers,
-            json={
-                "messages": [{"role": "user", "content": prompt_txt}],
-                "max_tokens": max_toks,
-                "temperature": 0.2,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            },
-            timeout=httpx.Timeout(15.0, read=120.0),
-        ) as r:
-            r.raise_for_status()
-            for raw in r.iter_lines():
-                if not raw or not raw.startswith("data: "):
-                    continue
-                dat = raw[6:].strip()
-                if dat == "[DONE]":
-                    break
-                try:
-                    j = json.loads(dat)
-                except Exception:
-                    continue
-                if "timings" in j and isinstance(j["timings"], dict):
-                    timings = j["timings"]
-                if "usage" in j and isinstance(j["usage"], dict):
-                    usage = j["usage"]
-                ch = (j.get("choices") or [{}])[0]
-                dl = ch.get("delta") or {}
-                piece = (dl.get("content") or "") + (dl.get("reasoning_content") or "")
-                if piece:
-                    if t_first is None:
-                        t_first = time.perf_counter()
-                    gen_chars += len(piece)
-    except Exception as e:
-        raise HTTPException(502, f"Benchmark request failed: {e}")
-
+    with httpx.stream(
+        "POST", f"{remote_engines.target_base(port)}/v1/chat/completions",
+        headers=headers, json=payload,
+        timeout=httpx.Timeout(15.0, read=120.0),
+    ) as r:
+        r.raise_for_status()
+        for raw in r.iter_lines():
+            if not raw or not raw.startswith("data: "):
+                continue
+            dat = raw[6:].strip()
+            if dat == "[DONE]":
+                break
+            try:
+                j = json.loads(dat)
+            except Exception:
+                continue
+            if "timings" in j and isinstance(j["timings"], dict):
+                timings = j["timings"]
+            if "usage" in j and isinstance(j["usage"], dict):
+                usage = j["usage"]
+            ch = (j.get("choices") or [{}])[0]
+            dl = ch.get("delta") or {}
+            piece = (dl.get("content") or "") + (dl.get("reasoning_content") or "")
+            if piece:
+                if t_first is None:
+                    t_first = time.perf_counter()
+                gen_chars += len(piece)
     t_end = time.perf_counter()
     total_s = max(0.001, t_end - t_start)
     ttft_ms = round((t_first - t_start) * 1000) if t_first else round(total_s * 250)
     gen_s = max(0.001, t_end - (t_first or t_start))
-
     comp_toks = int(timings.get("predicted_n") or usage.get("completion_tokens") or max(1, round(gen_chars / 3.8)))
     prompt_toks = int(timings.get("prompt_n") or usage.get("prompt_tokens") or max(1, round(len(prompt_txt) / 3.8)))
     tok_s = round(float(timings.get("predicted_per_second") or (comp_toks / gen_s)), 1)
     prompt_s = round(float(timings.get("prompt_per_second") or (prompt_toks / max(0.005, (t_first - t_start) if t_first else total_s * 0.2))), 1)
+    return {"tok_s": tok_s, "prompt_s": prompt_s, "ttft_ms": ttft_ms, "total_s": total_s,
+            "prompt_toks": prompt_toks, "comp_toks": comp_toks}
+
+@app.post("/api/benchmarks/run")
+def api_benchmark_run(b: BenchRunBody):
+    eng = (b.engine or "").lower()
+    tgt = _bench_engine_target(eng) if eng else _chat_target()
+    if not tgt:
+        if eng:
+            raise HTTPException(409, f"{eng} is not ready — cannot benchmark it")
+        raise HTTPException(409, "No server ready — load a model or start Avalon first")
+    port, key = tgt
+    rmodel = router_mode.model_for(port)
+    cur = _current_llm()
+    alias = cur[0] if cur else "model"
+    source = cur[4] if cur else "panel"
+    if eng:
+        source = "panel" if eng == "llama" else eng
+    srv = MGR.status()
+    model_path = srv.get("model", "") if source == "panel" else str(_avalon_target().get("model") or "")
+    preset = srv.get("preset", "avalon") if source == "panel" else (SMGR.status().get("profile") or "avalon")
+    if rmodel:
+        alias, model_path = rmodel, (router_mode.path_for(rmodel) or model_path)
+
+    prompt_txt = BENCH_PROMPTS.get(b.prompt_key, BENCH_PROMPTS["standard"])
+    max_toks = max(32, min(512, int(b.max_tokens or 160)))
+    n_runs = max(1, min(7, int(b.runs or 1)))
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    # cache_prompt is a llama-server extension; other engines only get the nonce prefix
+    no_cache = source in ("panel", "avalon", "llama")
+    MGR.touch()
+
+    t_all = time.perf_counter()
+    try:
+        if b.warmup:
+            _bench_request(port, headers, prompt_txt, 16, no_cache=no_cache, model=rmodel)   # discarded
+        samples = [_bench_request(port, headers, prompt_txt, max_toks, no_cache=no_cache, model=rmodel)
+                   for _ in range(n_runs)]
+    except Exception as e:
+        raise HTTPException(502, f"Benchmark request failed: {e}")
+    med = lambda k: statistics.median(s[k] for s in samples)
+    tok_s = round(float(med("tok_s")), 1)
+    prompt_s = round(float(med("prompt_s")), 1)
+    ttft_ms = round(float(med("ttft_ms")))
+    prompt_toks = int(med("prompt_toks"))
+    comp_toks = int(med("comp_toks"))
+
+    prefill = {}
+    if b.prefill_tokens and int(b.prefill_tokens) > 0:
+        n_pf = max(256, min(8192, int(b.prefill_tokens)))
+        try:
+            pf = _bench_request(port, headers, _bench_long_prompt(n_pf), 1, no_cache=no_cache, model=rmodel)
+            prefill = {"prefill_long_tps": pf["prompt_s"], "prefill_long_tokens": pf["prompt_toks"],
+                       "prefill_long_ttft_ms": pf["ttft_ms"]}
+        except Exception as e:   # e.g. ctx smaller than the probe: keep the short-prompt result
+            prefill = {"prefill_long_error": str(e)[:200]}
 
     MGR.last_tok_s = tok_s
     MGR.last_prompt_s = prompt_s
@@ -3353,12 +4388,19 @@ def api_benchmark_run(b: BenchRunBody):
         "prompt_s": prompt_s,
         "prompt_tps": prompt_s,
         "ttft_ms": ttft_ms,
-        "total_s": round(total_s, 2),
+        "total_s": round(time.perf_counter() - t_all, 2),
         "vram_mb": vram_mb,
+        "runs": n_runs,
+        "warmup": bool(b.warmup),
+        "samples": [{"tok_s": s["tok_s"], "prompt_s": s["prompt_s"], "ttft_ms": s["ttft_ms"]} for s in samples],
+        **prefill,
     }
+    if eng:
+        entry["engine"] = eng
     benches = _read_json(BENCHMARKS_PATH, [])
     benches.insert(0, entry)
     _write_json(BENCHMARKS_PATH, benches[:100])
+    lastgood.on_bench(entry)
     return entry
 
 # ---------------------------------------------------------------- avalon api
@@ -3405,7 +4447,7 @@ def api_avalon_profiles():
         defs = dict(p.get("defaults", {}))
         if key in saved_all and isinstance(saved_all[key], dict):
             defs.update(saved_all[key])
-        cmd_str = " ".join(SMGR.build_args(key))
+        cmd_str = shlex.join(SMGR.build_args(key))
         out.append({
             "key": key, "label": p["label"],
             "desc": p["desc"].replace("125B MoE IQ3KS", tgt_label),
@@ -3473,7 +4515,7 @@ def api_avalon_tune(b: AvalonTuneBody):
         if k in ("ctx", "parallel", "n_cmoe", "threads") and val == 0:
             continue
         tune_dict[k] = val
-    cmd_str = " ".join(SMGR.build_args(b.profile, tune_dict))
+    cmd_str = shlex.join(SMGR.build_args(b.profile, tune_dict))
     if not b.preview:
         CFG.setdefault("avalon_tune", {})[b.profile] = tune_dict
         _save_config_secure()
@@ -3510,7 +4552,7 @@ def api_avalon_snapshot_save(b: AvalonSnapBody):
     if prof not in AVALON_PROFILES:
         raise HTTPException(400, f"unknown avalon profile: {prof}")
     tune = b.tune if b.tune is not None else (CFG.get("avalon_tune") or {}).get(prof)
-    cmd_str = " ".join(SMGR.build_args(prof, tune))
+    cmd_str = shlex.join(SMGR.build_args(prof, tune))
     snap = {"id": uuid.uuid4().hex[:8], "name": (b.name or "").strip()[:80] or f"{prof} snapshot",
             "profile": prof, "tune": tune, "created": int(time.time()),
             "cmd": _redact_cmd(cmd_str)}
@@ -3538,12 +4580,22 @@ def api_avalon_snapshot_delete(sid: str):
     return {"ok": True}
 
 # ---------------------------------------------------------------- avalon access
+_cfg_lock = threading.RLock()
+
 def _save_config_secure():
-    CONFIG_PATH.write_text(json.dumps(CFG, indent=2))
-    try:
-        os.chmod(CONFIG_PATH, 0o600)
-    except Exception:
-        pass
+    """CFG holds secrets and is mutated from several request threads: serialise a snapshot
+    under the lock and write it atomically at 0600 (the temp file is born 0600 too)."""
+    import copy
+    with _cfg_lock:
+        for attempt in range(3):
+            try:
+                text = json.dumps(copy.deepcopy(CFG), indent=2)
+                break
+            except RuntimeError:  # another thread resized a nested dict mid-copy
+                if attempt == 2:
+                    raise
+                time.sleep(0.01)
+        _atomic_write(CONFIG_PATH, text, mode=0o600)
 
 _lan_ip_cache = {"ts": 0.0, "ip": "127.0.0.1"}
 
@@ -3631,6 +4683,7 @@ def api_server_host_get():
     return _model_host_state()
 
 @app.post("/api/server/host")
+@_engine_locked
 def api_server_host_set(b: ModelServerHostBody):
     if b.host is not None:
         host = _normalize_model_host(b.host)
@@ -3674,6 +4727,7 @@ def api_server_host_set(b: ModelServerHostBody):
     state["restart_errors"] = restart_errors
     return state
 
+@_engine_locked
 def _apply_avalon_access():
     st = SMGR.status()
     if st.get("running") and st.get("profile"):
@@ -3806,11 +4860,24 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
         return {"ok": False, "rc": None, "installed": False, "json": None,
                 "stdout": "", "stderr": "", "error": "strata CLI not found",
                 "install_cmd": STRATA_INSTALL_CMD}
+    # Output goes to temp files, not pipes: a server that `strata launch` leaves running
+    # inherits stdout/stderr, and with pipes run() would wait on it until the timeout.
+    fo, fe = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    def _read_back(f, extra=None) -> str:
+        try:
+            f.seek(0)
+            data = f.read()
+        except (OSError, ValueError):
+            data = b""
+        if not data and extra:
+            data = extra if isinstance(extra, bytes) else str(extra).encode()
+        return data.decode("utf-8", errors="replace")
     try:
-        p = subprocess.run([b] + args, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([b] + args, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, timeout=timeout)
+        rc, out_raw, err_raw = p.returncode, _read_back(fo, p.stdout), _read_back(fe, p.stderr)
     except subprocess.TimeoutExpired as e:
-        raw_out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        raw_err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        raw_out = _read_back(fo, e.stdout)
+        raw_err = _read_back(fe, e.stderr)
         out_s = raw_out.strip()
         err_s = raw_err.strip()
         tail_src = err_s or out_s
@@ -3826,8 +4893,11 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
     except OSError as e:
         return {"ok": False, "rc": None, "installed": True, "json": None, "stdout": "",
                 "stderr": "", "error": f"could not run strata: {e}"}
-    out = (p.stdout or "").strip()
-    err = (p.stderr or "").strip()
+    finally:
+        fo.close()
+        fe.close()
+    out = out_raw.strip()
+    err = err_raw.strip()
     parsed = None
     # Strata can append a human-readable summary line after the JSON payload, which
     # breaks json.loads on the whole stdout. Decode the first JSON value instead;
@@ -3842,7 +4912,7 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
             if isinstance(val, (dict, list)):
                 parsed = val
                 break
-    return {"ok": p.returncode == 0, "rc": p.returncode, "installed": True,
+    return {"ok": rc == 0, "rc": rc, "installed": True,
             "json": parsed if isinstance(parsed, (dict, list)) else None,
             "stdout": out[:6000], "stderr": err[:2000], "error": None}
 
@@ -4107,15 +5177,25 @@ def api_strata_update():
 
 @app.post("/api/strata/launch")
 def api_strata_launch(b: StrataLaunchBody):
+    if b.plan:   # read-only: no need to hold other engines' start/stop for it
+        return _strata_launch(b)
+    with ENGINE_LOCK:
+        return _strata_launch(b)
+
+def _strata_launch(b: StrataLaunchBody):
     if not strata_bin():
         raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
-    if not b.plan and MAYA.status().get("running"):
-        raise HTTPException(409, "Stop Maya first — Strata needs its GPU VRAM.")
+    opt = globals().get("OPT_AGENT")
+    if not b.plan and opt is not None and getattr(opt, "thermal_lockout", False):
+        raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
+    busy = None if b.plan else _gpu_busy("strata")
+    if busy:
+        raise HTTPException(409, f"Stop {busy} first — Strata needs its GPU VRAM.")
     args = strata_build_args(b, plan=b.plan)
     # A plan is read-only, so it is worth the long timeout; a real launch downloads and
     # loads a model and must not be cut off mid-download by a short client-side wait.
     r = _strata_run(args, timeout=60 if b.plan else 900)
-    cmd = _redact_cmd(" ".join(["strata"] + args))
+    cmd = _redact_cmd(shlex.join(["strata"] + args))
     if b.plan:
         return {"plan": True, "cmd": cmd, "json": r["json"],
                 "raw": r["stdout"] or r["stderr"] or "", "ok": r["ok"], "error": r["error"]}
@@ -4143,6 +5223,7 @@ def api_strata_launch(b: StrataLaunchBody):
             "raw": r["stdout"] or r["stderr"] or "", "state": strata_status(refresh=True)}
 
 @app.post("/api/strata/stop")
+@_engine_locked
 def api_strata_stop():
     if not strata_bin():
         raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
@@ -4244,6 +5325,9 @@ def _current_llm(prefer: str | None = None):
         return (alias or fallback_alias), port, (ctx or fallback_ctx), key, source
 
     m = MGR.status()
+    if want("panel") and m.get("running") and m.get("mode") == "router":
+        rid = router_mode.model_for(m["port"]) or m.get("alias")
+        return rid, m["port"], (router_mode.ctx_for(rid) or int(CFG.get("ctx", 8192) or 8192)), "", "panel"
     if want("panel") and m.get("running") and m["port"] != AVALON_PORT:
         return from_server(m.get("alias"), m["port"], m.get("pid"), _proc_ctx(m.get("pid")), "", "panel")
     a = SMGR.status()
@@ -4266,8 +5350,11 @@ def _current_llm(prefer: str | None = None):
             int(my.get("ctx") or 131072), MAYA.active_api_key(), "maya"
     return None
 
-def _chat_target():
-    """(port, api_key) for whichever server can answer chat completions right now, else None."""
+def _chat_target(target: str = ""):
+    """(port, api_key) for whichever server can answer chat completions right now, else None.
+    An explicit remote target ('remote:<id>') returns (base_url, api_key) instead."""
+    if target:
+        return remote_engines.chat_target(target)
     m = MGR.status()
     if m.get("running") and m.get("ready") and m["port"] != AVALON_PORT:
         return m["port"], ""
@@ -4284,15 +5371,91 @@ def _chat_target():
         return my["port"], MAYA.active_api_key()
     return None
 
+def _yaml_dump_block(val, col):
+    s = yaml.safe_dump(val, sort_keys=False, default_flow_style=False).rstrip("\n")
+    if s.endswith("\n..."):
+        s = s[:-4].rstrip("\n")
+    pad = " " * col
+    return "\n".join(pad + ln if ln.strip() else ln for ln in s.splitlines())
+
+def _yaml_set_top(text, key, value):
+    """Replace (or append) one top-level key of a block-mapping YAML document, leaving
+    every other byte alone. Returns None when the document shape is not one we can edit
+    textually (flow mapping, non-mapping root, duplicate keys)."""
+    try:
+        root = yaml.compose(text) if text.strip() else None
+    except yaml.YAMLError:
+        return None
+    if root is None:
+        return _yaml_dump_block({key: value}, 0) + "\n"
+    if not isinstance(root, yaml.MappingNode) or root.flow_style:
+        return None
+    pairs = [(k, v) for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == key]
+    if len(pairs) > 1:
+        return None
+    if not pairs:
+        return (text.rstrip("\n") + "\n" if text.strip() else "") + _yaml_dump_block({key: value}, 0) + "\n"
+    knode, old = pairs[0]
+    start, end = old.start_mark.index, old.end_mark.index
+    scalar_new = not isinstance(value, (dict, list))
+    if isinstance(old, yaml.ScalarNode) or old.flow_style:
+        if scalar_new or (isinstance(value, (dict, list)) and not value):
+            inline = yaml.safe_dump([value], default_flow_style=True).strip()[1:-1].strip()
+            return text[:start] + inline + text[end:]
+        return text[:start].rstrip(" \t") + "\n" + _yaml_dump_block(value, 2) + text[end:]
+    # Block collection: PyYAML ends it at the next token, which swallows any blank or
+    # comment lines that precede the following key. Give those back to the text.
+    lines = text[start:end].splitlines(keepends=True)
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    end = start + sum(len(ln) for ln in lines)
+    line_start = text.rfind("\n", 0, start) + 1
+    if text[line_start:start].strip() == "":
+        new = _yaml_dump_block(value, start - line_start) if not scalar_new else None
+        if new is None:
+            inline = yaml.safe_dump([value], default_flow_style=True).strip()[1:-1].strip()
+            return text[:line_start].rstrip("\n").rstrip() + " " + inline + "\n" + text[end:]
+        return text[:line_start] + new + "\n" + text[end:]
+    return None
+
 def _yaml_merge(path, apply):
+    """Apply `apply(cfg)` to a YAML file. Changed top-level keys are rewritten textually so
+    the user's comments and layout survive; if that is impossible the file is re-dumped and
+    the result carries a warning naming the .bak copy. The original is always backed up."""
     path = Path(path)
-    cfg = {}
-    if path.exists():
-        cfg = yaml.safe_load(path.read_text()) or {}
-    apply(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(cfg, sort_keys=False))
-    return str(path)
+    text = path.read_text() if path.exists() else ""
+    try:
+        cfg = yaml.safe_load(text) if text.strip() else {}
+    except yaml.YAMLError:
+        raise HTTPException(400, f"{path} is not valid YAML — fix it first")
+    cfg = cfg or {}
+    if not isinstance(cfg, dict):
+        raise HTTPException(400, f"{path} is not a YAML mapping — fix it first")
+    import copy
+    new = copy.deepcopy(cfg)
+    apply(new)
+    out, warn = text, ""
+    if any(k not in new for k in cfg):
+        out = None
+    else:
+        for k, v in new.items():
+            if k in cfg and cfg[k] == v:
+                continue
+            out = _yaml_set_top(out, k, v)
+            if out is None:
+                break
+    if out is not None:
+        try:
+            if (yaml.safe_load(out) or {}) != new:
+                out = None
+        except yaml.YAMLError:
+            out = None
+    if out is None:
+        out = yaml.safe_dump(new, sort_keys=False)
+        if "#" in text:
+            warn = f" (warning: could not edit in place, comments were dropped; original saved as {path.name}.bak)"
+    _atomic_write(path, out if out.endswith("\n") else out + "\n", backup=True)
+    return str(path) + warn
 
 def _jsonc_load(text):
     """json.loads that survives JSONC (// and /* */ comments, trailing commas) — Zed and
@@ -4331,20 +5494,151 @@ def _jsonc_load(text):
         chars.append(ch)
     return json.loads("".join(chars))
 
-def _json_merge(path, apply):
+def _jsonc_skip(text, i):
+    """Index of the next significant char at/after i, skipping whitespace and comments.
+    Returns (index, saw_comment)."""
+    n, saw = len(text), False
+    while i < n:
+        if text[i] in " \t\r\n":
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i, saw = (n if j < 0 else j), True
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i, saw = (n if j < 0 else j + 2), True
+        else:
+            break
+    return i, saw
+
+def _jsonc_string_end(text, i):
+    j = i + 1
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            return j + 1
+        j += 1
+    raise ValueError("unterminated string")
+
+def _jsonc_members(text):
+    """Top-level members of a JSONC object: ({key: (val_start, val_end, has_comment)},
+    open_brace, end_of_last_member_or_its_comma). None if the root is not an object."""
+    i, _ = _jsonc_skip(text, 0)
+    if i >= len(text) or text[i] != "{":
+        return None
+    brace = i
+    i += 1
+    members, after_last = {}, i
+    while True:
+        i, _ = _jsonc_skip(text, i)
+        if i >= len(text):
+            return None
+        if text[i] == "}":
+            return members, brace, after_last
+        if text[i] != '"':
+            return None
+        kend = _jsonc_string_end(text, i)
+        key = json.loads(text[i:kend])
+        i, _ = _jsonc_skip(text, kend)
+        if i >= len(text) or text[i] != ":":
+            return None
+        i, _ = _jsonc_skip(text, i + 1)
+        vstart, depth, last, has_c = i, 0, i, False
+        while i < len(text):
+            c = text[i]
+            if c == '"':
+                i = _jsonc_string_end(text, i)
+                last = i
+                continue
+            if text.startswith("//", i) or text.startswith("/*", i):
+                i, _ = _jsonc_skip(text, i)
+                has_c = True
+                continue
+            if c in "{[":
+                depth += 1
+            elif c in "}]":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                break
+            if c not in " \t\r\n":
+                last = i + 1
+            i += 1
+        if key in members:
+            return None  # duplicate keys: too ambiguous to edit textually
+        members[key] = (vstart, last, has_c)
+        after_last = last
+        if i < len(text) and text[i] == ",":
+            after_last = i + 1
+            i += 1
+
+def _jsonc_edit(text, old, new, path):
+    """Rewrite only the changed top-level members of a JSONC document so comments elsewhere
+    survive. Refuses (HTTP 409) rather than silently dropping a comment."""
+    if any(k not in new for k in old):
+        raise HTTPException(409, f"{path} has comments; refusing to remove keys from it automatically")
+    for k, v in new.items():
+        if k in old and old[k] == v:
+            continue
+        found = _jsonc_members(text)
+        if found is None:
+            raise HTTPException(409, f"{path} has comments and an unusual layout; not rewriting it "
+                                     f"(would drop comments). Add the '{k}' entry by hand.")
+        members, brace, after_last = found
+        if k in members:
+            vs, ve, has_c = members[k]
+            if has_c:
+                raise HTTPException(409, f"{path}: '{k}' contains comments; not rewriting it "
+                                         f"(would drop them). Update '{k}' by hand or remove its comments.")
+            ls = text.rfind("\n", 0, vs) + 1
+            indent = re.match(r"[ \t]*", text[ls:vs]).group(0)
+            val = json.dumps(v, indent=2).replace("\n", "\n" + indent)
+            text = text[:vs] + val + text[ve:]
+        else:
+            m = re.search(r"\n([ \t]+)\S", text[brace:])
+            indent = m.group(1) if m else "  "
+            entry = "\n" + indent + json.dumps(k) + ": " + json.dumps(v, indent=2).replace("\n", "\n" + indent)
+            if members and not text[:after_last].rstrip().endswith(","):
+                entry = "," + entry
+            text = text[:after_last] + entry + text[after_last:]
+            if not members:
+                close = _jsonc_skip(text, after_last + len(entry))[0]
+                if text[after_last + len(entry):close].find("\n") < 0:
+                    text = text[:after_last + len(entry)] + "\n" + text[after_last + len(entry):]
+    try:
+        ok = _jsonc_load(text) == new
+    except ValueError:
+        ok = False
+    if not ok:
+        raise HTTPException(409, f"{path} has comments and could not be edited safely; not rewriting it")
+    return text
+
+def _json_merge(path, apply, default=None):
+    """Apply `apply(cfg)` to a JSON settings file, atomically and with a .bak copy. Plain
+    JSON is re-dumped; JSONC (comments) gets a targeted textual edit so comments survive,
+    or a clear refusal when the change would land on top of a comment."""
+    import copy
     path = Path(path)
-    cfg = {}
+    cfg, text, strict = (copy.deepcopy(default) if default is not None else {}), None, True
     if path.exists():
         text = path.read_text()
         try:
             cfg = json.loads(text)
         except json.JSONDecodeError:
             cfg = _jsonc_load(text)  # raises with a usable message if it really is broken
+            strict = False
         if not isinstance(cfg, dict):
             raise HTTPException(400, f"{path} is not a JSON object")
-    apply(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2))
+    new = copy.deepcopy(cfg)
+    apply(new)
+    if text is None or strict:
+        out = json.dumps(new, indent=2)
+    else:
+        out = _jsonc_edit(text, cfg, new, path)
+    _atomic_write(path, out, backup=True)
     return str(path)
 
 def _yaml_upsert(path, parent, key, value):
@@ -4405,8 +5699,7 @@ def _yaml_upsert(path, parent, key, value):
             raise HTTPException(400, f"{path}: '{parent}' is not a mapping — fix it first")
         sub[key] = value
         text = yaml.safe_dump(cfg, sort_keys=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text if text.endswith("\n") else text + "\n")
+    _atomic_write(path, text if text.endswith("\n") else text + "\n", backup=True)
     return str(path)
 
 def _toml_strip_section(text, headers):
@@ -4453,8 +5746,7 @@ def _w_codex(alias, base, ctx, key=""):
     import tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(merged)
+    _atomic_write(path, merged, backup=True)
     return str(path) + " — codex: codex --profile inference-console"
 
 def _w_aider(alias, base, ctx, key=""):
@@ -4507,21 +5799,13 @@ def _w_claude(alias, base, ctx, key):
 
 def _w_pi(alias, base, ctx, key):
     path = HOME / ".pi/agent/models.json"
-    if path.exists():
-        text = path.read_text()
-        try:
-            cfg = json.loads(text)
-        except json.JSONDecodeError:
-            cfg = _jsonc_load(text)
-    else:
-        cfg = {"$schema": "https://pi.dev/schemas/models.schema.json", "providers": {}}
-    cfg.setdefault("providers", {})[PANEL_PROVIDER_ID] = {
-        "baseUrl": base + "/v1", "api": "openai-completions", "apiKey": key or "none",
-        "models": [{"id": alias, "name": alias, "api": "openai-completions",
-                    "provider": PANEL_PROVIDER_ID, "reasoning": False, "input": ["text"],
-                    "contextWindow": max(ctx, 8192), "maxTokens": min(8192, max(ctx, 8192))}]}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2))
+    def apply(cfg):
+        cfg.setdefault("providers", {})[PANEL_PROVIDER_ID] = {
+            "baseUrl": base + "/v1", "api": "openai-completions", "apiKey": key or "none",
+            "models": [{"id": alias, "name": alias, "api": "openai-completions",
+                        "provider": PANEL_PROVIDER_ID, "reasoning": False, "input": ["text"],
+                        "contextWindow": max(ctx, 8192), "maxTokens": min(8192, max(ctx, 8192))}]}
+    _json_merge(path, apply, default={"$schema": "https://pi.dev/schemas/models.schema.json", "providers": {}})
     return str(path) + " — pi: provider inference-console"
 
 def _w_hermes(alias, base, ctx, key):
@@ -4543,8 +5827,7 @@ def _w_kimi(alias, base, ctx, key):
     import tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(merged)
+    _atomic_write(path, merged, backup=True)
     return str(path) + " — kimi: model inference-console/" + alias
 
 AGENTS = {
@@ -4585,11 +5868,13 @@ def api_agents(source: str | None = None):
             "registry": _load_agents_state(),
             "running": [running[0], running[1], running[2], running[4]] if running else None,
             "sources": sources,
-            "targets": targets}
+            "targets": targets,
+            "proxy": PROXY.status()}
 
 class AgentSyncBody(BaseModel):
     agents: list[str]
     source: str | None = None  # auto | panel | avalon | strata | maya
+    proxy: bool = False        # point agents at the stable proxy port instead of the engine
 
 @app.post("/api/agents/sync")
 def api_agents_sync(b: AgentSyncBody):
@@ -4601,6 +5886,12 @@ def api_agents_sync(b: AgentSyncBody):
         raise HTTPException(409, f"the {src} server isn't running — start it on its tab first")
     alias, port, ctx, key, source = cur
     base = f"http://127.0.0.1:{port}"
+    if b.proxy:
+        via = PROXY.agent_target()
+        if not via:
+            raise HTTPException(409, "the stable proxy is not listening — enable it on the Requests tab")
+        base, key = via
+        port = PROXY.settings()["port"]
     st = _load_agents_state()
     out = {}
     for aid in b.agents:
@@ -4646,6 +5937,8 @@ class StartBody(BaseModel):
     keep: int | None = None
     jinja: str = "on"
     save_profile: bool = True
+    knobs: dict = {}
+    rpc: bool = False          # EXPERIMENTAL: add --rpc <remote rpc_endpoints> (F4)
 
 @app.post("/api/server/start")
 def api_start(b: StartBody):
@@ -4656,7 +5949,9 @@ def api_start(b: StartBody):
         ncmoe=b.ncmoe, mlock=b.mlock, no_mmap=b.no_mmap,
         draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
         ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
-        jinja=b.jinja, save_profile=b.save_profile,
+        jinja=b.jinja, save_profile=b.save_profile, knobs=b.knobs,
+        router=router_mode.enabled(),
+        rpc=remote_engines.rpc_endpoints() if b.rpc else "",
     )
 
 @app.post("/api/server/stop")
@@ -4682,6 +5977,8 @@ class SettingsBody(BaseModel):
     agent_llm_model: str | None = None
     agent_llm_headers: str | None = None
     agent_llm_fallback_local: bool | None = None
+    agent_llm_local_min_params_b: float | None = None
+    agent_llm_local_min_file_gb: float | None = None
 
 @app.get("/api/settings")
 def api_settings_get():
@@ -4738,6 +6035,8 @@ def api_settings_get():
         "agent_llm_key_set": bool(akey),
         "agent_llm_key_masked": akey_masked,
         "agent_llm_fallback_local": bool(CFG.get("agent_llm_fallback_local", True)),
+        "agent_llm_local_min_params_b": CFG.get("agent_llm_local_min_params_b", 7),
+        "agent_llm_local_min_file_gb": CFG.get("agent_llm_local_min_file_gb", 4),
     }
 
 @app.post("/api/settings")
@@ -4794,6 +6093,10 @@ def api_settings_set(b: SettingsBody):
             CFG["agent_llm_key"] = val
     if b.agent_llm_fallback_local is not None:
         CFG["agent_llm_fallback_local"] = bool(b.agent_llm_fallback_local)
+    if b.agent_llm_local_min_params_b is not None:
+        CFG["agent_llm_local_min_params_b"] = max(0.0, min(2000.0, float(b.agent_llm_local_min_params_b)))
+    if b.agent_llm_local_min_file_gb is not None:
+        CFG["agent_llm_local_min_file_gb"] = max(0.0, min(2000.0, float(b.agent_llm_local_min_file_gb)))
     _save_config_secure()
     return api_settings_get()
 
@@ -5064,7 +6367,7 @@ def api_setup_install(b: SetupInstallBody):
 # ---------------------------------------------------------------- optimization agent api
 from agent_memory import AgentStore
 from optimizer_agent import AGENT_ACTION_TEMPLATES, HostContext, OptimizerAgent, PROVIDER_PRESETS
-from thermal_guard import ThermalGuard
+from thermal_guard import GPUHardwareController, ThermalGuard, proc_vram_mb
 
 AGENT_STORE = AgentStore(APP_DIR / "agent")
 OPT_AGENT = OptimizerAgent(
@@ -5091,7 +6394,7 @@ OPT_AGENT = OptimizerAgent(
         strata_stop=api_strata_stop,
         strata_log_path=STRATA_LOG,
         chat_target=_chat_target,
-        benchmark_run=lambda pk, mt: api_benchmark_run(BenchRunBody(prompt_key=pk, max_tokens=mt)),
+        benchmark_run=lambda pk, mt, **kw: api_benchmark_run(BenchRunBody(prompt_key=pk, max_tokens=mt, **kw)),
         read_json=_read_json,
         write_json=_write_json,
         sync_agents_fn=lambda ags, src: api_agents_sync(AgentSyncBody(agents=ags, source=src)),
@@ -5112,15 +6415,154 @@ def _save_thermal_cfg(c: dict):
     CFG["thermal_guard"] = c
     _save_config_secure()
 
+def _thermal_own_vram():
+    """VRAM held by the panel's own engines (DRM fdinfo of their pids), so the guard's
+    VRAM-pressure check only counts *external* users of the shared GPU."""
+    pids, running = [], False
+    for fn in (MGR.status, SMGR.status, MAYA.status, lambda: strata_status(refresh=False)):
+        try:
+            st = fn() or {}
+        except Exception:
+            continue
+        if st.get("running"):
+            running = True
+            if st.get("pid"):
+                pids.append(int(st["pid"]))
+    return {"engines_running": running, "own_mb": proc_vram_mb(pids) if pids else None}
+
 THERMAL_GUARD = ThermalGuard(
     get_config=lambda: CFG.get("thermal_guard") or {},
     save_config=_save_thermal_cfg,
     vitals_fn=vitals,
     downshift_fn=OPT_AGENT.downshift_active_engine,
     killswitch_fn=OPT_AGENT.emergency_killswitch,
+    hw=GPUHardwareController(state_path=APP_DIR / "agent" / "thermal_hw_override.json"),
+    own_vram_fn=_thermal_own_vram,
+    on_normal_fn=OPT_AGENT.clear_thermal_lockout,
 )
 if (CFG.get("thermal_guard") or {}).get("enabled"):
     THERMAL_GUARD.start_loop()
+# never leave the GPU capped / fan in manual mode when the panel exits
+app.router.on_shutdown.append(THERMAL_GUARD.shutdown)
+
+# ---------------------------------------------------------------- stable /v1 proxy (proxy.py)
+import proxy as _proxy                                # noqa: E402  (needs _chat_target, MGR, ...)
+PROXY = _proxy.PROXY.configure(
+    get_cfg=lambda: CFG, save_cfg=_save_config_secure, atomic_write=_atomic_write,
+    data_dir=APP_DIR, panel=sys.modules[__name__],
+    bind_host=lambda: "127.0.0.1", panel_port=PORT)   # loopback unless the user sets proxy.bind
+app.include_router(_proxy.router)
+app.router.on_startup.append(PROXY.startup)           # background thread: a taken port never blocks boot
+app.router.on_shutdown.append(PROXY.shutdown)
+
+# ---------------------------------------------------------------- remote engines (F4)
+def _record_remote_bench(entry):
+    benches = _read_json(BENCHMARKS_PATH, [])
+    benches.insert(0, entry)
+    _write_json(BENCHMARKS_PATH, benches[:100])
+
+remote_engines.setup(
+    get_cfg=lambda: CFG, save_cfg=lambda: _save_config_secure(),
+    bench_request=lambda *a, **k: _bench_request(*a, **k),
+    bench_prompts=lambda: BENCH_PROMPTS,
+    bench_long_prompt=lambda n: _bench_long_prompt(n),
+    record_bench=_record_remote_bench,
+    bin_caps=lambda: bin_caps(CFG.get("server_binary", BIN)),
+)
+app.include_router(remote_engines.router)
+app.router.on_startup.append(remote_engines.start_poller)   # not at import: tests stay offline
+app.router.on_shutdown.append(remote_engines.stop_poller)
+try:   # F2 proxy (sibling branch): feed it healthy remote hosts once both are merged
+    import proxy
+    proxy.register_backend_provider(remote_engines.backend_provider)
+except (ImportError, AttributeError):
+    pass
+
+# ---------------------------------------------------------------- private coding eval
+from eval_bench import EvalBench, EvalError      # noqa: E402  (needs _chat_target defined)
+
+def _eval_chat(messages, max_tokens=4096):
+    """One non-streaming completion from whichever engine is serving.
+
+    The eval loop needs whole replies (file blocks), not token deltas, and it wants the
+    engine's real refusal/truncation behaviour rather than a stream that silently ends.
+    """
+    tgt = _chat_target()
+    if not tgt:
+        raise HTTPException(409, "No server ready — load a model or start an engine first")
+    port, key = tgt
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    MGR.touch()
+    rmodel = router_mode.model_for(port)
+    with httpx.Client(timeout=httpx.Timeout(60.0, read=1800.0)) as c:
+        r = c.post(f"http://127.0.0.1:{port}/v1/chat/completions", headers=headers,
+                   json={"messages": messages, "max_tokens": int(max_tokens),
+                         "temperature": 0.2, "stream": False,
+                         **({"model": rmodel} if rmodel else {})})
+        r.raise_for_status()
+        j = r.json()
+    return ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+EVAL = EvalBench(
+    tasks_path=Path(CFG.get("eval_tasks") or (APP_DIR / "evals/tasks.json")),
+    work_dir=APP_DIR / "evals/work",
+    results_path=APP_DIR / "evals/results.json",
+    chat=_eval_chat,
+    max_turns=int(CFG.get("eval_max_turns") or 4),
+    verifier_timeout=int(CFG.get("eval_verifier_timeout") or 900),
+    log=lambda m: MGR.logbuf.append(f"[eval] {m}"),
+)
+
+@app.get("/api/eval/tasks")
+def api_eval_tasks():
+    try:
+        tasks = EVAL.tasks()
+    except EvalError as e:
+        raise HTTPException(400, str(e))
+    return {"tasks": tasks, "results": EVAL.results()[:50], "progress": EVAL.progress(),
+            "manifest": str(EVAL.tasks_path)}
+
+class EvalRunBody(BaseModel):
+    task_id: str
+    max_tokens: int = 4096
+
+@app.post("/api/eval/run")
+def api_eval_run(b: EvalRunBody):
+    if EVAL.progress().get("running"):
+        raise HTTPException(409, "an eval run is already in progress")
+    if OPT_AGENT.thermal_lockout:
+        raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
+    if b.task_id not in {t["id"] for t in EVAL.tasks()}:
+        raise HTTPException(404, f"unknown task: {b.task_id}")
+    if not _chat_target():
+        raise HTTPException(409, "No server ready — load a model or start an engine first")
+    cur = _current_llm()
+    model = cur[0] if cur else "model"
+    try:
+        EVAL.start(b.task_id, model, b.max_tokens)    # lock check + thread start are atomic
+    except EvalError as e:
+        raise HTTPException(409, str(e))
+    return {"started": True, "task": b.task_id, "model": model}
+
+@app.post("/api/eval/cancel")
+def api_eval_cancel():
+    """Stop the running eval: kills the verifier process group; the run resets its workspace."""
+    if not EVAL.cancel():
+        return {"ok": False, "cancel_requested": False, "detail": "no eval run in progress"}
+    return {"ok": True, "cancel_requested": True}
+
+@app.get("/api/eval/status")
+def api_eval_status():
+    return EVAL.progress()
+
+@app.get("/api/eval/results")
+def api_eval_results():
+    return EVAL.results()
+
+@app.delete("/api/eval/results")
+def api_eval_results_clear():
+    EVAL.clear_results()
+    return {"cleared": True}
 
 class AgentAdviseBody(BaseModel):
     engine: str = "llama"
@@ -5185,6 +6627,7 @@ class AgentChatBody(BaseModel):
     model: str = ""
     action_id: str = ""
     params: dict | None = None
+    tab: str = ""          # UI tab the chat was sent from
 
 @app.get("/api/agent/actions")
 def api_agent_actions():
@@ -5220,6 +6663,8 @@ def api_agent_apply(b: AgentApplyBody):
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except RuntimeError as e:   # ThermalLockoutError
+        raise HTTPException(409, str(e))
 
 @app.post("/api/agent/tune/start")
 def api_agent_tune_start(b: AgentTuneStartBody):
@@ -5312,6 +6757,7 @@ def api_agent_chat(b: AgentChatBody):
         model=b.model,
         action_id=b.action_id,
         params=b.params,
+        tab=b.tab,
     )
 
 @app.delete("/api/agent/chat")
@@ -5327,6 +6773,19 @@ class AgentThermalConfigBody(BaseModel):
     cool_temp_c: int | None = None
     power_throttle_pct: int | None = None
     vram_pressure_pct: int | None = None
+    edge_warn_c: int | None = None
+    edge_throttle_c: int | None = None
+    edge_kill_c: int | None = None
+    junction_warn_c: int | None = None
+    junction_throttle_c: int | None = None
+    junction_kill_c: int | None = None
+    mem_warn_c: int | None = None
+    mem_throttle_c: int | None = None
+    mem_kill_c: int | None = None
+    hysteresis_c: int | None = None
+    deescalate_polls: int | None = None
+    action_cooldown_sec: int | None = None
+    vram_pressure_polls: int | None = None
 
 class AgentThermalActionBody(BaseModel):
     action: str
@@ -5382,6 +6841,20 @@ def api_agent_speculate(b: AgentSpeculateBody):
         )
     except (ValueError, RuntimeError) as e:
         raise HTTPException(400, str(e))
+
+@app.post("/api/agent/speculate/start")
+def api_agent_speculate_start(b: AgentSpeculateBody):
+    """Background speculation tune: returns at once; poll /api/agent/tune/status
+    (session.kind == "speculation", final result in session.result), cancel via
+    /api/agent/tune/stop. The sync /api/agent/speculate endpoint is unchanged."""
+    try:
+        return OPT_AGENT.start_speculation(
+            model=b.model, draft_candidates=b.draft_candidates, apply_best=b.apply_best,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
 
 @app.post("/api/agent/hf/recommend")
 def api_agent_hf_recommend(b: AgentHFRecommendBody):
@@ -5456,7 +6929,9 @@ def api_agent_provider_test():
 # ---------------------------------------------------------------- chat api
 @app.post("/api/chat")
 async def api_chat(req: Request):
-    tgt = _chat_target()
+    # _chat_target() probes engines over HTTP and may fork the strata CLI: keep it off the loop.
+    target = (req.query_params.get("target") or "") if req is not None else ""   # F4: remote:<id>
+    tgt = await run_in_threadpool(_chat_target, target) if target else await run_in_threadpool(_chat_target)
     if not tgt:
         raise HTTPException(409, "no model ready — load one in the Models, Strata, Avalon, or Maya tab")
     MGR.touch()
@@ -5465,7 +6940,10 @@ async def api_chat(req: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "expected a JSON object body")
     body.setdefault("stream", True)
-    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    rmodel = await run_in_threadpool(router_mode.model_for, port, body.get("model"))
+    if rmodel:   # router mode: the body's model must be a router-known id
+        body["model"] = rmodel
+    url = f"{remote_engines.target_base(port)}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     client = httpx.AsyncClient(timeout=None)
     async def gen():
@@ -5478,7 +6956,67 @@ async def api_chat(req: Request):
             await client.aclose()
     return StreamingResponse(gen(), media_type="text/event-stream")
 
+# ---------------------------------------------------------------- launch knobs (F1)
+def _lk_build_args(model: str, opts: dict, port):
+    allowed = set(StartBody.model_fields) - {"model", "save_profile"}
+    args, _, _ = MGR.build_args(model, port=port, **{k: v for k, v in opts.items() if k in allowed})
+    return args
+
+launch_knobs.init(
+    app_dir=APP_DIR, status=lambda: _cached_mgr_status(), atomic_write=_atomic_write,
+    launch_opts=lambda: (MGR.info or {}).get("launch_opts") or {}, build_args=_lk_build_args,
+    default_port=lambda: int(CFG.get("port_base", 8830) or 8830),
+    server_binary=lambda: CFG.get("server_binary", BIN),
+)
+app.include_router(launch_knobs.router)
+
+# ---------------------------------------------------------------- router mode (F3)
+def _router_argv(path: str, prof: dict) -> list:
+    """Single-model argv for one library entry, built by the same builder as a normal launch."""
+    keys = ("preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv", "parallel",
+            "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft", "draft_max", "draft_min",
+            "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs")
+    return MGR.build_args(path, **{k: prof[k] for k in keys if prof.get(k) is not None})[0]
+
+def _router_estimate(m: dict, prof: dict, vit: dict, srv_running: bool) -> dict:
+    return estimate_vram(
+        m, ctx=int(prof.get("ctx") or CFG.get("ctx", 8192) or 8192),
+        ngl=99 if prof.get("ngl") is None else int(prof["ngl"]),
+        ctk=prof.get("ctk") or "f16", ctv=prof.get("ctv") or "f16",
+        parallel=int(prof.get("parallel") or 1), preset=prof.get("preset") or "auto",
+        ncmoe=int(prof.get("ncmoe") or 0), vit=vit, srv_running=srv_running,
+        no_kv_offload=bool((prof.get("knobs") or {}).get("no_kv_offload")))
+
+def _router_bind():
+    # Lambdas resolve panel globals at call time, so tests can monkeypatch them.
+    router_mode.bind(
+        cfg=lambda: CFG, save_cfg=lambda: _save_config_secure(),
+        atomic_write=lambda p, d: _atomic_write(p, d), app_dir=APP_DIR,
+        models=lambda: scan_models()["models"],
+        profiles=lambda: _read_json(LAUNCH_PROFILES_PATH, {}),
+        model_meta=lambda: _read_json(MODEL_META_PATH, {"pins": [], "recents": {}}),
+        caps=lambda: bin_caps(CFG.get("server_binary", BIN)),
+        binary=lambda: CFG.get("server_binary", BIN),
+        argv=lambda p, prof: _router_argv(p, prof), vitals=lambda: vitals(),
+        estimate=lambda *a: _router_estimate(*a),
+        info=lambda: MGR.info, start=lambda model: MGR.start(model or "", router=True),
+    )
+
+_router_bind()
+app.include_router(router_mode.router)
+
 # ---------------------------------------------------------------- UI
+# ---------------------------------------------------------------- F5: last-good, A/B, notify, HF fit
+import notify, lastgood, hf_rank  # noqa: E402
+notify.bind(lambda: CFG, _save_config_secure, MGR.log)
+lastgood.install(sys.modules[__name__])
+hf_rank.bind(sys.modules[__name__])
+app.include_router(notify.router)
+app.include_router(lastgood.router)
+app.include_router(hf_rank.router)
+app.router.on_startup.append(lastgood.WATCHER.start)
+app.router.on_shutdown.append(lastgood.WATCHER.stop)
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return HTMLResponse(content=HTML, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
@@ -5987,6 +7525,12 @@ header.topbar {
   background: var(--warning-container);
 }
 .pill.warn .dot { background: var(--warning); }
+.pill.err { color: var(--error); border-color: color-mix(in oklab, var(--error) 45%, transparent); background: color-mix(in oklab, var(--error) 12%, var(--surface-low)); }
+.pill.err .dot { background: var(--error); }
+.jobs { display: inline-flex; gap: 0.375rem; min-width: 0; }
+.jobs .pill.job { max-width: 14rem; }
+body.stale .tele-strip .tag, body.stale .rail-vitals, body.stale #t-server .grid4, body.stale #vitals,
+body.stale #stratametricscard, body.stale #t-maya .grid { opacity: 0.45; filter: grayscale(0.6); }
 .pill .dot { width: 7px; height: 7px; border-radius: var(--r-full); background: var(--outline); flex-shrink: 0; }
 
 .icon {
@@ -6213,6 +7757,9 @@ html.no-native-switch input[type="checkbox"][switch]:disabled { opacity: 0.5; cu
 .tag.pill-tag { border-radius: var(--r-full); padding: 0.25rem 0.6875rem; }
 
 .kvs { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+/* long paths (setup bin/src, disk list) wrap instead of widening the page on phones */
+.kvs > .tag { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#set-disks { overflow-wrap: anywhere; }
 .stat {
   font-family: var(--font-mono); font-size: 1.625rem; font-weight: 600;
   letter-spacing: -0.025em; font-variant-numeric: tabular-nums; line-height: 1.2;
@@ -6420,6 +7967,8 @@ dialog::backdrop { background: rgba(4, 5, 8, 0.78); overflow: hidden; overscroll
   .toast { animation: tin var(--dur-enter) var(--ease-enter); }
   .toast.out { animation: tout var(--dur-exit) var(--ease-exit) forwards; }
 }
+.toast .tm { min-width: 0; overflow-wrap: anywhere; }
+.toast .tacts { display: flex; gap: 0.375rem; flex-wrap: wrap; margin-top: 0.5rem; }
 .toast .ti { width: 8px; height: 8px; border-radius: var(--r-full); background: var(--primary); margin-top: 0.375rem; flex-shrink: 0; }
 .toast.ok { border-color: color-mix(in oklab, var(--success) 45%, var(--outline-variant)); }
 .toast.ok .ti { background: var(--success); }
@@ -6467,6 +8016,22 @@ kbd {
   .mrow .fitbox { grid-column: 1 / -1; }
   .mrow .acts { grid-column: 1 / -1; justify-content: flex-start; }
   .thread { max-height: none; }
+}
+
+/* ---------- Phones (<= 600px) & touch targets ---------- */
+#hdrtext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 600px) {
+  .view-title, .cmdbtn kbd, #agentdrawerbtn .lbl, #hdrhostlbl { display: none; }
+  #hdrhostwrap { padding-inline: 0.375rem; }
+  header.topbar { gap: 0.375rem; }
+  .tele-strip { flex: 1 1 auto; min-width: 0; }
+  .tele-strip .pill { max-width: 100%; min-width: 0; }
+  .hgap { flex: 0 0 0; min-width: 0; }
+  .toasts { top: 0.75rem; bottom: auto; left: 0.75rem; right: 0.75rem; max-width: none; }
+}
+@media (pointer: coarse) {
+  .btn.xs, .btn.sm { min-block-size: 2.125rem; }
+  .btn:not(.danger) + .btn.danger { margin-inline-start: 0.625rem; }
 }
 
 /* ---------- Agent Chat Sidebar & Action Menu Templates ---------- */
@@ -6532,6 +8097,34 @@ kbd {
 .ag-tpl-field input[type="text"], .ag-tpl-field input[type="number"], .ag-tpl-field select { padding: 0.4375rem 0.625rem; font-size: 0.8125rem; }
 .ag-tpl-btns { display: flex; gap: 0.375rem; flex-wrap: wrap; justify-content: flex-end; margin-top: 0.125rem; }
 
+/* ---------- Polish: shared fixes for blocks added by separate features ---------- */
+/* a switch inside a form field is a control, not the value readout that `.field label > span` styles */
+.field label.switch { display: inline-flex; flex-wrap: nowrap; align-self: flex-start; gap: 0.5rem; }
+.field label.switch > span { margin-left: 0; color: var(--on-surface-variant); font-family: var(--font-sans); font-size: 0.84375rem; font-weight: 400; }
+.field label.switch > .hint b { color: var(--on-surface); }
+/* a field holding only a switch lines it up with the inputs beside it */
+.form-grid > .field > label.switch:only-child { margin-top: auto; min-block-size: 2.375rem; }
+/* long single-line badges wrap instead of running past the card on narrow screens */
+#ld-fit-badge, #t-avalon .tag.ok { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.empty code, .hint code { overflow-wrap: anywhere; }
+/* dialogs scroll their body, never themselves (no nested scrollbar, no gap under the footer) */
+/* the hidden switch input is absolutely positioned; anchor it to its switch, or it anchors to the
+   dialog and stretches the dialog's own scroll area past the footer */
+.switch { position: relative; }
+dialog:modal:has(> .dlg-bd) { overflow: clip; }
+dialog > .dlg-hd, dialog > .dlg-ft { flex-shrink: 0; }
+/* an empty log reads as "nothing yet", not as a broken box */
+pre.log:empty::before { content: "No log output yet."; color: var(--outline); font-family: var(--font-sans); }
+@media (max-width: 600px) {
+  /* the host switch lives in Settings and on each engine tab; on a phone it starves the status pill */
+  #hdrhostwrap { display: none; }
+  /* keyboard shortcuts mean nothing on a touch screen */
+  footer .ft-group:first-child { display: none; }
+  .agent-drawer { width: 100vw; }
+  .agent-drawer-hd > div { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+  #ag-sb-llm { display: none; }
+}
+
 @media (forced-colors: active) {
   .card, .mrow, .rail-vitals, .btn, .tag, .pill, dialog, .cmdbox, .log, .agent-drawer { border: 1px solid CanvasText; }
   .nav button.on, .segs button.on, .mrow.run, .citem.on, .pal-item.sel { outline: 2px solid Highlight; }
@@ -6562,6 +8155,8 @@ kbd {
       <button data-t="strata"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l9 5-9 5-9-5 9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg><span class="nl">Strata</span><span class="ndot" id="nd-strata" title="Strata status"></span></button>
       <button data-t="avalon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg><span class="nl">Avalon</span><span class="ndot" id="nd-avalon" title="Avalon status"></span></button>
       <button data-t="maya"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L4 7v10l8 5 8-5V7l-8-5z"/><circle cx="12" cy="12" r="3"/></svg><span class="nl">Maya</span><span class="ndot" id="nd-maya" title="Maya status"></span></button>
+      <button data-t="requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h11M4 12h16M4 18h9"/><path d="M17 3l3 3-3 3"/><path d="M17 15l3 3-3 3"/></svg><span class="nl">Requests</span><span class="ndot" id="nd-requests" title="Stable /v1 proxy status"></span></button>
+      <button data-t="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg><span class="nl">Remote</span><span class="ndot" id="nd-remote" title="Remote hosts status"></span></button>
     </div>
     <div class="nav-grp">
       <div class="nav-lbl">System</div>
@@ -6589,14 +8184,15 @@ kbd {
     <span class="tag acc hide" id="hdrtps" title="Live generation throughput"></span>
     <span class="tag mut hide" id="hdrkv" title="KV cache fill"></span>
     <span class="tag mut hide" id="hdridle" title="Idle auto-unload timer"></span>
+    <span class="jobs hide" id="jobs" aria-label="Background jobs"></span>
   </div>
   <label class="host-toggle" id="hdrhostwrap" title="Bind model servers to 0.0.0.0 (LAN) instead of 127.0.0.1">
     <input type="checkbox" switch id="hdrhost">
     <span id="hdrhostlbl">0.0.0.0</span>
   </label>
-  <button class="cmdbtn" id="agentdrawerbtn" title="Toggle Optimization Agent Chat Sidebar" aria-label="Toggle Agent Chat Sidebar">
+  <button class="cmdbtn" id="agentdrawerbtn" title="Toggle Optimization Agent Chat Sidebar (Esc closes)" aria-label="Toggle Agent Chat Sidebar" aria-controls="agentdrawer" aria-expanded="false">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 014 4v1h2a2 2 0 012 2v6a5 5 0 01-5 5H9a5 5 0 01-5-5V9a2 2 0 012-2h2V6a4 4 0 014-4z"/></svg>
-    <span>Agent</span>
+    <span class="lbl">Agent</span>
   </button>
   <button class="cmdbtn" id="cmdbtn" title="Command palette (Ctrl+K or Cmd+K)" aria-label="Open command palette">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -6678,6 +8274,36 @@ kbd {
     </div>
   </div>
 
+  <!-- ==== feature:router ==== -->
+  <div class="card" id="rt-card">
+    <div class="hd">
+      <h2>Router mode</h2>
+      <div class="meta">
+        <span class="tag mut" id="rt-chip">off</span>
+        <label class="switch" title="Serve the whole library from one llama-server (--models-preset); models load and unload without restarts"><input type="checkbox" id="rt-on"><span class="track"></span><span class="hint">Enabled</span></label>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">One llama-server serves every library model, each with its saved launch profile. Requests pick a model by its id; up to <b>models max</b> stay loaded (least recently used is unloaded first).</p>
+    <div class="form-grid">
+      <div class="field"><label>Models max (0 = unlimited)</label><input id="rt-max" type="number" min="0" max="16" step="1"></div>
+      <div class="field"><label>Memory margin MiB (auto or number, 0 = off)</label><input id="rt-margin" type="text" placeholder="auto"></div>
+      <div class="field"><label>Stop timeout (s)</label><input id="rt-stopto" type="number" min="0" max="600" step="1"></div>
+      <div class="field"><label class="switch"><input type="checkbox" id="rt-autoload"><span class="track"></span><span class="hint">Autoload on request</span></label></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center">
+      <button class="btn sm" id="rt-save">Save settings</button>
+      <button class="btn sm" id="rt-suggest" title="Fit the most-used models' VRAM estimates into the GPU minus the reserve">Suggest models max</button>
+      <span class="hint" id="rt-suggest-out"></span>
+      <button class="btn primary sm" id="rt-start">Start router</button>
+      <button class="btn sm" id="rt-preview">Preview preset INI</button>
+      <button class="btn sm" id="rt-copy">Copy INI</button>
+      <button class="btn sm" id="rt-write" title="Write the INI to the app data dir without starting">Write file</button>
+    </div>
+    <div class="cmdbox hide" id="rt-ini" style="white-space:pre;max-height:320px;overflow:auto;margin-top:10px"></div>
+    <div id="rt-models" class="kvs" style="margin-top:10px"></div>
+  </div>
+  <!-- ==== end feature:router ==== -->
+
   <div class="grid4" style="margin-bottom:14px">
     <div class="card" style="margin:0">
       <div class="hd" style="margin-bottom:6px"><h2>Generation speed</h2><span class="tag acc" id="t-gen-src">idle</span></div>
@@ -6722,6 +8348,79 @@ kbd {
     </div>
     <div id="benchtable"></div>
   </div>
+
+  <div class="card">
+    <div class="hd">
+      <h2>Private coding eval &amp; pass rate</h2>
+      <div class="meta">
+        <select id="evaltask" aria-label="Eval task"></select>
+        <button class="btn primary sm" id="evalrun">Run task</button>
+        <button class="btn sm danger hide" id="evalcancel" title="Stop the running eval">Cancel</button>
+        <button class="btn xs danger" id="evalclear" title="Clear saved eval results">Clear</button>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">Real tasks taken from your own repos, graded by their own test command — no judge model.
+      The active model gets the failing verifier output, asks for files to read, and rewrites them; tests are read-only.</p>
+    <div id="evalstatus" class="hint" style="margin-bottom:8px"></div>
+    <div id="evaltable"></div>
+  </div>
+
+  <!-- ==== feature:lastgood ==== -->
+  <div class="card" id="lg-card">
+    <div class="hd">
+      <h2>A/B compare &amp; last-good configs</h2>
+      <div class="meta">
+        <span class="tag mut" id="lg-build" title="llama-server build id">build …</span>
+        <label class="switch" title="When the llama-server build changes, offer to re-bench the last-good configs of the 3 most recently used models"><input type="checkbox" id="lg-autoreg"><span class="track"></span><span class="hint">Regression check on upgrade</span></label>
+      </div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">A launch becomes <b>last good</b> for its model and llama.cpp build when a benchmark succeeds with no crash or OOM.
+      A/B runs both configs on the same llama-server, one after the other (first run warmed up, each run with a long-prefill probe), then restores the original config.
+      Ranges that overlap are marked <i>within noise</i>.</p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+      <div class="field"><label for="ab-a">Config A</label><select id="ab-a"></select></div>
+      <div class="field"><label for="ab-b">Config B</label><select id="ab-b"></select></div>
+      <div class="field"><label for="ab-runs">Runs per config</label><input id="ab-runs" type="number" min="1" max="5" value="3"></div>
+      <div class="field"><label for="ab-prefill">Prefill probe (tokens)</label><input id="ab-prefill" type="number" min="0" max="8192" step="256" value="2048"></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+      <button class="btn primary sm" id="ab-start">Run A/B</button>
+      <button class="btn sm danger hide" id="ab-cancel">Cancel</button>
+      <button class="btn xs" id="ab-reload" title="Reload profiles, last-good entries and checkpoints">Refresh sources</button>
+      <span class="hint" id="ab-progress"></span>
+    </div>
+    <div id="ab-table" style="margin-top:10px"></div>
+    <div id="lg-regress" style="margin-top:10px"></div>
+    <div id="lg-list" style="margin-top:10px"></div>
+  </div>
+  <div class="card hide" id="nt-card">
+    <div class="hd"><h2>Notifications</h2><span class="tag mut" id="nt-chip">off</span></div>
+    <p class="hint" style="margin:0 0 10px">Fire-and-forget alerts (5 s timeout, at most one per event type every 30 s). Secrets are never shown again after saving:
+      leave a field empty to keep it, or type <code>clear</code> to remove it.</p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-tg-on"><span class="track"></span><span class="hint"><b>Telegram</b> (bot API sendMessage)</span></label>
+        <input id="nt-tg-token" type="password" autocomplete="off" placeholder="bot token" aria-label="Telegram bot token">
+        <input id="nt-tg-chat" type="text" placeholder="chat id" aria-label="Telegram chat id" style="margin-top:6px">
+      </div>
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-ntfy-on"><span class="track"></span><span class="hint"><b>ntfy</b> (POST url/topic)</span></label>
+        <input id="nt-ntfy-url" type="text" placeholder="https://ntfy.sh" aria-label="ntfy server URL">
+        <input id="nt-ntfy-topic" type="password" autocomplete="off" placeholder="topic" aria-label="ntfy topic" style="margin-top:6px">
+      </div>
+      <div class="field">
+        <label class="switch"><input type="checkbox" id="nt-wh-on"><span class="track"></span><span class="hint"><b>Webhook</b> (JSON POST)</span></label>
+        <input id="nt-wh-url" type="password" autocomplete="off" placeholder="https://example.com/hook" aria-label="Webhook URL">
+      </div>
+    </div>
+    <div class="field" style="margin-top:10px"><label>Events</label><div id="nt-events" style="display:flex;gap:6px 14px;flex-wrap:wrap"></div></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px">
+      <span class="hint" id="nt-last" style="margin-right:auto"></span>
+      <button class="btn" id="nt-test">Send test</button>
+      <button class="btn primary" id="nt-save">Save notifications</button>
+    </div>
+  </div>
+  <!-- ==== end feature:lastgood ==== -->
 
   <div class="card">
     <div class="hd"><h2>Server log</h2><span class="tag mut" id="logn"></span></div>
@@ -6835,9 +8534,9 @@ kbd {
   <div class="card">
     <div class="hd"><h2>Avalon · Qwen3.8-Flash-Next (125B MoE)</h2><span class="tag" id="avalonchip">checking…</span></div>
     <div id="avalondetail" class="kvs" style="margin-bottom:10px"></div>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
       <span class="hint">Avalon target</span>
-      <select id="avtargetsel" style="min-width:280px;flex:1"><option>loading…</option></select>
+      <select id="avtargetsel" style="min-width:min(280px,100%);flex:1"><option>loading…</option></select>
       <span class="hint" id="avtargetdraft"></span>
     </div>
     <div id="avalonprofiles"></div>
@@ -6990,6 +8689,13 @@ kbd {
         <button class="btn sm" id="mayalogref">Refresh</button>
       </div>
     </div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="mayalogfilter" type="search" placeholder="Filter Maya log…" aria-label="Filter Maya log"></div>
+      <label class="switch"><input type="checkbox" id="mayalogauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <button class="btn sm" id="mayalogcopy">Copy</button>
+      <span class="tag mut" id="mayalogn"></span>
+    </div>
     <pre class="log" id="mayalog" style="max-height:300px"></pre>
   </div>
 </section>
@@ -7000,7 +8706,7 @@ kbd {
     <div class="hd">
       <h2>Engine Optimization Agent</h2>
       <div class="meta">
-        <span class="tag mut" id="ag-llm-chip">deterministic</span>
+        <span class="tag mut" id="ag-llm-chip" title="No LLM configured: advice comes from built-in rules and docs">rules only</span>
         <span class="tag mut" id="ag-tune-chip">idle</span>
         <button class="btn sm" id="ag-open-sidebar">Open Chat Sidebar</button>
       </div>
@@ -7083,9 +8789,9 @@ kbd {
       </div>
       <div class="field">
         <label>Model (auto-polled or type custom ID)</label>
-        <div style="display:flex;gap:6px">
-          <input id="ag-prov-model" type="text" list="ag-prov-models-dl" placeholder="select or type model id" style="flex:1">
-          <select id="ag-prov-model-pick" aria-label="Polled models" style="max-width:48%"><option value="">— polled models —</option></select>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <input id="ag-prov-model" type="text" list="ag-prov-models-dl" placeholder="select or type model id" style="flex:1 1 9rem;min-width:0">
+          <select id="ag-prov-model-pick" aria-label="Polled models" style="flex:1 1 9rem;min-width:0"><option value="">— polled models —</option></select>
         </div>
         <datalist id="ag-prov-models-dl"></datalist>
       </div>
@@ -7269,6 +8975,7 @@ kbd {
         <h2 id="chattitle">Conversation</h2>
         <div class="meta">
           <span class="tag" id="chatmodel">no model</span>
+          <select id="chatremote" class="hide" aria-label="Chat target" title="Chat with the local engine or a remote host" style="max-width:180px"></select>
           <button class="btn xs" id="sysbtn" title="System prompt &amp; sampling parameters">Prompt &amp; Sampling</button>
           <button class="btn xs" id="chatexportmd" title="Export chat as Markdown">Export MD</button>
           <button class="btn xs" id="chatexportjson" title="Export chat as JSON">JSON</button>
@@ -7459,6 +9166,122 @@ kbd {
     </div>
   </div>
 </section>
+<!-- ==================== feature:proxy (Requests tab) ==================== -->
+<section id="t-requests" class="hide">
+  <style>
+  #t-requests .rq-url { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+  #t-requests .rq-url code { font-family: var(--font-mono); padding: 0.25rem 0.5rem; border: 1px solid var(--outline-variant); border-radius: var(--r-md); background: var(--surface-lowest); }
+  #t-requests .rq-filters { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.75rem; }
+  #t-requests .rq-filters select, #t-requests .rq-filters input[type="text"] { width: auto; min-width: 8rem; }
+  #t-requests table.tbl td { white-space: nowrap; padding: 0.4375rem 0.625rem; }
+  #t-requests table.tbl tbody tr { cursor: pointer; }
+  #t-requests .rq-slots { display: flex; gap: 0.25rem; flex-wrap: wrap; margin: 0.375rem 0; }
+  #t-requests .rq-slot { min-width: 1.75rem; padding: 0.125rem 0.375rem; border-radius: 0.375rem; border: 1px solid var(--outline-variant); font-family: var(--font-mono); font-size: 0.75rem; text-align: center; }
+  #t-requests .rq-slot.busy { background: var(--primary-container, #2a3b6b); border-color: transparent; }
+  #rq-dlg pre { max-height: 32vh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  </style>
+  <div class="card">
+    <div class="hd"><h2>Stable /v1 proxy</h2>
+      <div class="meta"><span class="tag mut" id="rq-chip">checking…</span><span class="tag mut hide" id="rq-route"></span></div></div>
+    <p class="hint" style="margin:0 0 10px">Point clients here once. The proxy routes each request to the live engine (or the one its <code>model</code> names), adds the engine key, and holds requests while an engine is loading.</p>
+    <div class="rq-url" style="margin-bottom:10px">
+      <span class="hint">OpenAI base URL</span><code id="rq-baseurl">—</code><button class="btn xs" id="rq-copyurl">Copy</button>
+      <span class="hint">Anthropic base URL</span><code id="rq-anthurl">—</code><button class="btn xs" id="rq-copyanth">Copy</button>
+    </div>
+    <p class="hint hide" id="rq-err" style="color:var(--warn,#c80);margin:0 0 10px"></p>
+    <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
+      <div class="field"><label>Enabled</label><label class="switch"><input type="checkbox" id="rq-enabled"><span class="track"></span><span class="hint">Listen on the proxy port</span></label></div>
+      <div class="field"><label>Port</label><input id="rq-port" type="number" min="1024" max="65535" placeholder="8800"></div>
+      <div class="field"><label>Bind address</label><input id="rq-bind" type="text" placeholder="same as panel"></div>
+      <div class="field"><label>Queue timeout (s)</label><input id="rq-qto" type="number" min="0" max="3600" placeholder="120"></div>
+      <div class="field"><label>Client key (optional)</label><input id="rq-key" type="text" autocomplete="off" spellcheck="false" placeholder="none: no key required"></div>
+      <div class="field"><label>Body capture</label><label class="switch"><input type="checkbox" id="rq-capture"><span class="track"></span><span class="hint">Keep request/response bodies (64KB each, memory only)</span></label></div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px">
+      <button class="btn" id="rq-copykey">Copy key</button>
+      <button class="btn" id="rq-genkey">Generate key</button>
+      <button class="btn primary" id="rq-save">Save &amp; restart proxy</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Queue</h2><div class="meta"><span class="tag mut" id="rq-qchip">—</span></div></div>
+    <div class="grid4" id="rq-queue"><div class="empty">No engine is running.</div></div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Requests</h2>
+      <div class="meta"><span class="tag mut" id="rq-count">0</span>
+        <label class="switch"><input type="checkbox" id="rq-live" checked><span class="track"></span><span class="hint">Live</span></label>
+        <button class="btn sm danger" id="rq-clear">Clear</button></div></div>
+    <div class="rq-filters">
+      <select id="rq-f-engine" aria-label="Engine filter"><option value="">all engines</option></select>
+      <select id="rq-f-status" aria-label="Status filter"><option value="">all statuses</option><option value="ok">ok</option><option value="error">errors</option></select>
+      <input id="rq-f-q" type="text" placeholder="search model, route, client, error" aria-label="Search requests">
+      <select id="rq-f-limit" aria-label="Rows"><option>50</option><option selected>100</option><option>250</option><option>500</option></select>
+    </div>
+    <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Time</th><th>Route</th><th>Model</th><th>Engine</th><th>Status</th><th>Prompt</th><th>Cached</th><th>Out</th><th>TTFT</th><th>Prefill t/s</th><th>Decode t/s</th><th>Draft acc</th><th>Duration</th></tr></thead>
+      <tbody id="rq-rows"><tr><td colspan="13" class="hint">No requests yet.</td></tr></tbody></table></div>
+  </div>
+  <dialog id="rq-dlg" closedby="any" style="max-width:min(820px,96vw)">
+    <div class="dlg-hd"><h2 id="rq-dlg-title">Request</h2>
+      <button class="icon" data-close="rq-dlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+    <div class="dlg-bd" id="rq-dlg-body"></div>
+    <div class="dlg-ft"><button type="button" class="btn" data-close="rq-dlg">Close</button></div>
+  </dialog>
+</section>
+<!-- ==================== end feature:proxy ==================== -->
+
+<!-- ==================== feature:remote ==================== -->
+<section id="t-remote" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Remote engines</h2>
+      <div class="meta"><span class="hint" id="rm-sum"></span><button class="btn sm primary" id="rm-add">+ Add host</button></div></div>
+    <p class="hint" style="margin:0 0 12px">llama-server instances on other machines (for example over the tailnet). Polled every few seconds:
+      <code>/health</code>, <code>/props</code>, <code>/slots</code>, <code>/metrics</code> (needs <code>--metrics</code> on the remote) and <code>/v1/models</code>.
+      Healthy hosts can be chatted with, benchmarked, and are offered to the <code>/v1</code> proxy.</p>
+    <div id="rm-list" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem"></div>
+  </div>
+  <div class="card hide" id="rm-logcard">
+    <div class="hd"><h2 id="rm-logtitle">Remote log</h2>
+      <div class="meta"><button class="btn sm" id="rm-logref">Refresh</button><button class="btn sm" id="rm-logclose">Close</button></div></div>
+    <pre class="log" id="rm-log" style="max-height:340px"></pre>
+  </div>
+  <dialog id="rmdlg" closedby="closerequest" style="max-width:min(580px,95vw)">
+    <div class="dlg-hd">
+      <h2 id="rm-dlgtitle">Add remote host</h2>
+      <button class="icon" data-close="rmdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+    <form id="rm-form">
+      <div class="dlg-bd">
+        <div class="form-grid">
+          <div class="field"><label for="rm-name">Name</label><input id="rm-name" type="text" maxlength="64" placeholder="Acer laptop"></div>
+          <div class="field"><label for="rm-url">Base URL</label><input id="rm-url" type="url" required placeholder="http://100.110.19.28:8080"></div>
+          <div class="field"><label for="rm-key">API key (optional)</label><input id="rm-key" type="password" autocomplete="off" placeholder="--api-key of the remote server"></div>
+          <div class="field"><label for="rm-prio">Proxy priority</label><input id="rm-prio" type="number" step="1" value="0"><span class="hint">Only used when no local engine is ready; higher wins.</span></div>
+          <div class="field" style="grid-column:1 / -1"><label class="switch"><input type="checkbox" id="rm-enabled" checked><span class="track"></span><span class="hint">Enabled (polled, offered to chat and the proxy)</span></label></div>
+        </div>
+        <details style="margin-top:10px"><summary>SSH control (optional)</summary>
+          <p class="hint">Runs <code>ssh -o BatchMode=yes user@host systemctl --user start|stop|restart &lt;unit&gt;</code> and <code>journalctl --user -u &lt;unit&gt;</code>. Needs key-based ssh from the panel host; nothing is installed remotely.</p>
+          <div class="form-grid">
+            <div class="field"><label for="rm-sshhost">SSH host</label><input id="rm-sshhost" type="text" placeholder="100.110.19.28"></div>
+            <div class="field"><label for="rm-sshuser">SSH user</label><input id="rm-sshuser" type="text" placeholder="me"></div>
+            <div class="field"><label for="rm-sshunit">systemd --user unit</label><input id="rm-sshunit" type="text" placeholder="llama-server.service"></div>
+          </div>
+        </details>
+        <details style="margin-top:10px"><summary>RPC offload endpoint (experimental)</summary>
+          <p class="hint">A ggml <code>rpc-server</code> on this host (<code>host:port</code>). When set, the llama.cpp launch dialog offers <code>--rpc</code>. Usually slower than local over a LAN; off unless you tick it at launch.</p>
+          <div class="field"><label for="rm-rpc">rpc_endpoint</label><input id="rm-rpc" type="text" placeholder="100.110.19.28:50052"></div>
+        </details>
+        <div id="rm-testres" class="hint" style="margin-top:10px"></div>
+      </div>
+      <div class="dlg-ft">
+        <button type="button" class="btn" id="rm-test">Test connection</button>
+        <button type="button" class="btn" data-close="rmdlg">Cancel</button>
+        <button type="submit" class="btn primary" id="rm-save">Save</button>
+      </div>
+    </form>
+  </dialog>
+</section>
+<!-- ==================== end feature:remote ==================== -->
 </main>
 
 <!-- ==================== AGENT CHAT SIDEBAR ==================== -->
@@ -7468,7 +9291,7 @@ kbd {
     <div style="display:flex;gap:6px;align-items:center">
       <button type="button" class="btn xs" id="ag-menu-toggle" aria-expanded="false" aria-controls="ag-menu-panel">Actions Menu</button>
       <button type="button" class="btn xs" id="ag-sb-clear" title="Clear chat">Clear</button>
-      <span class="tag mut" id="ag-sb-llm">deterministic</span>
+      <span class="tag mut" id="ag-sb-llm" title="No LLM configured: answers come from built-in rules and docs">rules only</span>
       <button class="icon" id="ag-sb-close" aria-label="Close sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
   </div>
@@ -7515,7 +9338,7 @@ kbd {
 </aside>
 
 <!-- ==================== MODALS (<dialog>) ==================== -->
-<dialog id="launchdlg" closedby="any">
+<dialog id="launchdlg" closedby="closerequest">
   <div class="dlg-hd">
     <div>
       <div class="dlg-eyebrow">Tune &amp; Launch</div>
@@ -7661,11 +9484,82 @@ kbd {
           <label class="switch"><input type="checkbox" id="ld-nommap"><span class="track"></span><span class="hint">no-mmap</span></label>
         </div>
       </div>
+      <div class="field hide" id="ld-rpc-field" style="grid-column:1 / -1">
+        <label class="switch"><input type="checkbox" id="ld-rpc"><span class="track"></span><span class="hint"><b>Experimental:</b> offload layers to remote ggml rpc-server(s) <code id="ld-rpc-eps"></code> via <code>--rpc</code>. Usually slower than local over a LAN.</span></label>
+      </div>
       <div class="field" style="grid-column:1 / -1">
         <label>Extra CLI flags (appended to llama-server command)</label>
         <input id="ld-extra" type="text" placeholder="e.g. --temp 0.6 --cache-reuse 256">
       </div>
     </div>
+
+    <!-- ==== feature:launch-knobs ==== -->
+    <details class="card sub" id="lk-adv" style="margin-top:12px">
+      <summary style="cursor:pointer;font-weight:650;font-size:12.5px">Advanced: speculation, reasoning, cache, misc <span class="tag mut" id="lk-count"></span></summary>
+      <div class="kvs" id="lk-notes" style="margin:8px 0"></div>
+      <div class="form-grid">
+        <div class="field"><label>Speculation type (--spec-type)</label>
+          <select id="lk-spec_type" data-lk="spec_type"><option value="">auto (draft-simple with a draft model)</option></select></div>
+        <div class="field"><label>Draft devices (-devd)</label>
+          <input id="lk-device_draft" data-lk="device_draft" type="text" placeholder="e.g. ROCm0, Vulkan1, none"></div>
+        <div class="field"><label>Draft GPU layers (-ngld)</label>
+          <input id="lk-gpu_layers_draft" data-lk="gpu_layers_draft" type="text" placeholder="auto / all / N"></div>
+        <div class="field"><label>Draft MoE CPU layers (--n-cpu-moe-draft)</label>
+          <input id="lk-n_cpu_moe_draft" data-lk="n_cpu_moe_draft" type="number" min="0" max="256" placeholder="off"></div>
+        <div class="field"><label>Draft KV K / V (-ctkd / -ctvd)</label>
+          <div style="display:flex;gap:6px">
+            <select id="lk-ctk_draft" data-lk="ctk_draft" style="width:50%"><option value="">K: default</option></select>
+            <select id="lk-ctv_draft" data-lk="ctv_draft" style="width:50%"><option value="">V: default</option></select>
+          </div></div>
+        <div class="field"><label>Reasoning (--reasoning)</label>
+          <select id="lk-reasoning" data-lk="reasoning"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning format (--reasoning-format)</label>
+          <select id="lk-reasoning_format" data-lk="reasoning_format"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning effort (--reasoning-effort)</label>
+          <select id="lk-reasoning_effort" data-lk="reasoning_effort"><option value="">default</option></select></div>
+        <div class="field"><label>Reasoning budget tokens (-1 = unlimited)</label>
+          <input id="lk-reasoning_budget" data-lk="reasoning_budget" type="number" min="-1" placeholder="default"></div>
+        <div class="field"><label>Budget-exhausted message</label>
+          <input id="lk-reasoning_budget_message" data-lk="reasoning_budget_message" type="text" placeholder="--reasoning-budget-message"></div>
+        <div class="field"><label>Built-in chat template (--chat-template)</label>
+          <select id="lk-chat_template" data-lk="chat_template"><option value="">from model metadata</option></select></div>
+        <div class="field"><label>Template file (--chat-template-file)</label>
+          <input id="lk-chat_template_file" data-lk="chat_template_file" type="text" placeholder="/path/to/template.jinja"></div>
+        <div class="field"><label>Server built-in tools (--tools, comma list or all)</label>
+          <input id="lk-tools" data-lk="tools" type="text" list="lk-toollist" placeholder="off"><datalist id="lk-toollist"></datalist></div>
+        <div class="field"><label>Cache reuse chunk (--cache-reuse)</label>
+          <input id="lk-cache_reuse" data-lk="cache_reuse" type="number" min="0" placeholder="0 = off"></div>
+        <div class="field"><label>Prompt cache RAM MiB (--cache-ram, -1 = no limit)</label>
+          <input id="lk-cache_ram" data-lk="cache_ram" type="number" min="-1" placeholder="default 8192"></div>
+        <div class="field"><label>Context checkpoints per slot (--ctx-checkpoints)</label>
+          <input id="lk-ctx_checkpoints" data-lk="ctx_checkpoints" type="number" min="0" placeholder="default 32"></div>
+        <div class="field"><label>Unified KV (--kv-unified)</label>
+          <select id="lk-kv_unified" data-lk="kv_unified"><option value="">default</option><option value="on">on</option><option value="off">off</option></select></div>
+        <div class="field"><label>Slot save path (--slot-save-path, off = disable)</label>
+          <input id="lk-slot_save_path" data-lk="slot_save_path" type="text" placeholder="default: panel slots dir"></div>
+        <div class="field"><label>Sleep when idle, seconds (--sleep-idle-seconds)</label>
+          <input id="lk-sleep_idle_seconds" data-lk="sleep_idle_seconds" type="number" min="1" placeholder="off (panel idle-unload kills instead)"></div>
+        <div class="field"><label>Fit margin MiB per device (--fit-target)</label>
+          <input id="lk-fit_target" data-lk="fit_target" type="text" placeholder="e.g. 1024 or 1024,512"></div>
+        <div class="field"><label>Fit minimum ctx (--fit-ctx)</label>
+          <input id="lk-fit_ctx" data-lk="fit_ctx" type="number" min="0" placeholder="default 4096"></div>
+        <div class="field"><label>Toggles</label>
+          <div style="display:flex;gap:12px;padding-top:5px;flex-wrap:wrap">
+            <label class="switch"><input type="checkbox" id="lk-swa_full" data-lk="swa_full"><span class="track"></span><span class="hint">swa-full</span></label>
+            <label class="switch"><input type="checkbox" id="lk-no_kv_offload" data-lk="no_kv_offload"><span class="track"></span><span class="hint">no-kv-offload</span></label>
+            <label class="switch"><input type="checkbox" id="lk-no_webui" data-lk="no_webui"><span class="track"></span><span class="hint">no-webui</span></label>
+          </div></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;align-items:center">
+        <button type="button" class="btn xs" id="lk-tpl-preview" title="POST a sample conversation to the running server's /apply-template">Preview template</button>
+        <span class="hint">Export:</span>
+        <button type="button" class="btn xs" data-lk-export="sh">bash</button>
+        <button type="button" class="btn xs" data-lk-export="systemd">systemd unit</button>
+        <button type="button" class="btn xs" data-lk-export="docker">docker</button>
+        <button type="button" class="btn xs" data-lk-export="ini">preset INI</button>
+      </div>
+    </details>
+    <!-- ==== end feature:launch-knobs ==== -->
 
     <div style="margin-top:12px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
@@ -7740,7 +9634,7 @@ kbd {
 <footer>
   <div class="ft-group">
     <span><kbd>⌘K</kbd> command palette</span>
-    <span><kbd>1</kbd>–<kbd>9</kbd> switch tabs</span>
+    <span title="1 Models · 2 Agent · 3 Chat · 4 llama.cpp · 5 Strata · 6 Avalon · 7 Maya · 8 Requests · 9 Remote · 0 Settings"><kbd>1</kbd>–<kbd>9</kbd>, <kbd>0</kbd> switch tabs (sidebar order)</span>
     <span><kbd>/</kbd> filter</span>
     <span><kbd>Esc</kbd> close</span>
   </div>
@@ -7767,14 +9661,61 @@ const ago=t=>{const s=Date.now()/1000-(t||0);if(s<60)return'just now';if(s<3600)
   if(s<86400)return((s/3600)|0)+'h ago';return((s/86400)|0)+'d ago'};
 const fmtUp=s=>{s=s|0;const h=(s/3600)|0,m=((s%3600)/60)|0;return h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s'};
 
+/* X-IC fetch wrapper */
+// Every same-origin request carries X-IC: the server rejects state-changing /api calls
+// without it (CSRF guard), so no call site can forget it.
+(()=>{
+  const _fetch=window.fetch.bind(window);
+  window.fetch=function(u,o){
+    const url=typeof u==='string'?u:(u&&u.url)||'';
+    const same=url.charAt(0)==='/'&&url.charAt(1)!=='/'||url.indexOf(location.origin+'/')===0;
+    if(!same)return _fetch(u,o);
+    o=Object.assign({},o||{});
+    const h=new Headers(o.headers||{});h.set('X-IC','1');o.headers=h;
+    return _fetch(u,o);
+  };
+})();
+/* end X-IC */
+function authRedirect(){
+  if(location.pathname==='/login')return;
+  location.href='/login?next='+encodeURIComponent(location.pathname+location.search+location.hash);
+}
+// FastAPI error bodies: 422 gives a list of {loc,msg}; some handlers return objects.
+function fmtDetail(j){
+  if(j==null)return '';
+  if(typeof j==='string')return j;
+  const d=(typeof j==='object'&&'detail' in j)?j.detail:j;
+  if(d==null)return '';
+  if(typeof d==='string')return d;
+  if(Array.isArray(d))return d.map(e=>{
+    if(e&&typeof e==='object'&&'msg' in e){
+      const loc=(Array.isArray(e.loc)?e.loc:[]).filter(x=>x!=='body'&&x!=='query'&&x!=='path');
+      return (loc.length?loc.join('.')+': ':'')+e.msg;
+    }
+    return typeof e==='string'?e:JSON.stringify(e);
+  }).join('; ');
+  return JSON.stringify(d);
+}
+async function errText(r){
+  let d=await r.text();
+  try{d=fmtDetail(JSON.parse(d))||d}catch(e){}
+  return String(d).slice(0,400);
+}
 async function api(url,opt){
   const r=await fetch(url,opt);
-  if(r.status===401&&location.pathname!=='/login')location.href='/login';
-  if(!r.ok){let d=await r.text();try{const j=JSON.parse(d);d=(j&&j.detail)||d}catch(e){}
-    throw new Error(String(d).slice(0,400))}
+  if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+  if(!r.ok)throw new Error(await errText(r));
   return r.json();
 }
 const post=(u,b)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
+// In-flight guard for interval pollers: a slow endpoint must not stack requests.
+const INFLIGHT={};
+function poll(name,fn){
+  if(INFLIGHT[name])return Promise.resolve();
+  INFLIGHT[name]=true;
+  let p;try{p=Promise.resolve(fn())}catch(e){p=Promise.resolve()}
+  return p.catch(()=>{}).finally(()=>{INFLIGHT[name]=false});
+}
 
 async function copy(text,label){
   try{await navigator.clipboard.writeText(text)}
@@ -7788,14 +9729,31 @@ async function copy(text,label){
 }
 
 /* ============================== toasts & sound ============================== */
-function toast(msg,kind,ms){
-  kind=kind||'info';
+const MOBILE_MQ=matchMedia('(max-width: 600px)');
+// opts: {sticky, actions:[{label,run}]}. Errors get role=alert and a Copy button, and on
+// phones they stay until tapped so a message that scrolled past can still be read.
+function toast(msg,kind,ms,opts){
+  kind=kind||'info';opts=opts||{};
   const t=document.createElement('div');t.className='toast '+kind;
-  t.innerHTML='<span class="ti"></span><div>'+esc(msg)+'</div>';
-  $('#toasts').appendChild(t);
+  if(kind==='err')t.setAttribute('role','alert');
+  t.innerHTML='<span class="ti"></span><div class="tm"><div>'+esc(msg)+'</div></div>';
   const kill=()=>{t.classList.add('out');setTimeout(()=>t.remove(),180)};
+  const acts=(opts.actions||[]).slice();
+  if(kind==='err')acts.push({label:'Copy',keep:true,run:()=>copy(String(msg),'Error')});
+  if(acts.length){
+    const bar=document.createElement('div');bar.className='tacts';
+    acts.forEach(a=>{
+      const b=document.createElement('button');b.type='button';b.className='btn xs';b.textContent=a.label;
+      b.addEventListener('click',ev=>{ev.stopPropagation();try{a.run()}catch(_){}if(!a.keep)kill()});
+      bar.appendChild(b);
+    });
+    t.querySelector('.tm').appendChild(bar);
+  }
+  $('#toasts').appendChild(t);
   t.addEventListener('click',kill);
-  setTimeout(kill,ms||(kind==='err'?9000:4000));
+  const sticky=opts.sticky||ms===0||(kind==='err'&&MOBILE_MQ.matches);
+  if(!sticky)setTimeout(kill,ms||(kind==='err'?9000:4000));
+  return t;
 }
 
 function playReadyChime(){
@@ -7819,7 +9777,7 @@ function playReadyChime(){
 /* ============================== native dialogs & light-dismiss ============================== */
 $$('dialog').forEach(dlg=>{
   dlg.addEventListener('close',()=>{dlg.returnValue='';});
-  if(!('closedBy' in HTMLDialogElement.prototype)){
+  if(!('closedBy' in HTMLDialogElement.prototype)&&dlg.getAttribute('closedby')==='any'){
     dlg.addEventListener('click',e=>{
       if(e.target!==dlg)return;
       const r=dlg.getBoundingClientRect();
@@ -7827,6 +9785,14 @@ $$('dialog').forEach(dlg=>{
       if(!inside)dlg.close();
     });
   }
+});
+// Tie each form label to its control (for=) so tapping the label focuses it and screen
+// readers announce it; labels that wrap their own control (switches) are left alone.
+$$('.field').forEach(f=>{
+  const l=f.querySelector(':scope > label');
+  if(!l||l.htmlFor||l.querySelector('input,select,textarea'))return;
+  const c=f.querySelector('input[id],select[id],textarea[id]');
+  if(c)l.htmlFor=c.id;
 });
 document.addEventListener('click',e=>{
   const c=e.target.closest('[data-close]');
@@ -7884,9 +9850,12 @@ $('#logout').addEventListener('click',async()=>{
 });
 
 /* ============================== tabs & workbench rail ============================== */
-const TABS=['models','server','strata','avalon','maya','agent','vitals','chat','hf','settings'];
+// Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
+const TABS=['models','agent','chat','server','strata','avalon','maya','requests','remote','vitals','hf','settings'];
+// 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
+const tabKey=i=>TABS[i]==='settings'?'0':i<9?String(i+1):'';
 const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
-  avalon:'Avalon 125B MoE',maya:'Project Maya',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Pull',settings:'Settings & Setup'};
+  avalon:'Avalon 125B MoE',maya:'Project Maya',requests:'Requests & Proxy',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Downloads',settings:'Settings & Setup'};
 let tab='models';
 function closeNav(){document.body.classList.remove('nav-open')}
 $('#mobmenu').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
@@ -7897,9 +9866,10 @@ function setTab(t){
   tab=t;localStorage.setItem('ic.tab',t);
   closeNav();
   $('#viewtitle').textContent=TAB_TITLES[t]||t;
-  $$('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
+  $$('.nav button').forEach(b=>{const on=b.dataset.t===t;b.classList.toggle('on',on);
+    if(on)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
   $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
-  if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();}
+  if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
   if(t==='strata'){loadStrata();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
   if(t==='avalon'){loadAvalon(true);loadAvalonAccess();}
   if(t==='maya'){loadMaya();refreshMayaLog();}
@@ -7907,7 +9877,12 @@ function setTab(t){
   if(t==='settings'){loadSettings();loadSetup();}
   if(t==='vitals')refreshVitals();
 }
-$$('.nav button').forEach(b=>b.addEventListener('click',()=>setTab(b.dataset.t)));
+$$('.nav button').forEach(b=>{
+  b.addEventListener('click',()=>setTab(b.dataset.t));
+  const i=TABS.indexOf(b.dataset.t);
+  if(i>=0&&tabKey(i)){const k=tabKey(i),nl=b.querySelector('.nl');
+    b.title=(nl?nl.textContent:b.dataset.t)+' (press '+k+')';b.setAttribute('aria-keyshortcuts',k);}
+});
 $('#hdrstatus').addEventListener('click',()=>{
   const ct=chatTarget();
   if(ct)setTab(ct.src==='avalon'?'avalon':ct.src==='strata'?'strata':ct.src==='maya'?'maya':'server');
@@ -7946,7 +9921,7 @@ function fitMeterHtml(fit){
 function modelRow(m,i){
   const running=ACTIVE&&ACTIVE.model===m.path;
   const savedP=(m.saved_profile&&m.saved_profile.preset)||'auto';
-  const tags=['<span class="tag">'+esc(m.arch)+'</span>','<span class="tag acc">'+esc(m.quant)+'</span>'];
+  const tags=[(m.arch&&m.arch!=='?'?'<span class="tag">'+esc(m.arch)+'</span>':'<span class="tag mut" title="Architecture not found in the GGUF header">unknown arch</span>'),'<span class="tag acc">'+esc(m.quant)+'</span>'];
   if(m.params)tags.push('<span class="tag">'+esc(m.params)+'</span>');
   if(m.ctx_len)tags.push('<span class="tag mut">'+n0(m.ctx_len)+' ctx</span>');
   tags.push('<span class="tag mut">'+esc(m.size_h)+'</span>');
@@ -7975,7 +9950,7 @@ function modelRow(m,i){
     +'<button class="btn primary sm" data-act="start">'+(running?'Reload':'Load')+'</button>'
     +'<button class="btn sm acc2" data-act="tune" title="Open Launch &amp; Config Optimizer">Tune &amp; Launch…</button>'
     +'<button class="btn xs" data-act="copy" title="Copy file path">Path</button>'
-    +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Del</button></div></div>';
+    +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Delete</button></div></div>';
 }
 function shardListHtml(m){
   if(!(m.shards&&m.shards.length>1&&SHX.has(m.path)))return '';
@@ -8013,7 +9988,7 @@ function renderModels(){
   }
   if(!list.length){
     $('#modellist').innerHTML='<div class="empty"><b>'+(MODELS.length?'No model matches this filter':'No GGUF models found')+'</b>'
-      +(MODELS.length?'Clear the filter or press Rescan.':'Add files under a configured model dir in Settings, or use the HF Pull tab.')+'</div>';
+      +(MODELS.length?'Clear the filter or press Rescan.':'Add files under a configured model dir in Settings, or use the Downloads tab.')+'</div>';
     return;
   }
   $('#modellist').innerHTML=list.map(m=>modelRow(m,MODELS.indexOf(m))+shardListHtml(m)).join('');
@@ -8060,9 +10035,9 @@ $('#modellist').addEventListener('click',async e=>{
   const saved=(m&&m.saved_profile)||{};
   const body=Object.assign({},saved,{model:path,preset:sel?sel.value:(saved.preset||'auto')});
   b.disabled=true;const old=b.textContent;b.textContent='Starting…';
-  try{await post('/api/server/start',body);
+  try{await launchWithConflictRetry(body,row.dataset.name);
     toast('Loading '+row.dataset.name+'…','ok');await pollStatus(true);await loadModels()}
-  catch(err){toast('Start failed: '+err.message,'err',12000)}
+  catch(err){if(!err.cancelled)toast('Start failed: '+err.message,'err',12000)}
   b.disabled=false;b.textContent=old;
 });
 
@@ -8093,6 +10068,7 @@ function getLaunchForm(){
     keep:Number($('#ld-keep').value)||null,
     jinja:$('#ld-jinja').value,
     extra_args:$('#ld-extra').value.trim(),
+    rpc:!$('#ld-rpc-field').classList.contains('hide')&&$('#ld-rpc').checked,
     save_profile:true
   };
 }
@@ -8127,13 +10103,16 @@ function applyLaunchForm(p){
   $('#ld-draft-wrap').classList.toggle('hide',!CAPS.draft);
   $('#ld-draftmax-wrap').classList.toggle('hide',!CAPS.draft);
 }
+let LD_SEQ=0;
 async function updateLaunchPreview(){
   if(!LD_MODEL)return;
   const f=getLaunchForm();
   $('#ld-ctx-val').textContent=n0(f.ctx);
   $('#ld-ngl-val').textContent=f.ngl>=99?'99 (all)':String(f.ngl);
+  const seq=++LD_SEQ;  // slider drags fire many requests; only the newest may paint
   try{
     const r=await post('/api/models/fit',f);
+    if(seq!==LD_SEQ)return;
     const fit=r.fit||{};
     const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
     const b=$('#ld-fit-badge');
@@ -8153,19 +10132,37 @@ async function updateLaunchPreview(){
       fit.ram_offload_mb>0?'<span class="tag mut">CPU/RAM offload: <b>'+n0(fit.ram_offload_mb)+' MB</b></span>':''
     ].filter(Boolean).join('');
     $('#ld-cmd').textContent=r.cmd||'';
-  }catch(e){}
+  }catch(e){
+    if(seq!==LD_SEQ)return;
+    const b=$('#ld-fit-badge');
+    b.className='tag err';b.textContent='estimate failed: '+e.message;
+  }
 }
+// Per-model draft of the launch form, so closing the dialog (Esc, Cancel, a stray tap)
+// does not throw away edits; cleared once the launch is accepted.
+const ldDraftKey=p=>'ic.ld.'+p;
+function saveLaunchDraft(){
+  if(!LD_MODEL)return;
+  try{sessionStorage.setItem(ldDraftKey(LD_MODEL.path),JSON.stringify(getLaunchForm()))}catch(_){}
+}
+function loadLaunchDraft(p){
+  try{const v=sessionStorage.getItem(ldDraftKey(p));return v?JSON.parse(v):null}catch(_){return null}
+}
+function clearLaunchDraft(p){try{sessionStorage.removeItem(ldDraftKey(p))}catch(_){}}
 function schedLaunchPreview(){
+  saveLaunchDraft();
   if(LD_TIMER)clearTimeout(LD_TIMER);
   LD_TIMER=setTimeout(updateLaunchPreview,90);
 }
 function openLaunchModal(m){
   LD_MODEL=m;
   $('#ld-title').textContent='Tune & Launch — '+m.name;
-  $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+esc(m.arch)+' ('+esc(m.size_h)+') model.</span>';
+  $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+(m.arch&&m.arch!=='?'?esc(m.arch)+' ':'')+'('+esc(m.size_h)+') model.</span>';
   $$('#ld-opt-btns button').forEach(b=>b.classList.remove('on'));
-  const base=m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
+  const draft=loadLaunchDraft(m.path);
+  const base=draft||m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
   applyLaunchForm(base);
+  if(draft)$('#ld-opt-notes').innerHTML='<span class="tag acc">Restored your unsaved edits</span> <button type="button" class="btn xs" id="ld-discard">Discard edits</button>';
   const dir=m.path.replace(/\/[^/]+$/,'/');
   const cands=MODELS.filter(x=>x.path.startsWith(dir)&&x.path!==m.path
               &&/mtp|draft/i.test(x.name)&&!/mmproj/i.test(x.name));
@@ -8178,27 +10175,60 @@ $$('#launchdlg input, #launchdlg select').forEach(el=>el.addEventListener('input
 $$('#launchdlg [data-ctx]').forEach(b=>b.addEventListener('click',()=>{
   $('#ld-ctx').value=b.dataset.ctx;schedLaunchPreview();
 }));
+/* ---------- load guards: confirm replacing a running model, stop-and-retry on VRAM conflicts ---------- */
+const CONFLICT_STOPS=[
+  [/stop maya first/i,'Maya','/api/maya/stop'],
+  [/stop avalon( first)?/i,'Avalon','/api/avalon/stop'],
+  [/stop strata first/i,'Strata','/api/strata/stop'],
+  [/stop the llama\.cpp server first/i,'the llama.cpp server','/api/server/stop'],
+];
+function cancelled(){const e=new Error('cancelled');e.cancelled=true;return e}
+async function withConflictRetry(run){
+  try{return await run()}
+  catch(e){
+    const c=CONFLICT_STOPS.find(x=>x[0].test(e.message||''));
+    if(!c)throw e;
+    if(!await confirmDlg('GPU in use',esc(e.message)+'<br><br>Stop '+esc(c[1])+' and retry?','Stop '+c[1]+' & retry',true))throw cancelled();
+    USER_STOP_AT=Date.now();
+    try{await post(c[2],{})}catch(e2){throw new Error('could not stop '+c[1]+': '+e2.message)}
+    await new Promise(r=>setTimeout(r,1500));  // let the engine release VRAM before retrying
+    return await run();
+  }
+}
+async function launchWithConflictRetry(body,name){
+  if(ACTIVE&&ACTIVE.model&&ACTIVE.model!==body.model){
+    const up=ACTIVE.uptime?' (up '+fmtUp(ACTIVE.uptime)+')':'';
+    if(!await confirmDlg('Replace running model','Unload <b>'+esc(ACTIVE.alias||ACTIVE.model)+'</b>'+esc(up)
+      +' and load <b>'+esc(name||String(body.model).split('/').pop())+'</b>?<br><br>Requests in flight on the current model are interrupted.','Unload & load',true))throw cancelled();
+  }
+  return withConflictRetry(()=>post('/api/server/start',body));
+}
 $$('#ld-opt-btns button').forEach(b=>b.addEventListener('click',async()=>{
   if(!LD_MODEL)return;
   $$('#ld-opt-btns button').forEach(x=>x.classList.toggle('on',x===b));
   try{
     const r=await post('/api/models/optimize',{path:LD_MODEL.path,target:b.dataset.opt});
-    applyLaunchForm(r.recommended||{});
+    applyLaunchForm(r.recommended||{});saveLaunchDraft();
     $('#ld-opt-notes').innerHTML=(r.notes||[]).map(n=>'<span class="tag acc">'+esc(n)+'</span>').join('');
     $('#ld-cmd').textContent=r.cmd||'';
     updateLaunchPreview();
   }catch(e){toast('Optimize failed: '+e.message,'err')}
 }));
 $('#ld-copycmd').addEventListener('click',()=>copy($('#ld-cmd').textContent,'CLI command'));
+$('#ld-opt-notes').addEventListener('click',e=>{
+  if(!e.target.closest('#ld-discard')||!LD_MODEL)return;
+  const m=LD_MODEL;clearLaunchDraft(m.path);openLaunchModal(m);
+});
 $('#ld-launch').addEventListener('click',async()=>{
   if(!LD_MODEL)return;
   const btn=$('#ld-launch');btn.disabled=true;btn.textContent='Launching…';
   try{
-    await post('/api/server/start',getLaunchForm());
+    await launchWithConflictRetry(getLaunchForm(),LD_MODEL.name);
+    clearLaunchDraft(LD_MODEL.path);
     $('#launchdlg').close();
     toast('Launching '+LD_MODEL.name+'…','ok');
     await pollStatus(true);await loadModels();
-  }catch(e){toast('Launch failed: '+e.message,'err',10000)}
+  }catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',10000)}
   btn.disabled=false;btn.textContent='Save & Launch';
 });
 $('#srvtune').addEventListener('click',()=>{
@@ -8320,6 +10350,7 @@ $('#srvhostnote').addEventListener('click',e=>{
 /* ============================== server status, telemetry & bench ============================== */
 let lastRunModel=null,wasLoading=false,TELE=null;
 function chatTarget(){
+  if(window.RC_TARGET)return window.RC_TARGET;   // F4: a remote host picked in the Chat/Remote tab
   const ap=(AV&&AV.port)||8086;
   if(ACTIVE&&ACTIVE.ready&&ACTIVE.port!==ap)return{alias:ACTIVE.alias,port:ACTIVE.port,src:'panel'};
   if(AV&&AV.running&&AV.state==='ready')return{alias:AV.model||'qwen3.8-flash-next',port:ap,src:'avalon'};
@@ -8328,7 +10359,22 @@ function chatTarget(){
   if(MAYA&&MAYA.running&&MAYA.state==='ready'&&MAYA.port)return{alias:MAYA.alias||MAYA.model_name||'maya',port:MAYA.port,src:'maya'};
   return null;
 }
+let PANEL_FAILS=0;
+function panelReachable(ok){
+  if(ok){
+    if(PANEL_FAILS>=2)document.body.classList.remove('stale');
+    PANEL_FAILS=0;return;
+  }
+  PANEL_FAILS++;
+  if(PANEL_FAILS>=2){
+    document.body.classList.add('stale');
+    $('#hdrstatus').className='pill err';
+    $('#hdrtext').textContent='panel unreachable · retrying';
+    document.title='⚠ Panel unreachable — Inference Console';
+  }
+}
 function drawHeader(){
+  if(PANEL_FAILS>=2)return;   // keep the unreachable state until a status poll succeeds
   const p=$('#hdrstatus'),t=$('#hdrtext');
   const ct=chatTarget();
   if(ct){
@@ -8371,8 +10417,39 @@ function drawHeader(){
     idleChip.classList.add('hide');srvIdle.classList.add('hide');
   }
 }
+let PREV_SRV=null,LAST_EXIT_TS=null,LAST_EXIT_SEEDED=false,USER_STOP_AT=0;
+function exitHeadline(le){
+  const tail=(le.tail||[]).map(String).filter(l=>l.trim());
+  return tail.find(l=>/error|fail|abort|out of memory|oom|invalid|cannot|unable/i.test(l))||tail[0]||'';
+}
+function noteLastExit(st,prevSrv){
+  const le=st.last_exit;
+  const ts=le&&typeof le==='object'?le.ts:null;
+  if(!LAST_EXIT_SEEDED){LAST_EXIT_SEEDED=true;LAST_EXIT_TS=ts;return;}  // old exits are not news
+  if(ts==null||ts===LAST_EXIT_TS)return;
+  LAST_EXIT_TS=ts;
+  if(st.running||!(prevSrv==='loading'||prevSrv==='ready'))return;
+  // A stop we asked for is not a crash: clean exit, SIGTERM from the panel, or a recent Stop click.
+  if(le.rc===0||le.rc===-15||le.rc===143||Date.now()-USER_STOP_AT<20000)return;
+  const name=String(le.model||'').split('/').pop();
+  const line=exitHeadline(le);
+  toast('llama-server '+(prevSrv==='loading'?'crashed while loading':'exited')+' (rc '+le.rc+')'
+    +(name?' · '+name:'')+(line?': '+line.slice(0,220):''),'err',0,
+    {sticky:true,actions:[{label:'Open log',run:()=>setTab('server')}].concat(typeof lgCrashActions==='function'?lgCrashActions(le.model):[])});
+}
+function lastExitHtml(le){
+  if(!le||typeof le!=='object'||le.ts==null)return '';
+  const tail=(le.tail||[]).map(String);
+  return '<details style="margin-top:8px;width:100%"><summary class="hint">Last exit · rc '+esc(le.rc)
+    +(le.model?' · '+esc(String(le.model).split('/').pop()):'')+' · '+esc(ago(le.ts))+'</summary>'
+    +(tail.length?'<pre class="log" style="max-height:200px">'+tail.map(esc).join('\n')+'</pre>':'')+'</details>';
+}
 function pollStatus(force){
   return api('/api/server/status').then(st=>{
+    panelReachable(true);
+    const prevSrv=PREV_SRV;
+    PREV_SRV=st.running?(st.ready?'ready':'loading'):'stopped';
+    noteLastExit(st,prevSrv);
     const nowLoading=!!(st.running&&!st.ready);
     if(wasLoading&&st.running&&st.ready){
       playReadyChime();
@@ -8395,13 +10472,14 @@ function pollStatus(force){
         ['alias',st.alias],['pid',st.pid],['host',bindHost],['port',':'+st.port],['preset',st.preset],
         ['uptime',fmtUp(st.uptime)],st.adopted?['source','adopted']:null]
         .filter(Boolean).map(kv=>'<span class="tag'+(kv[0]==='host'&&kv[1]==='0.0.0.0'?' ok':'')+'">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
-        +'<button class="btn xs" data-copy="http://127.0.0.1:'+st.port+'/v1">Copy base URL</button>'
+        +'<button class="btn xs" data-copy="http://127.0.0.1:'+st.port+'/v1">Copy base URL</button>'+proxyCopyBtn()
         +(lanUrl?'<span class="tag ok">LAN · '+esc(lanUrl)+'</span><button class="btn xs" data-copy="'+esc(lanUrl)+'">Copy LAN URL</button>':'');
       if(st.cmd){$('#srvcmdwrap').classList.remove('hide');$('#srvcmd').textContent=st.cmd;}
       else $('#srvcmdwrap').classList.add('hide');
       $('#srvstop').disabled=false;$('#agentsbtn').disabled=false;
     }else{
-      $('#srvdetail').innerHTML='<button class="btn primary" data-goto="models">Pick a model to launch…</button> <span class="hint">or press ⌘K anywhere</span>';
+      $('#srvdetail').innerHTML='<button class="btn primary" data-goto="models">Pick a model to launch…</button> <span class="hint">or press ⌘K anywhere</span>'
+        +lastExitHtml(st.last_exit);
       $('#srvcmdwrap').classList.add('hide');
       $('#srvstop').disabled=true;$('#agentsbtn').disabled=true;
     }
@@ -8409,14 +10487,14 @@ function pollStatus(force){
     const now=ACTIVE?ACTIVE.model:null;
     if(force||now!==lastRunModel){lastRunModel=now;renderModels()}
     drawHeader();drawChatTarget();
-  }).catch(()=>{});
+  },()=>panelReachable(false)).catch(()=>{});
 }
 $('#srvdetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)return copy(b.dataset.copy,'Base URL');
   const g=e.target.closest('[data-goto]');if(g)setTab(g.dataset.goto)});
 $('#srvcopycmd').addEventListener('click',()=>copy($('#srvcmd').textContent,'Launch command'));
 $('#srvstop').addEventListener('click',async()=>{
   if(!await confirmDlg('Stop server','Stop the loaded model? Running requests will be interrupted.','Stop',true))return;
-  $('#srvstop').disabled=true;
+  $('#srvstop').disabled=true;USER_STOP_AT=Date.now();
   try{await post('/api/server/stop');toast('Server stopped','ok')}catch(e){toast('Stop failed: '+e.message,'err')}
   pollStatus(true);$('#srvstop').disabled=false;
 });
@@ -8456,7 +10534,7 @@ async function loadBenchmarks(){
   try{
     const list=await api('/api/benchmarks');
     if(!list.length){
-      $('#benchtable').innerHTML='<div class="empty"><b>No benchmark runs recorded yet</b>Start any model (or Avalon) and click <b>Run benchmark</b> above to measure prompt eval tok/s, generation tok/s, TTFT, and VRAM usage.</div>';
+      $('#benchtable').innerHTML='<div class="empty"><b>No benchmark runs recorded yet</b>Start any model (or Avalon) and click <strong>Run benchmark</strong> above to measure prompt eval tok/s, generation tok/s, time to first token, and VRAM usage.</div>';
       return;
     }
     const maxTps=Math.max(1,...list.map(b=>b.gen_tps||0));
@@ -8479,12 +10557,14 @@ async function loadBenchmarks(){
 }
 $('#benchrun').addEventListener('click',async()=>{
   const b=$('#benchrun');b.disabled=true;const old=b.textContent;b.textContent='Benchmarking…';
+  const t0=Date.now();
+  const tm=setInterval(()=>{b.textContent='Benchmarking… '+Math.round((Date.now()-t0)/1000)+'s'},1000);
   try{
     const r=await post('/api/benchmarks/run',{prompt_key:$('#benchprompt').value,max_tokens:Number($('#benchmax').value)||160});
     toast('Benchmark complete: '+r.gen_tps+' tok/s (TTFT '+r.ttft_ms+' ms)','ok',5000);
     await loadBenchmarks();await loadModels();
   }catch(e){toast('Benchmark failed: '+e.message,'err',9000)}
-  b.disabled=false;b.textContent=old;
+  clearInterval(tm);b.disabled=false;b.textContent=old;
 });
 $('#benchclear').addEventListener('click',async()=>{
   if(!await confirmDlg('Clear benchmarks','Remove all saved benchmark results?','Clear',true))return;
@@ -8492,11 +10572,113 @@ $('#benchclear').addEventListener('click',async()=>{
   catch(e){toast('Failed: '+e.message,'err')}
 });
 
+/* ============================== private coding eval ============================== */
+let EVALPOLL=null;
+let EVAL_PROG=null,TUNE_ST=null,EVAL_CANCEL_OK=true,EVAL_STARTING=false;
+function paintEvalStatus(p){
+  if(!p)return;
+  EVAL_PROG=p;
+  // The run button stays disabled (with elapsed time) for as long as the server says a run is live.
+  const b=$('#evalrun'),c=$('#evalcancel');
+  if(p.running){
+    const el=p.started?fmtUp(Math.max(0,Date.now()/1000-p.started)):'';
+    b.disabled=true;b.textContent='Running…'+(el?' '+el:'');
+    c.classList.toggle('hide',!EVAL_CANCEL_OK);
+  }else if(!EVAL_STARTING){
+    b.disabled=false;b.textContent='Run task';c.classList.add('hide');c.disabled=false;
+  }
+  const lines=(p.lines||[]).slice(-4);
+  const head=p.running?('running <b>'+esc(p.task)+'</b> — '+esc(p.stage||'')+(p.turn?' (turn '+p.turn+')':'')):'idle';
+  $('#evalstatus').innerHTML=head+(lines.length?'<br><span style="opacity:.75">'+lines.map(esc).join('<br>')+'</span>':'');
+}
+function evalTable(list){
+  if(!list.length){
+    $('#evaltable').innerHTML='<div class="empty"><b>No eval runs recorded yet</b>Load a model, pick a task, and press <b>Run task</b>. Each run is graded by that task&rsquo;s own verifier command on this machine.</div>';
+    return;
+  }
+  $('#evaltable').innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr>'
+    +'<th>Task</th><th>Model</th><th>Result</th><th>Turns</th><th>Time</th><th>When</th>'
+    +'</tr></thead><tbody>'+list.map(r=>'<tr>'
+      +'<td><b>'+esc(r.task)+'</b>'+(r.error?'<br><span class="hint">'+esc(r.error)+'</span>':'')+'</td>'
+      +'<td>'+esc(r.model||'—')+'</td>'
+      +'<td>'+(r.passed?'<span class="tag ok">pass</span>':'<span class="tag err">fail</span>')+'</td>'
+      +'<td>'+(r.turns||0)+'</td>'
+      +'<td>'+(r.seconds||0)+'s</td>'
+      +'<td class="hint">'+esc(ago(r.ts))+'</td></tr>').join('')+'</tbody></table></div>';
+}
+async function loadEval(){
+  try{
+    const d=await api('/api/eval/tasks');
+    const sel=$('#evaltask');
+    if(!(d.tasks||[]).length){
+      sel.innerHTML='<option value="">no tasks manifest</option>';
+      evalTable([]);
+      $('#evaltable').innerHTML='<div class="empty"><b>No eval tasks found</b>Write a manifest to <code>'+esc(d.manifest||'')+'</code> or set <code>eval_tasks</code> in config.json. See eval_bench.py for the record shape.</div>';
+      return;
+    }
+    const cur=sel.value;
+    sel.innerHTML=d.tasks.map(t=>'<option value="'+esc(t.id)+'">'+esc(t.id)+(t.language?' · '+esc(t.language):'')+'</option>').join('');
+    if(cur&&d.tasks.some(t=>t.id===cur))sel.value=cur;
+    evalTable(d.results||[]);
+    paintEvalStatus(d.progress);
+    if(d.progress&&d.progress.running)startEvalPoll();
+  }catch(e){}
+}
+function startEvalPoll(){
+  if(EVALPOLL)return;
+  EVALPOLL=setInterval(async()=>{
+    if(document.hidden||INFLIGHT.evalpoll)return;
+    INFLIGHT.evalpoll=true;
+    try{
+      const p=await api('/api/eval/status');
+      paintEvalStatus(p);
+      if(!p.running){clearInterval(EVALPOLL);EVALPOLL=null;await loadEval();
+        const d=await api('/api/eval/results');
+        const last=(d||[])[0];
+        if(last)toast(last.passed?'Eval passed: '+last.task:'Eval failed: '+last.task,last.passed?'ok':'err',6000);
+      }
+    }catch(e){clearInterval(EVALPOLL);EVALPOLL=null}
+    finally{INFLIGHT.evalpoll=false}
+  },1500);
+}
+$('#evalrun').addEventListener('click',async()=>{
+  const b=$('#evalrun');const id=$('#evaltask').value;
+  if(!id){toast('No eval task selected','err');return}
+  b.disabled=true;b.textContent='Starting…';EVAL_STARTING=true;
+  try{
+    await post('/api/eval/run',{task_id:id});
+    toast('Eval started: '+id,'ok',4000);
+    paintEvalStatus({running:true,task:id,started:Date.now()/1000,lines:[]});
+    startEvalPoll();
+  }catch(e){toast('Eval failed to start: '+e.message,'err',9000);b.disabled=false;b.textContent='Run task'}
+  EVAL_STARTING=false;
+});
+$('#evalcancel').addEventListener('click',async()=>{
+  const c=$('#evalcancel');
+  if(!await confirmDlg('Cancel eval','Stop the running eval task? Its result is not recorded.','Cancel eval',true))return;
+  c.disabled=true;
+  try{
+    const r=await fetch('/api/eval/cancel',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},body:'{}'});
+    if(r.status===401)return authRedirect();
+    if(r.status===404||r.status===405){EVAL_CANCEL_OK=false;c.classList.add('hide');
+      return toast('This panel version cannot cancel an eval; it stops after its current turn','warn',6000);}
+    if(!r.ok)throw new Error(await errText(r));
+    toast('Cancelling eval…','ok');
+  }catch(e){toast('Cancel failed: '+e.message,'err');c.disabled=false}
+});
+$('#evalclear').addEventListener('click',async()=>{
+  if(!await confirmDlg('Clear eval results','Remove all saved eval results?','Clear',true))return;
+  try{await api('/api/eval/results',{method:'DELETE'});loadEval();toast('Eval history cleared','ok')}
+  catch(e){toast('Failed: '+e.message,'err')}
+});
+
 /* ============================== log viewer ============================== */
+// Follow only while the reader is already at the bottom; scrolling up to read pauses it.
+function nearBottom(el){return el.scrollHeight-el.scrollTop-el.clientHeight<48}
 let LOGTEXT='';
 function paintLog(){
   const f=$('#logfilter').value.trim().toLowerCase();
-  const lines=LOGTEXT.split('\n');
+  const lines=LOGTEXT?LOGTEXT.split('\n'):[];
   const shown=lines.filter(l=>!f||l.toLowerCase().includes(f));
   const html=shown.map(l=>{
     const e=esc(l);
@@ -8506,8 +10688,8 @@ function paintLog(){
     return e;
   }).join('\n');
   const p=$('#log');
-  if(p.innerHTML!==html){p.innerHTML=html;if($('#logauto').checked)p.scrollTop=1e9}
-  $('#logn').textContent=shown.length+' / '+lines.length+' lines';
+  if(p.innerHTML!==html){const nb=nearBottom(p);p.innerHTML=html;if($('#logauto').checked&&nb)p.scrollTop=1e9}
+  $('#logn').textContent=lines.length?shown.length+' / '+lines.length+' lines':'';
 }
 async function refreshLog(){
   try{const d=await api('/api/server/log');
@@ -8591,7 +10773,7 @@ async function refreshVitals(){
 $('#vrefresh').addEventListener('click',refreshVitals);
 
 /* ============================== chat ============================== */
-let HIST=[],CHATS_CACHE=[],CID=null,BUSY=false,AC=null;
+let HIST=[],CHATS_CACHE=[],CID=null,BUSY=false,AC=null,PENDING_TRUNC=null,STREAM=null;
 const DEF_SYS='You are a helpful local assistant. Be concise.';
 $('#sysprompt').value=localStorage.getItem('ic.sys')||DEF_SYS;
 function syncSamplingLabels(){
@@ -8678,10 +10860,12 @@ $('#chat').addEventListener('click',async e=>{
   if(ed&&!BUSY){
     const idx=Number(ed.dataset.edit);
     const msg=HIST[idx];if(!msg)return;
-    $('#prompt').value=msg.content;autosize();$('#prompt').focus();
+    $('#prompt').value=msg.content;autosize();saveDraft();$('#prompt').focus();
+    // Only the local view is cut here; the saved chat is truncated when the edit is sent.
     HIST=HIST.slice(0,idx);
-    if(CID){try{await post('/api/chats/'+CID+'/truncate',{keep:idx})}catch(err){}}
+    PENDING_TRUNC=CID?{cid:CID,keep:idx}:null;
     redrawThread();
+    $('#chatnote').textContent='Editing: sending replaces the rest of this chat. Reopen the chat to cancel.';
     return;
   }
   const rg=e.target.closest('[data-regen]');
@@ -8693,7 +10877,7 @@ $('#chat').addEventListener('click',async e=>{
     if(userIdx<0)return;
     const promptText=HIST[userIdx].content;
     HIST=HIST.slice(0,userIdx);
-    if(CID){try{await post('/api/chats/'+CID+'/truncate',{keep:userIdx})}catch(err){}}
+    PENDING_TRUNC=CID?{cid:CID,keep:userIdx}:null;
     redrawThread();
     $('#prompt').value=promptText;
     send();
@@ -8748,7 +10932,7 @@ $('#chatlist').addEventListener('click',async e=>{
 });
 async function openChat(id,quiet){
   try{
-    const c=await api('/api/chats/'+id);CID=id;localStorage.setItem('ic.cid',id);
+    const c=await api('/api/chats/'+id);CID=id;localStorage.setItem('ic.cid',id);PENDING_TRUNC=null;
     $('#chattitle').textContent=c.title||'Conversation';
     HIST=(c.messages||[]).filter(m=>m.role!=='system');
     redrawThread();loadChatList();return true;
@@ -8758,7 +10942,7 @@ function emptyThread(){
   $('#chattitle').textContent='Conversation';
   $('#chat').innerHTML='<div class="empty"><b>New conversation</b>Pick a saved chat on the left, or type a message below.</div>';
 }
-function newChat(){CID=null;HIST=[];localStorage.removeItem('ic.cid');emptyThread();loadChatList();$('#prompt').focus()}
+function newChat(){CID=null;HIST=[];PENDING_TRUNC=null;localStorage.removeItem('ic.cid');emptyThread();loadChatList();$('#prompt').focus()}
 $('#newchat').addEventListener('click',newChat);
 
 $('#chatexportmd').addEventListener('click',()=>{
@@ -8776,6 +10960,22 @@ $('#chatexportjson').addEventListener('click',()=>{
 });
 
 const ta=$('#prompt');
+// Unsent draft survives reloads; cleared when the message is sent.
+function saveDraft(){try{if(ta.value)localStorage.setItem('ic.draft',ta.value);else localStorage.removeItem('ic.draft')}catch(_){}}
+try{const dr=localStorage.getItem('ic.draft');if(dr&&!ta.value)ta.value=dr;}catch(_){}
+ta.addEventListener('input',saveDraft);
+// A reload or tab close mid-stream keeps what has arrived so far (keepalive outlives the page).
+window.addEventListener('pagehide',()=>{
+  saveDraft();
+  const st=STREAM;
+  if(!st||st.saved||!CID)return;
+  const text=st.text();
+  if(!text)return;
+  st.saved=true;
+  try{fetch('/api/chats/append',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-IC':'1'},
+    body:JSON.stringify({id:CID,model:st.alias,role:'assistant',content:text.slice(-18000)+'\n\n(interrupted: page closed mid-reply)',
+      reasoning:st.reasoning().slice(-2000)})})}catch(_){}
+});
 function autosize(){
   ta.style.height='auto';ta.style.height=Math.min(220,ta.scrollHeight)+'px';
   const len=ta.value.length;
@@ -8791,10 +10991,14 @@ async function send(){
   if(!q||BUSY)return;
   const ct=chatTarget();
   if(!ct)return toast('Start a model first (Models, Strata, or Avalon tab)','warn');
-  ta.value='';autosize();
+  ta.value='';autosize();saveDraft();
   const th=$('#chat');if(th.querySelector('.empty'))th.innerHTML='';
   const um={role:'user',content:q};HIST.push(um);addMsg(um,HIST.length-1);
   BUSY=true;$('#sendbtn').disabled=true;$('#stopbtn').style.display='';
+  if(PENDING_TRUNC){
+    const pt=PENDING_TRUNC;PENDING_TRUNC=null;
+    if(pt.cid===CID){try{await post('/api/chats/'+CID+'/truncate',{keep:pt.keep})}catch(err){}}
+  }
   try{
     const r0=await post('/api/chats/append',{id:CID,model:ct.alias,role:'user',content:q});
     if(r0&&r0.id){CID=r0.id;localStorage.setItem('ic.cid',CID);loadChatList();}
@@ -8804,6 +11008,7 @@ async function send(){
   const ans=box.querySelector('.ans'),who=box.querySelector('.who');
   AC=new AbortController();
   let buff='',bufa='',t0=0,toks=0,stopped=false,hadErr=false;
+  const stream={alias:ct.alias,saved:false,text:()=>bufa||'',reasoning:()=>buff||''};STREAM=stream;
   const payload={
     messages:[{role:'system',content:$('#sysprompt').value||DEF_SYS}].concat(HIST.map(m=>({role:m.role,content:m.content}))),
     temperature:Number($('#sp-temp').value),
@@ -8814,9 +11019,10 @@ async function send(){
   const mx=Number($('#sp-max').value)||0;
   if(mx>0)payload.max_tokens=mx;
   try{
-    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal:AC.signal,
+    const r=await fetch('/api/chat'+(ct.target?'?target='+encodeURIComponent(ct.target):''),{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},signal:AC.signal,
       body:JSON.stringify(payload)});
-    if(!r.ok){hadErr=true;const d=await r.text();ans.innerHTML='<span style="color:var(--err)">'+esc(d.indexOf('no model')>=0?'No model running. Load one first.':'error: '+d)+'</span>'}
+    if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
+    if(!r.ok){hadErr=true;const d=await errText(r);ans.innerHTML='<span style="color:var(--err)">'+esc(/no model/i.test(d)?'No model running. Load one first.':'error: '+d)+'</span>'}
     else{
       const rd=r.body.getReader(),dec=new TextDecoder();let sbuf='';
       for(;;){
@@ -8850,11 +11056,17 @@ async function send(){
   const secs=Math.max(.001,(performance.now()-(t0||performance.now()))/1000);
   const tps=toks?(toks/secs).toFixed(1):Math.round((finalText.length/4)/secs);
   who.innerHTML='<span>Assistant</span><span class="tag mut">'+(stopped?'stopped · ':hadErr?'error · ':'')+tps+' tok/s · '+esc(ct.alias)+'</span>';
+  STREAM=null;
   if(finalText&&!hadErr){
     box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs" data-regen="'+asstIdx+'">Regenerate</button><button class="btn xs" data-copy="'+esc(finalText)+'">Copy</button></div>');
     HIST.push({role:'assistant',content:finalText,reasoning:buff});
-    post('/api/chats/append',{id:CID,model:ct.alias,role:'assistant',content:finalText,reasoning:buff})
+    // pagehide already stored a partial copy (page came back from bfcache): replace it.
+    const fix=stream.saved&&CID?post('/api/chats/'+CID+'/truncate',{keep:asstIdx}).catch(()=>{}):Promise.resolve();
+    fix.then(()=>post('/api/chats/append',{id:CID,model:ct.alias,role:'assistant',content:finalText,reasoning:buff}))
       .then(r=>{if(r&&r.id){CID=r.id;loadChatList()}}).catch(()=>{});
+  }else if(hadErr){
+    // Retry reuses Regenerate: it re-sends the user message right above this reply.
+    box.insertAdjacentHTML('beforeend','<div class="bar"><button class="btn xs primary" data-regen="'+asstIdx+'">Retry</button></div>');
   }
   BUSY=false;AC=null;$('#stopbtn').style.display='none';drawChatTarget();ta.focus();
 }
@@ -8898,6 +11110,7 @@ async function openAgentsDlg(source,keepResults){
     +'<button type="button" class="btn xs" id="ag-none">None</button></div>'
     +'<p class="hint'+(srcOk?' hide':'')+'" id="ag-src-warn" style="margin:0 0 8px;color:var(--warn,#c80)">'
     +(srcOk?'':(selSrc==='auto'?'No server is running — start an engine first.':'The '+esc(selSrc)+' server isn’t running — start it on its tab, or pick another source.'))+'</p>'
+    +agProxyRow(d.proxy)
     +'<div style="max-height:42vh;overflow:auto">'+rows+'</div>'
     +'<div id="agres" style="margin-top:10px">'+AGRES+'</div>';
   $('#ag-src').addEventListener('change',e=>{
@@ -8930,7 +11143,7 @@ $('#ag-apply').addEventListener('click',async()=>{
     return toast('Pick at least one agent','warn');
   }
   apply.disabled=true;apply.textContent='Applying…';
-  let r;try{r=await post('/api/agents/sync',{agents:picks,source:AGSRC||'auto'})}
+  let r;try{r=await post('/api/agents/sync',{agents:picks,source:AGSRC||'auto',proxy:Boolean($('#ag-proxy')&&$('#ag-proxy').checked)})}
   catch(e){
     apply.disabled=false;apply.textContent='Apply';
     const ar=$('#agres');
@@ -9010,16 +11223,23 @@ function stForm(){
     restart:$('#st-restart').checked,set_:sets.length?sets:null
   };
 }
+// POSIX shell quoting for the copyable preview (model paths often contain spaces).
+function shq(v){
+  v=String(v);
+  if(v==='')return "''";
+  if(/^[A-Za-z0-9_@%+=:,.\/-]+$/.test(v))return v;
+  return "'"+v.replace(/'/g,"'\\''")+"'";
+}
 function stPreview(){
   const f=stForm();let c='strata launch';
   if(!f.access&&MODEL_HOST_STATE.lan)f.access='lan';
   const map={preset:'--preset',family:'--family',model:'--model',model_path:'--model-path',
              context:'--context',kv:'--kv',vision:'--vision',mtp:'--mtp',drafting:'--drafting',
              gpu:'--gpu',tune:'--tune',access:'--access',save_preset:'--save-preset'};
-  for(const k in map)if(f[k])c+=' '+map[k]+' '+f[k];
+  for(const k in map)if(f[k])c+=' '+map[k]+' '+shq(f[k]);
   if(f.parallel)c+=' --parallel '+f.parallel;
   if(f.port)c+=' --port '+f.port;
-  (f.set_||[]).forEach(kv=>c+=' --set '+kv);
+  (f.set_||[]).forEach(kv=>c+=' --set '+shq(kv));
   if(f.retune)c+=' --retune';
   if(f.no_api_key)c+=' --no-api-key';
   if(f.new_key)c+=' --new-key';
@@ -9076,7 +11296,7 @@ async function loadStrataPresets(){
       +(p.context?' · '+esc(p.context):'')+(p.model?' · '+esc(p.model):'')
       +' <button class="btn xs" data-stp="'+esc(p.name)+'" data-act="use">Use</button>'
       +' <button class="btn xs danger" data-stp="'+esc(p.name)+'" data-act="del" title="Delete preset" aria-label="Delete preset">'+xSvg+'</button></span>').join('')
-      :'<span class="hint">'+(d.error?'strata --list-presets failed: '+esc(d.error):'No saved presets yet. Name one in the launch form to save this exact configuration.')+'</span>';
+      :'<span class="hint">'+(d.error?(/not found/i.test(d.error)?'Install Strata to see its presets here.':'Could not list Strata presets: '+esc(d.error)):'No saved presets yet. Name one in the launch form to save this exact configuration.')+'</span>';
     const sel=$('#st-preset'),cur=sel.value;
     sel.value=cur;
     if(STRATA)drawStrata(STRATA);
@@ -9107,16 +11327,16 @@ async function stLaunchConfirm(form,btn){
   // files on this machine instead of warning about a download that is not coming.
   btn.disabled=true;btn.textContent='Checking plan…';
   let msg='Strata may download model files (tens of GB) and load a server into memory. Continue?';
+  let local=false;
   try{
     const r=await post('/api/strata/launch',Object.assign({},form,{plan:true}));
     const m=r.json&&r.json.plan&&r.json.plan.model;
-    if(m)msg=(m.own_files
-      ?'Model files are already local'+(m.model_gb?' ('+m.model_gb+' GB'+(m.folder?' in '+esc(m.folder):'')+')':'')+'. '
-      :esc(m.title||'The model')+' is not on this machine, so Strata will download '+(m.model_gb!=null?m.model_gb+' GB':'it')+'. ')
-      +'Load the server into memory?';
+    if(m&&m.own_files)local=true;   // nothing to fetch: no download warning, just launch
+    else if(m)msg=esc(m.title||'The model')+' is not on this machine, so Strata will download '
+      +(m.model_gb!=null?m.model_gb+' GB':'it')+'. Load the server into memory?';
   }catch(e){}
   btn.disabled=false;btn.textContent=old;
-  if(!await confirmDlg('Launch Strata',msg,'Launch',true))return;
+  if(!local&&!await confirmDlg('Launch Strata',msg,'Launch',true))return;
   btn.disabled=true;btn.textContent='Launching…';
   try{
     const r=await post('/api/strata/launch',form);
@@ -9170,7 +11390,7 @@ async function loadStrataKey(){
 }
 function paintFilteredLog(el,text,filterId,autoId,countId){
   const f=($(filterId)&&$(filterId).value||'').trim().toLowerCase();
-  const lines=(text||'').split('\n');
+  const lines=text?text.split('\n'):[];
   const shown=lines.filter(l=>!f||l.toLowerCase().includes(f));
   const html=shown.map(l=>{
     const e=esc(l);
@@ -9178,8 +11398,8 @@ function paintFilteredLog(el,text,filterId,autoId,countId){
     if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
     return e;
   }).join('\n');
-  if(el.innerHTML!==html){el.innerHTML=html;if(!autoId||$(autoId).checked)el.scrollTop=1e9;}
-  if(countId&&$(countId))$(countId).textContent=shown.length+' / '+lines.length+' lines';
+  if(el.innerHTML!==html){const nb=nearBottom(el);el.innerHTML=html;if((!autoId||$(autoId).checked)&&nb)el.scrollTop=1e9;}
+  if(countId&&$(countId))$(countId).textContent=lines.length?shown.length+' / '+lines.length+' lines':'';
 }
 async function refreshStrataLog(){
   try{const d=await api('/api/strata/log');STLOGTEXT=d.log||'';paintFilteredLog($('#stratalog'),STLOGTEXT,'#stlogfilter','#stlogauto','#stlogn')}catch(e){}
@@ -9343,6 +11563,8 @@ async function loadAvalonSnaps(){
       catch(e){toast('Launch failed: '+e.message,'err',12000);b.disabled=false;}
     }));
     $$('[data-snapdel]').forEach(b=>b.addEventListener('click',async()=>{
+      const sn=AVSNAPS.find(x=>x.id===b.dataset.snapdel);
+      if(!await confirmDlg('Delete launch','Delete saved launch <b>'+esc(sn?sn.name:b.dataset.snapdel)+'</b>?','Delete',true))return;
       try{await api('/api/avalon/snapshots/'+b.dataset.snapdel,{method:'DELETE'});AV_SNAP_SIG='';loadAvalonSnaps();}
       catch(e){toast('Delete failed: '+e.message,'err')}
     }));
@@ -9362,12 +11584,13 @@ $('#avsnapsave').addEventListener('click',async()=>{
 });
 function paintInto(el,text){
   if(el.dataset.raw===text)return;el.dataset.raw=text;
+  const nb=nearBottom(el);
   el.innerHTML=text.split('\n').map(l=>{
     const e=esc(l);
     if(/error|failed|exception|abort/i.test(l))return '<span class="e">'+e+'</span>';
     if(/warn/i.test(l))return '<span class="w">'+e+'</span>';
     return e}).join('\n');
-  el.scrollTop=1e9;
+  if(nb)el.scrollTop=1e9;
 }
 $('#avlogfilter').addEventListener('input',()=>paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn'));
 $('#avlogauto').addEventListener('change',()=>{if($('#avlogauto').checked)$('#avalonlog').scrollTop=1e9});
@@ -9410,7 +11633,7 @@ async function loadAvalonAccess(){
           :'<button class="btn sm" id="regen">Add API key</button>'
             +'<span class="hint">no API key required · click to protect LAN access with a bearer token</span>')
       :'<span class="tag mut">local only · http://127.0.0.1:'+port+'/v1</span>'
-        +'<span class="hint">toggle above (or the header 0.0.0.0 switch) to expose on the LAN</span>';
+        +'<span class="hint">Turn on the switch above to expose it on the LAN.</span>';
     const rg=$('#regen');
     if(rg)rg.addEventListener('click',async()=>{
       if(hasKey&&!await confirmDlg('Rotate API key','Every LAN client must be updated with the new key.','Rotate',true))return;
@@ -9466,7 +11689,7 @@ function drawMaya(s,list){
     ].filter(Boolean);
     $('#mayadetail').innerHTML=kvs.map(kv=>'<span class="tag'+(kv[0]==='host'&&kv[1]==='0.0.0.0'?' ok':'')+'">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
       +(s.engine==='hy4'?'<span class="tag warn" title="Hy4 serves one request at a time">1 req/time</span>':'')
-      +'<button class="btn xs" data-copy="http://127.0.0.1:'+s.port+'/v1">Copy base URL</button>'
+      +'<button class="btn xs" data-copy="http://127.0.0.1:'+s.port+'/v1">Copy base URL</button>'+proxyCopyBtn()
       +(mLanUrl?'<span class="tag ok">LAN · '+esc(mLanUrl)+'</span><button class="btn xs" data-copy="'+esc(mLanUrl)+'">Copy LAN URL</button>':'');
   }else{
     $('#mayadetail').innerHTML='<span class="hint">Maya is stopped. Choose a config below to start serving.</span>';
@@ -9521,11 +11744,16 @@ async function refreshMayaLog(){
   try{
     const d=await api('/api/maya/log');
     if(d.path)$('#mayalogpath').textContent=d.path;
-    paintInto($('#mayalog'),d.log||'');
+    MAYALOGTEXT=d.log||'';
+    paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn');
   }catch(e){}
 }
 $('#mayadetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)copy(b.dataset.copy,'Base URL')});
 $('#mayalogref').addEventListener('click',refreshMayaLog);
+let MAYALOGTEXT='';
+$('#mayalogfilter').addEventListener('input',()=>paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn'));
+$('#mayalogauto').addEventListener('change',()=>{if($('#mayalogauto').checked)$('#mayalog').scrollTop=1e9});
+$('#mayalogcopy').addEventListener('click',()=>copy(MAYALOGTEXT,'Maya log'));
 $('#mayastart').addEventListener('click',async()=>{
   if(!MSEL)return;
   $('#mayastart').disabled=true;
@@ -9612,13 +11840,15 @@ $('#hfpull').addEventListener('click',async()=>{
   catch(e){toast('Pull failed: '+e.message,'err',10000)}
 });
 function ensureDl(on){
-  if(on&&!DLTIMER)DLTIMER=setInterval(pollDownloads,1200);
+  if(on&&!DLTIMER)DLTIMER=setInterval(()=>{if(!document.hidden)poll('downloads',pollDownloads)},1200);
   if(!on&&DLTIMER){clearInterval(DLTIMER);DLTIMER=null}
 }
-let DL_DONE_IDS=new Set();
+let DL_DONE_IDS=new Set(),DL_SEEDED=false,DL_ACTIVE=0;
 async function pollDownloads(){
   let ds;try{ds=await api('/api/downloads')}catch(e){return}
+  if(!DL_SEEDED){DL_SEEDED=true;ds.forEach(d=>{if(d.status==='done')DL_DONE_IDS.add(d.id)});}  // finished before this page load
   const activeCount=ds.filter(d=>d.status==='downloading'||d.status==='queued').length;
+  DL_ACTIVE=activeCount;DL_LAST=ds;drawJobs();
   const nb=$('#nb-dl');
   if(nb){nb.textContent=String(activeCount);nb.classList.toggle('hide',activeCount===0);}
   let newlyDone=false;
@@ -9635,32 +11865,48 @@ async function pollDownloads(){
     const eta=(spd>0&&d.total&&d.done<d.total)?fmtUp((d.total-d.done)/spd):null;
     const kind=d.status==='done'?'ok':d.status==='error'?'err':(d.status==='paused'||d.status==='cancelled')?'warn':'acc';
     const canResume=d.status==='paused'||d.status==='error'||d.status==='cancelled';
+    const dis=DL_BUSY.has(d.id)?' disabled':'';
     return '<div class="dl"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
       +'<span style="flex:1;min-width:0;font-family:var(--mono);font-size:12px" title="'+esc(d.dest)+'">'+esc(d.file)+'</span>'
       +'<span class="tag '+kind+'">'+esc(d.status)+'</span>'
       +(d.total?'<span class="tag mut">'+pct+'% · '+gib(d.done)+' / '+gib(d.total)+'</span>':'')
       +(d.status==='downloading'&&spd!=null?'<span class="tag mut">'+(spd/1048576).toFixed(1)+' MB/s</span>':'')
       +(d.status==='downloading'&&eta?'<span class="tag mut">ETA '+eta+'</span>':'')
-      +(d.status==='downloading'?'<button class="btn xs" data-pause="'+esc(d.id)+'">Pause</button>':'')
-      +(canResume?'<button class="btn xs primary" data-resume="'+esc(d.id)+'">Resume</button>':'')
-      +(d.status!=='done'?'<button class="btn xs danger" data-cancel="'+esc(d.id)+'">Cancel</button>':'')
+      +(d.status==='downloading'?'<button class="btn xs" data-pause="'+esc(d.id)+'"'+dis+'>Pause</button>':'')
+      +(canResume?'<button class="btn xs primary" data-resume="'+esc(d.id)+'"'+dis+'>Resume</button>':'')
+      +(d.status!=='done'?'<button class="btn xs danger" data-cancel="'+esc(d.id)+'"'+dis+'>Cancel</button>':'')
       +'</div>'+(d.total?'<div class="meter"><i style="width:'+pct+'%"></i></div>':'')
       +(d.error?'<p class="hint" style="color:var(--err);margin:5px 0 0">'+esc(d.error)+'</p>':'')+'</div>';
   }).join('');
   ensureDl(live);
 }
-$('#downloads').addEventListener('click',e=>{
+let DL_LAST=[];
+const DL_BUSY=new Set();  // ids with a pause/resume/cancel in flight (survives the 1.2 s re-render)
+async function dlAction(btn,verb,url,body,after){
+  if(DL_BUSY.has(body.id))return;
+  DL_BUSY.add(body.id);btn.disabled=true;
+  try{await post(url,body);if(after)after();}
+  catch(err){toast(verb+' failed: '+err.message,'err');}
+  finally{DL_BUSY.delete(body.id);btn.disabled=false;pollDownloads();}
+}
+$('#downloads').addEventListener('click',async e=>{
   const p=e.target.closest('[data-pause]');
-  if(p){post('/api/downloads/cancel',{id:p.dataset.pause,delete_part:false}).then(pollDownloads);return;}
+  if(p)return dlAction(p,'Pause','/api/downloads/cancel',{id:p.dataset.pause,delete_part:false});
   const r=e.target.closest('[data-resume]');
-  if(r){post('/api/downloads/resume',{id:r.dataset.resume}).then(()=>{ensureDl(true);pollDownloads()});return;}
+  if(r)return dlAction(r,'Resume','/api/downloads/resume',{id:r.dataset.resume},()=>ensureDl(true));
   const c=e.target.closest('[data-cancel]');
-  if(c){post('/api/downloads/cancel',{id:c.dataset.cancel,delete_part:true}).then(pollDownloads);}
+  if(c){
+    const d=DL_LAST.find(x=>x.id===c.dataset.cancel)||{};
+    const part=d.done?gib(d.done):'the';
+    if(!await confirmDlg('Cancel download','Cancel <b>'+esc(d.file||'this download')+'</b> and delete '+esc(part)
+      +' partial <code>.part</code> file? It cannot be resumed afterwards.<br><br>Use <b>Pause</b> to keep it.','Delete partial',true))return;
+    return dlAction(c,'Cancel','/api/downloads/cancel',{id:c.dataset.cancel,delete_part:true});
+  }
 });
 
 /* ============================== settings ============================== */
 /* ============================== engine setup ============================== */
-let SETUP=null,SETUPTIMER=null;
+let SETUP=null,SETUPTIMER=null,SETUP_SEEN=null;
 async function loadSetup(){
   try{SETUP=await api('/api/setup/status');drawSetup()}catch(e){}
 }
@@ -9687,10 +11933,18 @@ function drawSetup(){
   const running=J.state==='running';
   $$('#t-settings button[id^="setup-"][id$="-btn"]').forEach(b=>b.disabled=running);
   if(!A.source_exists)$('#setup-avalon-btn').disabled=true;
-  if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{loadSetup();if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
+  if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{if(!document.hidden)poll('setup',loadSetup);if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
   if(!running&&SETUPTIMER){clearInterval(SETUPTIMER);SETUPTIMER=null}
-  if(J.state==='done'&&!SETUP._told){SETUP._told=true;toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
-  if(J.state==='failed'&&!SETUP._toldf){SETUP._toldf=true;toast('Engine setup failed — see log','err',8000)}
+  // SETUP is replaced on every load, so remember which job outcome was already announced;
+  // the first load only records it (a job that finished before this page load is not news).
+  const jk=(J.name||'')+':'+(J.started||0)+':'+(J.state||'');
+  if(SETUP_SEEN===null)SETUP_SEEN=jk;
+  else if(jk!==SETUP_SEEN){
+    SETUP_SEEN=jk;
+    if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
+    if(J.state==='failed')toast('Engine setup failed — see log','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
+  }
+  drawJobs();
 }
 async function setupInstall(engine,variant,msg){
   if(!await confirmDlg('Engine setup',msg,'Install',false))return;
@@ -9739,8 +11993,12 @@ async function loadSettings(){
     $('#set-caps-badge').textContent=c.exists?'binary verified':'binary missing';
     $('#set-caps-badge').className='tag '+(c.exists?'ok':'err');
     $('#set-bin-ver').textContent=c.version||'';
-    $('#set-bin-flags').innerHTML=['fa_value','ncmoe','metrics','fit','ctk','mlock','no_mmap','parallel','draft','draft_max','ot','tensor_split','tbatch','keep','jinja']
-      .map(k=>'<span class="tag '+(c[k]?'ok':'mut')+'">'+k+(c[k]?' ✓':' –')+'</span>').join('');
+    const FLAGS={fa_value:'-fa on|off',ncmoe:'--n-cpu-moe',metrics:'--metrics',fit:'--fit',ctk:'-ctk / -ctv',mlock:'--mlock',no_mmap:'--no-mmap',
+      parallel:'--parallel',draft:'--model-draft',draft_max:'--draft-max',ot:'-ot',tensor_split:'--tensor-split',tbatch:'--threads-batch',keep:'--keep',jinja:'--jinja'};
+    $('#set-bin-flags').innerHTML=c.exists
+      ?'<span class="hint">Supported flags:</span>'+Object.keys(FLAGS)
+        .map(k=>'<span class="tag '+(c[k]?'ok':'mut')+'" title="'+(c[k]?'Supported by this build':'Not supported by this build')+'">'+esc(FLAGS[k])+(c[k]?' ✓':' –')+'</span>').join('')
+      :'<span class="hint">Flag support is checked once the llama-server binary is found (install it under Engine setup above).</span>';
     $('#set-disks').innerHTML=(s.disks||[]).map(d=>d.exists?d.path+': '+d.free_gb+' GB free':d.path+': missing').join(' · ');
     loadPanelProc();
   }catch(e){toast('Failed to load settings: '+e.message,'err')}
@@ -9821,7 +12079,7 @@ $('#panelrestart').addEventListener('click',async()=>{
 let PAL_ITEMS=[],PAL_IDX=0;
 function buildPaletteItems(){
   const items=[];
-  TABS.forEach((t,i)=>items.push({label:'Go to '+t.toUpperCase()+' tab',sub:'Shortcut '+(i+1),run:()=>setTab(t)}));
+  TABS.forEach((t,i)=>items.push({label:'Go to '+(TAB_TITLES[t]||t),sub:tabKey(i)?'Shortcut '+tabKey(i):'',run:()=>setTab(t)}));
   items.push({label:'Run one-click benchmark on active server',sub:'llama.cpp',run:()=>{setTab('server');$('#benchrun').click()}});
   if(ACTIVE&&ACTIVE.running){
     items.push({label:'Stop active llama-server ('+ACTIVE.alias+')',sub:':'+ACTIVE.port,run:()=>$('#srvstop').click()});
@@ -9858,9 +12116,9 @@ function buildPaletteItems(){
       label:'Load model: '+m.name,
       sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+m.fit.label:''),
       run:async()=>{
-        toast('Loading '+m.name+'…','ok');
-        try{await post('/api/server/start',Object.assign({},m.saved_profile||{},{model:m.path}));pollStatus(true)}
-        catch(e){toast('Start failed: '+e.message,'err')}
+        try{await launchWithConflictRetry(Object.assign({},m.saved_profile||{},{model:m.path}),m.name);
+          toast('Loading '+m.name+'…','ok');pollStatus(true)}
+        catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err')}
       }
     });
     items.push({
@@ -9961,7 +12219,7 @@ async function pollAgentProviderModels(silent){
       pk.innerHTML='<option value="">— '+(list.length?list.length+' polled models':'no models polled')+' —</option>'
         +list.map(m=>'<option value="'+esc(m)+'"'+(m===cur?' selected':'')+'>'+esc(m)+'</option>').join('');
     }
-    if(msg)msg.textContent=r.error?('Model poll note: '+r.error):(list.length?'Polled '+list.length+' model(s) from '+r.url:'');
+    if(msg)msg.textContent=r.error?r.error:(list.length?'Polled '+list.length+' model(s) from '+r.url:'');
   }catch(e){
     if(chip){chip.textContent='models: err';chip.className='tag warn';}
     if(!silent)toast('Model poll failed: '+e.message,'warn');
@@ -10055,7 +12313,7 @@ function renderAgentResult(title,data){
 
 function renderAgentLlmChip(lm){
   lm=lm||{};
-  const ltxt=lm.mode==='external'?'LLM: '+lm.model:(lm.mode==='local_fallback'?'LLM: local fallback':'deterministic');
+  const ltxt=lm.mode==='external'?'LLM: '+lm.model:(lm.mode==='local_fallback'?'LLM: local fallback':'rules only');
   if($('#ag-llm-chip')){$('#ag-llm-chip').textContent=ltxt;$('#ag-llm-chip').className='tag '+(lm.available?'ok':'mut');}
   if($('#ag-sb-llm')){$('#ag-sb-llm').textContent=ltxt;$('#ag-sb-llm').className='tag '+(lm.available?'ok':'mut');}
 }
@@ -10069,6 +12327,7 @@ async function loadAgentStatus(){
 }
 
 function renderTuneStatus(t){
+  TUNE_ST=t||null;drawJobs();
   const running=!!(t&&t.running);
   if($('#ag-tune-chip')){$('#ag-tune-chip').textContent=running?'tuning…':(t&&t.session?t.session.state:'idle');$('#ag-tune-chip').className='tag '+(running?'acc':'mut');}
   if(!t||!t.session){$('#ag-tune-card')?.classList.add('hide');return;}
@@ -10093,8 +12352,8 @@ async function loadAgentCheckpoints(){
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--bd)">'
       +'<div><div style="font-weight:600;font-size:12.5px">'+esc(c.label)+'</div><div class="hint">'+esc(c.id)+' · '+esc(c.engine)+' · '+new Date(c.ts*1000).toLocaleString()+'</div></div>'
       +'<div style="display:flex;gap:4px">'
-      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'">Restore</button>'
-      +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'">×</button>'
+      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'" data-cp-engine="'+esc(c.engine)+'">Restore</button>'
+      +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'" aria-label="Delete checkpoint">×</button>'
       +'</div></div>'
     ).join(''):'<span class="hint">No checkpoints yet. One is auto-created before any Apply or Auto-Tune.</span>';
   }catch(e){}
@@ -10110,7 +12369,7 @@ async function loadAgentPresets(){
       +'<div class="hint">'+esc(p.notes||p.goal)+'</div></div>'
       +'<div style="display:flex;gap:4px">'
       +'<button class="btn xs primary" data-pre-apply="'+esc(p.id)+'">Apply</button>'
-      +(p.builtin?'':'<button class="btn xs danger" data-pre-del="'+esc(p.id)+'">×</button>')
+      +(p.builtin?'':'<button class="btn xs danger" data-pre-del="'+esc(p.id)+'" aria-label="Delete preset">×</button>')
       +'</div></div>'
     ).join(''):'<span class="hint">No presets.</span>';
     $('#ag-presets')._items=ps;
@@ -10163,7 +12422,9 @@ async function loadThermalGuard(){
     }
     const hc=d.hw_caps||{};
     if($('#tg-hw-hint')&&hc.setup_hint){
-      $('#tg-hw-hint').textContent='Hardware: '+hc.vendor+' (fan writable: '+hc.fan_writable+', power writable: '+hc.power_writable+'). '+hc.setup_hint;
+      $('#tg-hw-hint').textContent=(hc.vendor&&hc.vendor!=='none'
+        ?'GPU: '+hc.vendor+' · fan control '+(hc.fan_writable?'available':'unavailable')+' · power limit '+(hc.power_writable?'available':'unavailable')+'. '
+        :'')+(hc.setup_hint||'');
     }
     const evs=d.events||[];
     if($('#tg-events')){
@@ -10195,6 +12456,12 @@ $$('[data-tg-act]').forEach(b=>b.addEventListener('click',async()=>{
 async function runWorkloadRoute(apply){
   const out=$('#ag-route-out');
   try{
+    if(apply){
+      // Preview first so the confirm can name the engine that is about to restart.
+      const pv=await post('/api/agent/route',{task:$('#ag-route-task').value,apply:false,sync_agents:false});
+      const eng=pv&&pv.selected&&pv.selected.engine;
+      if(!await confirmRelaunch('Launch '+((pv&&pv.selected&&pv.selected.model_key)||'the selected model'),eng))return;
+    }
     const r=await post('/api/agent/route',{task:$('#ag-route-task').value,apply,sync_agents:$('#ag-route-sync').checked});
     const s=r.selected;
     out.innerHTML='<div><b>Selected:</b> '+esc(s.engine)+' · <code>'+esc(s.model_key)+'</code> (score '+s.score+')</div>'
@@ -10209,14 +12476,19 @@ $('#ag-route-apply')?.addEventListener('click',()=>runWorkloadRoute(true));
 
 /* Phase 2 UI: Speculative Decoding Tuner */
 $('#ag-spec-run')?.addEventListener('click',async()=>{
-  const btn=$('#ag-spec-run');btn.disabled=true;
+  const btn=$('#ag-spec-run');
+  const nDraft=MODELS.filter(m=>/mtp|draft/i.test(m.name)&&!/mmproj/i.test(m.name)).length;
+  if(!await confirmDlg('Auto-pair speculative decoding','This relaunches the llama.cpp server about '+(nDraft+1)
+    +' times (a baseline plus one run per candidate draft model), benchmarks each, and applies the fastest.<br><br>'
+    +'Requests on the current server are interrupted while it runs. Keep this tab open.','Start tuning',true))return;
+  const old=btn.textContent;btn.disabled=true;btn.textContent='Tuning... (do not close)';
   try{
     const r=await post('/api/agent/speculate',{model:$('#ag-spec-model').value,apply_best:true});
     $('#ag-spec-out').innerHTML='<div><b>'+esc(r.verdict)+'</b></div>'
       +(r.trials||[]).map(t=>'<div class="hint">• '+esc(t.label)+': '+(t.ok?t.tok_s+' tok/s ('+(t.speedup_pct>=0?'+':'')+t.speedup_pct+'%)':esc(t.error))+'</div>').join('');
     loadAgentCheckpoints();loadAgentMemory();
   }catch(e){toast('Speculation tuner failed: '+e.message,'err')}
-  btn.disabled=false;
+  btn.disabled=false;btn.textContent=old;
 });
 
 /* Phase 2 UI: HF Recommender */
@@ -10259,11 +12531,21 @@ $('#ag-tune-start')?.addEventListener('click',async()=>{
   }catch(e){toast('Auto-tune failed: '+e.message,'err')}
   btn.disabled=false;
 });
+const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Project Maya'};
+const engName=e=>ENGINE_LABEL[e]||e||'the engine';
+const confirmRelaunch=(what,eng)=>confirmDlg(what,esc(what)+'?<br><br>This restarts <b>'+esc(engName(eng))
+  +'</b>; requests in flight are interrupted.','Continue',true);
 $('#ag-tune-stop')?.addEventListener('click',async()=>{
-  await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok');loadAgentStatus();
+  try{await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok')}
+  catch(e){toast('Stop failed: '+e.message,'err')}
+  loadAgentStatus();
 });
 $('#ag-tune-rollback')?.addEventListener('click',async()=>{
-  await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok');loadAgentStatus();
+  const eng=TUNE_ST&&TUNE_ST.session&&TUNE_ST.session.engine;
+  if(!await confirmRelaunch('Stop auto-tune and roll back to the checkpoint',eng))return;
+  try{await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok')}
+  catch(e){toast('Rollback failed: '+e.message,'err')}
+  loadAgentStatus();
 });
 $('#ag-diagnose')?.addEventListener('click',async()=>{
   const btn=$('#ag-diagnose');btn.disabled=true;
@@ -10282,6 +12564,7 @@ $('#ag-cp-now')?.addEventListener('click',async()=>{
 $('#ag-apply-btn')?.addEventListener('click',async()=>{
   if(!AG_LAST_RESULT)return;
   const cfg=AG_LAST_RESULT.config||AG_LAST_RESULT.fix_config;if(!cfg)return;
+  if(!await confirmRelaunch('Checkpoint, apply and launch this config',AG_LAST_RESULT.engine))return;
   const btn=$('#ag-apply-btn');btn.disabled=true;
   try{
     const r=await post('/api/agent/apply',{engine:AG_LAST_RESULT.engine,config:cfg,launch:true,goal:AG_LAST_RESULT.goal||'balanced'});
@@ -10304,30 +12587,47 @@ $('#ag-cp-refresh')?.addEventListener('click',loadAgentCheckpoints);
 $('#ag-pre-refresh')?.addEventListener('click',loadAgentPresets);
 $('#ag-mem-refresh')?.addEventListener('click',loadAgentMemory);
 $('#ag-mem-clear')?.addEventListener('click',async()=>{
-  if(!confirm('Clear persistent agent experience memory?'))return;
-  await fetch('/api/agent/memory',{method:'DELETE'});toast('Agent memory cleared','ok');loadAgentMemory();
+  if(!await confirmDlg('Clear agent memory','Delete every recorded trial, winner and VRAM calibration sample? The agent falls back to estimates until it learns again.','Clear memory',true))return;
+  try{await api('/api/agent/memory',{method:'DELETE'});toast('Agent memory cleared','ok')}
+  catch(e){toast('Clear failed: '+e.message,'err')}
+  loadAgentMemory();
 });
 $('#ag-checkpoints')?.addEventListener('click',async e=>{
   const r=e.target.closest('[data-cp-restore]');
   if(r){
+    if(!await confirmRelaunch('Restore checkpoint '+r.dataset.cpRestore,r.dataset.cpEngine))return;
+    r.disabled=true;
     try{await post('/api/agent/checkpoints/'+r.dataset.cpRestore+'/restore',{relaunch:true});toast('Checkpoint restored','ok');pollStatus(true);}
     catch(err){toast('Restore failed: '+err.message,'err')}
+    r.disabled=false;
     return;
   }
   const d=e.target.closest('[data-cp-del]');
-  if(d){await fetch('/api/agent/checkpoints/'+d.dataset.cpDel,{method:'DELETE'});loadAgentCheckpoints();}
+  if(d){
+    if(!await confirmDlg('Delete checkpoint','Delete checkpoint <b>'+esc(d.dataset.cpDel)+'</b>? You will not be able to roll back to it.','Delete',true))return;
+    try{await api('/api/agent/checkpoints/'+encodeURIComponent(d.dataset.cpDel),{method:'DELETE'});toast('Checkpoint deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentCheckpoints();
+  }
 });
 $('#ag-presets')?.addEventListener('click',async e=>{
   const a=e.target.closest('[data-pre-apply]');
   if(a){
     const p=($('#ag-presets')._items||[]).find(x=>x.id===a.dataset.preApply);
     if(!p)return;
+    if(!await confirmRelaunch('Apply preset '+p.name,p.engine))return;
     try{const r=await post('/api/agent/apply',{engine:p.engine,config:p.config,launch:true,goal:p.goal||'balanced'});toast('Applied preset '+p.name+' (checkpoint '+r.checkpoint_id+')','ok');loadAgentCheckpoints();pollStatus(true);}
     catch(err){toast('Apply preset failed: '+err.message,'err')}
     return;
   }
   const d=e.target.closest('[data-pre-del]');
-  if(d){await fetch('/api/agent/presets/'+d.dataset.preDel,{method:'DELETE'});loadAgentPresets();}
+  if(d){
+    const p=($('#ag-presets')._items||[]).find(x=>x.id===d.dataset.preDel);
+    if(!await confirmDlg('Delete preset','Delete preset <b>'+esc(p?p.name:d.dataset.preDel)+'</b>?','Delete',true))return;
+    try{await api('/api/agent/presets/'+encodeURIComponent(d.dataset.preDel),{method:'DELETE'});toast('Preset deleted','ok')}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    loadAgentPresets();
+  }
 });
 
 /* Quick triggers on llama.cpp / Strata / Avalon tabs */
@@ -10346,6 +12646,11 @@ let AG_ACTIVE_TPL=null;
 
 function currentAgentEngine(){
   return (tab==='strata'||tab==='avalon'||tab==='maya')?tab:($('#ag-engine')?.value||'llama');
+}
+/* The model picked in the Agent panel, sent with drawer chats so "optimize"/"restart" act on it
+   rather than on whatever the server would guess. Only valid while it belongs to this engine. */
+function agentSelectedModel(eng){
+  return eng===($('#ag-engine')?.value||'llama')?($('#ag-model')?.value||''):'';
 }
 function toggleAgentMenu(force){
   const p=$('#ag-menu-panel'),btn=$('#ag-menu-toggle');if(!p||!btn)return;
@@ -10438,6 +12743,12 @@ function openAgentTemplate(actionId){
   if(tpl.instant||!(tpl.fields&&tpl.fields.length)){
     toggleAgentMenu(false);
     closeAgentTemplateForm();
+    // one-click "Free GPU" unloads every engine: ask first like every other stop in the app
+    if(tpl.id==='stop_all_engines'){
+      confirmDlg('Stop all engines','Stop every running engine and unload its model?<br><br>A checkpoint is saved first so you can restore them.','Stop all',true)
+        .then(ok=>{if(ok){USER_STOP_AT=Date.now();runAgentActionTemplate(tpl,{});}});
+      return;
+    }
     runAgentActionTemplate(tpl,{});
     return;
   }
@@ -10500,7 +12811,7 @@ async function runAgentActionTemplate(tpl,params){
   appendAgentBubble('user',displayMsg);
   try{
     const eng=params.engine||currentAgentEngine();
-    const r=await post('/api/agent/chat',{message:displayMsg,engine:eng,model:params.model||'',action_id:tpl.id,params});
+    const r=await post('/api/agent/chat',{message:displayMsg,engine:eng,model:params.model||agentSelectedModel(eng),action_id:tpl.id,params,tab});
     if(r.llm)renderAgentLlmChip(r.llm);
     appendAgentBubble('bot',r.reply,r.actions||[]);
   }catch(e){appendAgentBubble('bot','Error: '+e.message);}
@@ -10508,8 +12819,12 @@ async function runAgentActionTemplate(tpl,params){
 
 function toggleAgentDrawer(force){
   const dr=$('#agentdrawer');if(!dr)return;
+  const wasFocusedInside=dr.contains(document.activeElement);
   dr.classList.toggle('open',typeof force==='boolean'?force:!dr.classList.contains('open'));
-  if(dr.classList.contains('open')){$('#ag-sb-in')?.focus();loadAgentStatus();loadAgentActions();}
+  const open=dr.classList.contains('open');
+  $('#agentdrawerbtn')?.setAttribute('aria-expanded',String(open));
+  if(open){$('#ag-sb-in')?.focus();loadAgentStatus();loadAgentActions();}
+  else if(wasFocusedInside)$('#agentdrawerbtn')?.focus();
 }
 $('#agentdrawerbtn')?.addEventListener('click',()=>toggleAgentDrawer());
 $('#ag-open-sidebar')?.addEventListener('click',()=>toggleAgentDrawer(true));
@@ -10517,7 +12832,7 @@ $('#ag-sb-close')?.addEventListener('click',()=>toggleAgentDrawer(false));
 $('#ag-menu-toggle')?.addEventListener('click',()=>toggleAgentMenu());
 $('#ag-sb-clear')?.addEventListener('click',async()=>{
   const box=$('#ag-sb-msgs');if(!box)return;
-  try{await fetch('/api/agent/chat',{method:'DELETE'});}catch(e){}
+  try{await api('/api/agent/chat',{method:'DELETE'});}catch(e){toast('Clear failed: '+e.message,'err');return}
   box.innerHTML='<div class="agent-msg bot">Chat cleared. Pick any workflow from <b>Actions Menu</b> or type below.</div>';
 });
 $('#ag-menu-filter')?.addEventListener('input',e=>renderAgentActionMenu(e.target.value));
@@ -10555,7 +12870,8 @@ function appendAgentBubble(role,text,actions){
   const box=$('#ag-sb-msgs');if(!box)return;
   const div=document.createElement('div');
   div.className='agent-msg '+(role==='user'?'usr':'bot');
-  div.textContent=text;
+  // agent replies are markdown (**bold**, `code`, lists): render them instead of showing the markup
+  if(role==='user')div.textContent=text;else div.innerHTML=md(text);
   if(actions&&actions.length){
     const acts=document.createElement('div');acts.className='agent-acts';
     actions.forEach((a,idx)=>{
@@ -10565,6 +12881,8 @@ function appendAgentBubble(role,text,actions){
       b.addEventListener('click',async()=>{
         b.disabled=true;
         try{
+          if((a.type==='apply'||a.type==='restore_checkpoint')
+             &&!await confirmRelaunch(a.type==='apply'?'Apply this config':'Restore checkpoint '+a.checkpoint_id,a.engine)){b.disabled=false;return;}
           if(a.type==='apply'){
             const r=await post('/api/agent/apply',{engine:a.engine,config:a.config,launch:true,goal:a.goal||'balanced'});
             toast('Applied (checkpoint '+r.checkpoint_id+')','ok');pollStatus(true);
@@ -10585,9 +12903,12 @@ function appendAgentBubble(role,text,actions){
             toast('Queued '+(a.files||[]).length+' file(s) from '+a.repo,'ok');pollDownloads();
           }else if(a.type==='stop_engine'){
             const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
-            await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
+            USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
+          }else if(a.type==='stop_all'){
+            USER_STOP_AT=Date.now();const r=await post('/api/agent/chat',{message:'Stop all engines',engine:currentAgentEngine(),action_id:'stop_all_engines',tab});
+            appendAgentBubble('bot',r.reply,r.actions||[]);pollStatus(true);
           }else if(a.type==='killswitch'){
-            const r=await post('/api/agent/thermal/action',{action:'killswitch'});
+            USER_STOP_AT=Date.now();const r=await post('/api/agent/thermal/action',{action:'killswitch'});
             toast(r.detail||'Stopped all engines','ok');pollStatus(true);
           }else if(a.type==='downshift'){
             const r=await post('/api/agent/thermal/action',{action:'downshift'});
@@ -10630,7 +12951,7 @@ async function sendAgentChat(text){
   appendAgentBubble('user',msg);
   try{
     const eng=currentAgentEngine();
-    const r=await post('/api/agent/chat',{message:msg,engine:eng});
+    const r=await post('/api/agent/chat',{message:msg,engine:eng,model:agentSelectedModel(eng),tab});
     if(r.llm)renderAgentLlmChip(r.llm);
     appendAgentBubble('bot',r.reply,r.actions||[]);
   }catch(e){appendAgentBubble('bot','Error: '+e.message);}
@@ -10645,23 +12966,58 @@ $('#ag-sb-in')?.addEventListener('keydown',e=>{
 });
 $$('[data-ag-tpl]').forEach(b=>b.addEventListener('click',()=>openAgentTemplate(b.dataset.agTpl)));
 
+/* ============================== global jobs chip ============================== */
+function drawJobs(){
+  const box=$('#jobs');if(!box)return;
+  const jobs=[];
+  const ts=TUNE_ST&&TUNE_ST.running&&TUNE_ST.session;
+  if(ts)jobs.push({t:'agent',txt:'tuning '+(ts.completed_trials||0)+'/'+(ts.max_trials||'?')});
+  if(EVAL_PROG&&EVAL_PROG.running)jobs.push({t:'server',txt:'eval '+(EVAL_PROG.task||'running')});
+  const J=SETUP&&SETUP.job;
+  if(J&&J.state==='running')jobs.push({t:'settings',txt:(J.name||'setup')+' running'});
+  if(DL_ACTIVE>0)jobs.push({t:'hf',txt:DL_ACTIVE+' download'+(DL_ACTIVE>1?'s':'')});
+  if(typeof lgJobPill==='function'){const lj=lgJobPill();if(lj)jobs.push(lj);}
+  box.innerHTML=jobs.map(j=>'<button type="button" class="pill warn job" data-jobtab="'+j.t+'" title="Open '+esc(TAB_TITLES[j.t]||j.t)+'">'
+    +'<span class="dot"></span>'+esc(j.txt)+'</button>').join('');
+  box.classList.toggle('hide',!jobs.length);
+}
+$('#jobs').addEventListener('click',e=>{const b=e.target.closest('[data-jobtab]');if(b)setTab(b.dataset.jobtab)});
+async function pollJobs(){
+  const tasks=[];
+  if(tab!=='agent')tasks.push(api('/api/agent/status').then(d=>{renderAgentLlmChip(d.llm);renderTuneStatus(d.tune)}).catch(()=>{}));
+  if(!EVALPOLL)tasks.push(api('/api/eval/status').then(p=>{paintEvalStatus(p);if(p&&p.running)startEvalPoll()}).catch(()=>{}));
+  if(!DLTIMER)tasks.push(pollDownloads());
+  if(SETUP&&SETUP.job&&SETUP.job.state==='running'&&!SETUPTIMER)tasks.push(loadSetup());
+  if(typeof lgPollJob==='function')tasks.push(lgPollJob());
+  await Promise.all(tasks);
+  drawJobs();
+}
+
 /* ============================== polling & keys ============================== */
+let TICKS=0,VITALS_AT=0;
 function tick(){
   if(document.hidden)return;
-  pollStatus();
-  pollTelemetry();
-  if(tab==='strata'){loadStrata();pollStrataTelemetry();}
-  if(tab==='avalon')loadAvalon();
-  if(tab==='agent')loadAgentStatus();
-  if(tab==='maya')loadMaya();
+  TICKS++;
+  poll('status',()=>pollStatus());
+  poll('telemetry',pollTelemetry);
+  if(tab==='strata'){poll('strata',loadStrata);poll('strataTele',pollStrataTelemetry);}
+  if(tab==='avalon')poll('avalon',()=>loadAvalon());
+  if(tab==='agent')poll('agent',loadAgentStatus);
+  if(tab==='maya')poll('maya',loadMaya);
+  if(TICKS%2===0)poll('jobs',pollJobs);
 }
 setInterval(tick,2500);
-setInterval(()=>{if(!document.hidden)refreshVitals()},5000);
-setInterval(()=>{if(!document.hidden&&tab==='vitals')refreshVitals()},2000);
-setInterval(()=>{if(!document.hidden&&tab==='server')refreshLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='strata')refreshStrataLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='avalon')refreshAvalonLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='maya')refreshMayaLog()},1500);
+// One vitals timer: 2 s while the Vitals tab is open, 5 s otherwise (feeds the rail meter).
+setInterval(()=>{
+  if(document.hidden)return;
+  const every=tab==='vitals'?2000:5000;
+  if(Date.now()-VITALS_AT<every-200)return;
+  VITALS_AT=Date.now();poll('vitals',refreshVitals);
+},1000);
+setInterval(()=>{if(!document.hidden&&tab==='server')poll('log',refreshLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='strata')poll('stlog',refreshStrataLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='avalon')poll('avlog',refreshAvalonLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='maya')poll('mayalog',refreshMayaLog)},1500);
 async function refreshAvalonLog(){
   try{const d=await api('/api/avalon/log');AVLOGTEXT=d.log||'';paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn')}catch(e){}
 }
@@ -10674,15 +13030,914 @@ document.addEventListener('keydown',e=>{
   }
   if(e.metaKey||e.ctrlKey||e.altKey)return;
   if($$('dialog[open]').length)return;
+  if(e.key==='Escape'&&$('#agentdrawer')?.classList.contains('open')){
+    const menu=$('#ag-menu-panel');
+    if(menu&&!menu.hidden&&$('#agentdrawer').contains(document.activeElement)){toggleAgentMenu(false);$('#ag-menu-toggle')?.focus();return;}
+    toggleAgentDrawer(false);$('#agentdrawerbtn')?.focus();return;
+  }
   const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
   if(e.key==='Escape'&&document.body.classList.contains('nav-open')){closeNav();return;}
   if(e.key==='/'&&!typing){
     e.preventDefault();
-    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
+    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
     return;
   }
-  if(!typing&&TABS[Number(e.key)-1])setTab(TABS[Number(e.key)-1]);
+  if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?TABS.indexOf('settings'):Number(e.key)-1;if(TABS[i]&&tabKey(i)===e.key)setTab(TABS[i]);}
 });
+
+/* ==== feature:launch-knobs ==== */
+// llama.cpp launch knobs (Advanced group in the launch dialog), slot save/restore, template
+// preview and config export. Backend: launch_knobs.py (/api/launch-knobs/*).
+let LK_CAPS=null,LK_TIMER=null,LK_SEQ=0;
+async function lkLoadCaps(){
+  if(LK_CAPS)return LK_CAPS;
+  try{LK_CAPS=await api('/api/launch-knobs/caps')}catch(e){LK_CAPS={supported:{},spec_types:[],chat_templates:[],tools:[]}}
+  const opts=(sel,vals,keep)=>{const el=$(sel);if(!el)return;const first=el.options[0]?el.options[0].outerHTML:'';
+    el.innerHTML=(keep?first:'')+(vals||[]).map(v=>'<option value="'+esc(v)+'">'+esc(v)+'</option>').join('')};
+  opts('#lk-spec_type',(LK_CAPS.spec_types||[]).filter(v=>v!=='none').concat((LK_CAPS.spec_types||[]).includes('none')?['none']:[]),true);
+  opts('#lk-ctk_draft',LK_CAPS.draft_kv_types,true);opts('#lk-ctv_draft',LK_CAPS.draft_kv_types,true);
+  opts('#lk-reasoning',LK_CAPS.reasoning,true);opts('#lk-reasoning_format',LK_CAPS.reasoning_formats,true);
+  opts('#lk-reasoning_effort',LK_CAPS.reasoning_efforts,true);opts('#lk-chat_template',LK_CAPS.chat_templates,true);
+  $('#lk-toollist').innerHTML=['all'].concat(LK_CAPS.tools||[]).map(v=>'<option value="'+esc(v)+'">').join('');
+  const sup=LK_CAPS.supported||{};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    const ok=sup[el.dataset.lk]!==false;el.disabled=!ok;
+    const f=el.closest('.field');if(f&&el.type!=='checkbox')f.title=ok?'':'not supported by this llama-server build';
+    if(el.type==='checkbox'){const l=el.closest('label');if(l){l.title=ok?'':'not supported by this llama-server build';l.style.opacity=ok?'':'.45'}}
+  });
+  return LK_CAPS;
+}
+function lkCollect(){
+  const k={};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    if(el.disabled)return;
+    if(el.type==='checkbox'){if(el.checked)k[el.dataset.lk]=true;return}
+    const v=String(el.value||'').trim();if(v==='')return;
+    k[el.dataset.lk]=el.type==='number'?Number(v):v;
+  });
+  return k;
+}
+function lkApply(k){
+  k=k||{};
+  $$('#lk-adv [data-lk]').forEach(el=>{
+    const v=k[el.dataset.lk];
+    if(el.type==='checkbox')el.checked=!!v;
+    else{
+      if(el.tagName==='SELECT'&&v!=null&&v!==''&&![...el.options].some(o=>o.value===String(v)))
+        el.insertAdjacentHTML('beforeend','<option value="'+esc(v)+'">'+esc(v)+'</option>');
+      el.value=v==null?'':String(v);
+    }
+  });
+  const n=Object.keys(lkCollect()).length;$('#lk-count').textContent=n?n+' set':'';
+}
+const _lkGetForm=getLaunchForm;
+getLaunchForm=function(){const f=_lkGetForm();f.knobs=lkCollect();return f};
+const _lkApplyForm=applyLaunchForm;
+applyLaunchForm=function(p){_lkApplyForm(p);lkApply((p&&p.knobs)||{});lkLoadCaps().then(()=>{lkApply((p&&p.knobs)||{});lkSched()})};
+function lkSched(){if(LK_TIMER)clearTimeout(LK_TIMER);LK_TIMER=setTimeout(lkCheck,250)}
+async function lkCheck(){
+  if(!LD_MODEL)return;
+  const f=getLaunchForm(),seq=++LK_SEQ;
+  $('#lk-count').textContent=Object.keys(f.knobs).length?Object.keys(f.knobs).length+' set':'';
+  try{
+    const r=await post('/api/launch-knobs/preview',{model:f.model,draft:f.draft,knobs:f.knobs});
+    if(seq!==LK_SEQ)return;
+    const out=[];
+    if(r.error)out.push('<span class="tag err">'+esc(r.error)+'</span>');
+    (r.warnings||[]).forEach(w=>out.push('<span class="tag warn">'+esc(w)+'</span>'));
+    const pk=(r.propose&&r.propose.knobs)||{};
+    const pend=Object.keys(pk).filter(k=>String(f.knobs[k]||'')!==String(pk[k]));
+    if(pend.length){
+      (r.propose.notes||[]).forEach(n=>out.push('<span class="tag acc">Suggested: '+esc(n)+'</span>'));
+      out.push('<button type="button" class="btn xs" id="lk-apply-prop" data-prop="'+esc(JSON.stringify(pk))+'">Apply suggestion</button>');
+    }
+    $('#lk-notes').innerHTML=out.join('');
+  }catch(e){if(seq===LK_SEQ)$('#lk-notes').innerHTML='<span class="tag err">'+esc(e.message)+'</span>'}
+}
+$('#lk-adv').addEventListener('input',lkSched);
+$('#lk-adv').addEventListener('toggle',()=>{if($('#lk-adv').open){lkLoadCaps();lkSched()}});
+$('#lk-notes').addEventListener('click',e=>{
+  const b=e.target.closest('#lk-apply-prop');if(!b)return;
+  let pk={};try{pk=JSON.parse(b.dataset.prop)}catch(_){}
+  lkApply(Object.assign(lkCollect(),pk));schedLaunchPreview();lkSched();
+});
+function lkDialog(){
+  let d=$('#lkdlg');if(d)return d;
+  document.body.insertAdjacentHTML('beforeend',
+    '<dialog id="lkdlg" closedby="any" style="max-width:min(820px,96vw);width:820px">'
+    +'<div class="dlg-hd"><div><div class="dlg-eyebrow">llama.cpp</div><h2 id="lkdlg-title">Export</h2></div>'
+    +'<button class="icon" data-close="lkdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>'
+    +'<div class="dlg-bd"><div class="kvs" id="lkdlg-opts" style="margin-bottom:8px"></div>'
+    +'<pre class="cmdbox" id="lkdlg-text" style="white-space:pre-wrap;max-height:60vh;overflow:auto"></pre></div>'
+    +'<div class="dlg-ft"><button type="button" class="btn" id="lkdlg-copy">Copy</button>'
+    +'<button type="button" class="btn" id="lkdlg-dl">Download</button>'
+    +'<button type="button" class="btn primary" data-close="lkdlg">Close</button></div></dialog>');
+  d=$('#lkdlg');
+  $('#lkdlg-copy').addEventListener('click',()=>copy($('#lkdlg-text').textContent,$('#lkdlg-title').textContent));
+  $('#lkdlg-dl').addEventListener('click',()=>{
+    const fn=d.dataset.filename||'export.txt';
+    const url=URL.createObjectURL(new Blob([$('#lkdlg-text').textContent],{type:'text/plain'}));
+    const a=document.createElement('a');a.href=url;a.download=fn;document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+  });
+  return d;
+}
+function lkShow(title,text,filename,optsHtml){
+  const d=lkDialog();
+  $('#lkdlg-title').textContent=title;$('#lkdlg-text').textContent=text||'';
+  $('#lkdlg-opts').innerHTML=optsHtml||'';d.dataset.filename=filename||'';
+  $('#lkdlg-dl').classList.toggle('hide',!filename);
+  if(!d.open)d.showModal();
+}
+const LK_FMT={sh:'bash script',systemd:'systemd --user unit',docker:'docker run',ini:'--models-preset INI section'};
+async function lkExport(fmt,source,backend){
+  backend=backend||localStorage.getItem('ic.lk.backend')||'rocm';
+  const body={format:fmt,source:source,backend:backend};
+  if(source==='form'){if(!LD_MODEL)return;body.form=getLaunchForm()}
+  try{
+    const r=await post('/api/launch-knobs/export',body);
+    const opts=fmt==='docker'?'<span class="hint">Image:</span> <select id="lk-backend"><option value="rocm">server-rocm</option><option value="vulkan">server-vulkan</option></select>':'';
+    lkShow('Export: '+LK_FMT[fmt],r.text,r.filename,opts);
+    const sel=$('#lk-backend');
+    if(sel){sel.value=backend;sel.onchange=()=>{localStorage.setItem('ic.lk.backend',sel.value);lkExport(fmt,source,sel.value)}}
+  }catch(e){toast('Export failed: '+e.message,'err')}
+}
+$$('#lk-adv [data-lk-export]').forEach(b=>b.addEventListener('click',()=>lkExport(b.dataset.lkExport,'form')));
+async function lkPreviewTemplate(){
+  try{
+    const r=await post('/api/launch-knobs/apply-template',{});
+    lkShow('Chat template preview (running server)',r.prompt||'(empty prompt)','',
+      '<span class="hint">Rendered by the running server for a sample 4-turn conversation; relaunch to see template changes.</span>');
+  }catch(e){toast('Template preview failed: '+e.message,'err')}
+}
+$('#lk-tpl-preview').addEventListener('click',lkPreviewTemplate);
+/* ---- llama.cpp tab: speculation/cache stats, slots and slot library ---- */
+(function lkSlotsCard(){
+  const grid=$('#t-server .grid4');if(!grid)return;
+  grid.insertAdjacentHTML('afterend',
+    '<div class="card" id="lk-slots-card"><div class="hd"><h2>Slots, cache &amp; export</h2><div class="meta">'
+    +'<span class="tag mut" id="lk-spec-tag" title="Speculative decoding: draft tokens accepted / drafted (from /metrics)">draft accept: n/a</span>'
+    +'<a class="btn xs hide" id="lk-webui" target="_blank" rel="noopener">Built-in web UI</a>'
+    +'<button class="btn xs" id="lk-tpl-run">Preview template</button>'
+    +'<select id="lk-run-export" aria-label="Export running config"><option value="">Export…</option>'
+    +'<option value="sh">bash script</option><option value="systemd">systemd unit</option>'
+    +'<option value="docker">docker run</option><option value="ini">preset INI</option></select>'
+    +'<button class="btn xs" id="lk-slots-refresh">Refresh</button></div></div>'
+    +'<div class="kvs" style="margin-bottom:8px"><span class="hint">Slot file name</span>'
+    +'<input id="lk-slot-name" type="text" placeholder="e.g. repo-context" style="max-width:220px"></div>'
+    +'<div id="lk-slots"><span class="hint">Start a llama.cpp server to manage its slots.</span></div>'
+    +'<div class="hd" style="margin-top:10px"><h2 style="font-size:13px">Saved slot library</h2></div>'
+    +'<div id="lk-lib"></div></div>');
+  $('#lk-slots-refresh').addEventListener('click',()=>lkLoadSlots(true));
+  $('#lk-tpl-run').addEventListener('click',lkPreviewTemplate);
+  $('#lk-run-export').addEventListener('change',e=>{const v=e.target.value;e.target.value='';if(v)lkExport(v,'running')});
+  $('#lk-slots-card').addEventListener('click',lkSlotClick);
+  setInterval(()=>{if(tab==='server'&&!document.hidden)poll('lkslots',()=>lkLoadSlots(false))},6000);
+})();
+const lkSize=b=>b>=1073741824?(b/1073741824).toFixed(2)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':Math.round((b||0)/1024)+' KB';
+let LK_SLOTS=null;
+async function lkLoadSlots(loud){
+  let st;
+  try{st=await api('/api/launch-knobs/stats')}catch(e){if(loud)toast(e.message,'err');return}
+  const tag=$('#lk-spec-tag'),wl=$('#lk-webui');
+  if(!st.running){$('#lk-slots').innerHTML='<span class="hint">Start a llama.cpp server to manage its slots.</span>';
+    tag.textContent='draft accept: n/a';wl.classList.add('hide');lkRenderLib([],null);return}
+  const sp=st.spec||{};
+  tag.textContent=sp.accept_rate!=null?'draft accept '+sp.accept_rate+'% ('+n0(sp.accepted_tokens)+'/'+n0(sp.draft_tokens)+')':'draft accept: none yet';
+  tag.className='tag '+(sp.accept_rate==null?'mut':sp.accept_rate>=60?'ok':sp.accept_rate>=35?'warn':'err');
+  wl.classList.toggle('hide',!st.webui);wl.href=location.protocol+'//'+location.hostname+':'+st.port+'/';
+  try{LK_SLOTS=await api('/api/launch-knobs/slots')}catch(e){if(loud)toast(e.message,'err');return}
+  const d=LK_SLOTS,canSave=!!d.slot_dir;
+  const mine=(d.library||[]).filter(x=>x.model===d.model);
+  const restoreOpts=mine.map(x=>'<option value="'+esc(x.file)+'">'+esc(x.name)+'</option>').join('');
+  $('#lk-slots').innerHTML=(canSave?'':'<p class="hint">This server has no --slot-save-path; set one under Advanced &gt; Cache and relaunch to save or restore.</p>')
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Slot</th><th>State</th><th>ctx</th><th></th></tr></thead><tbody>'
+    +(d.slots||[]).map(s=>'<tr><td>#'+esc(s.id)+'</td><td>'+(s.busy?'<span class="tag warn">busy</span>':'<span class="tag mut">idle</span>')+'</td><td>'+n0(s.n_ctx)+'</td><td style="text-align:right;white-space:nowrap">'
+      +'<button class="btn xs" data-lk-slot="save" data-id="'+esc(s.id)+'"'+(canSave?'':' disabled')+'>Save</button> '
+      +'<select data-lk-restore-sel="'+esc(s.id)+'"'+(canSave&&mine.length?'':' disabled')+'>'+(restoreOpts||'<option value="">nothing saved for this model</option>')+'</select> '
+      +'<button class="btn xs" data-lk-slot="restore" data-id="'+esc(s.id)+'"'+(canSave&&mine.length?'':' disabled')+'>Restore</button> '
+      +'<button class="btn xs danger" data-lk-slot="erase" data-id="'+esc(s.id)+'">Erase</button></td></tr>').join('')
+    +'</tbody></table></div>';
+  lkRenderLib(d.library||[],d.model);
+}
+function lkRenderLib(items,model){
+  $('#lk-lib').innerHTML=items.length?'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Model</th><th>Tokens</th><th>Size</th><th>Saved</th><th></th></tr></thead><tbody>'
+    +items.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(String(x.model||'').split('/').pop())+(model&&x.model!==model?' <span class="tag mut">other model</span>':'')+'</td><td>'+n0(x.n_tokens)+'</td><td>'+lkSize(x.size)
+      +'</td><td>'+esc(new Date((x.date||0)*1000).toLocaleString())+'</td><td style="text-align:right"><button class="btn xs danger" data-lk-del="'+esc(x.file)+'">Delete</button></td></tr>').join('')
+    +'</tbody></table></div>':'<span class="hint">No saved slots yet.</span>';
+}
+async function lkSlotClick(e){
+  const del=e.target.closest('[data-lk-del]');
+  if(del){
+    if(!await confirmDlg('Delete saved slot','Delete <b>'+esc(del.dataset.lkDel)+'</b> from disk?','Delete',true))return;
+    try{await api('/api/launch-knobs/slots/library/'+encodeURIComponent(del.dataset.lkDel),{method:'DELETE'});lkLoadSlots(true)}
+    catch(err){toast('Delete failed: '+err.message,'err')}
+    return;
+  }
+  const b=e.target.closest('[data-lk-slot]');if(!b)return;
+  const id=b.dataset.id,act=b.dataset.lkSlot;let filename='';
+  if(act==='save'){
+    filename=($('#lk-slot-name').value||'').trim()||('slot'+id+'-'+new Date().toISOString().slice(0,16).replace(/[:T]/g,'-'));
+  }else if(act==='restore'){
+    const sel=$('[data-lk-restore-sel="'+id+'"]');filename=sel?sel.value:'';
+    if(!filename)return;
+  }else if(!await confirmDlg('Erase slot','Erase the KV cache of slot #'+esc(id)+'?','Erase',true))return;
+  b.disabled=true;
+  try{
+    const r=await post('/api/launch-knobs/slots/'+encodeURIComponent(id),{action:act,filename:filename});
+    toast(act==='save'?'Saved slot #'+id+' ('+n0(r.n_saved)+' tokens)':act==='restore'?'Restored '+n0(r.n_restored)+' tokens into slot #'+id:'Erased slot #'+id,'ok');
+    lkLoadSlots(false);
+  }catch(err){toast('Slot '+act+' failed: '+err.message,'err')}
+  finally{b.disabled=false}
+}
+/* ==== end feature:launch-knobs ==== */
+
+/* ==== feature:router ==== */
+// F3 router mode: one llama-server (--models-preset) serving the whole library.
+const RT={st:null,filled:false,es:null,ssePort:null,sseFailed:false,timer:null,tick:0,debounce:null,ini:''};
+function rtRunning(){return !!(RT.st&&RT.st.running)}
+function rtFillCfg(c){
+  $('#rt-on').checked=!!c.enabled;$('#rt-max').value=c.models_max;
+  $('#rt-margin').value=String(c.memory_margin_mb);$('#rt-stopto').value=c.stop_timeout;
+  $('#rt-autoload').checked=!!c.autoload;
+}
+function rtCfgBody(){
+  return {models_max:Math.max(0,Number($('#rt-max').value)||0),memory_margin_mb:($('#rt-margin').value.trim()||'auto'),
+    autoload:$('#rt-autoload').checked,stop_timeout:Math.max(0,Number($('#rt-stopto').value)||0)};
+}
+const RT_TONE={loaded:'ok',loading:'warn',sleeping:'acc',downloading:'warn',unloaded:'mut'};
+function rtDraw(){
+  const s=RT.st||{},c=s.cfg||{},caps=s.caps||{};
+  const chip=$('#rt-chip');
+  chip.textContent=s.running?('running · :'+s.port):(c.enabled?'on · not started':'off');
+  chip.className='tag '+(s.running?'ok':(c.enabled?'warn':'mut'));
+  $('#rt-start').textContent=s.running?'Restart router':'Start router';
+  $('#rt-start').classList.toggle('hide',!c.enabled&&!s.running);
+  const ms=s.models||[];
+  let h='';
+  if(caps.exists!==false&&caps.router===false)h+='<span class="tag err">this llama-server build has no router mode: update llama.cpp in Settings</span>';
+  if(!s.running){
+    if(c.enabled)h+='<span class="hint">Router not running. <b>Start router</b>, or press <b>Load</b> on a library model to start it with that model.</span>';
+  }else if(!ms.length){
+    h+='<span class="hint">Router is starting or lists no models yet…</span>';
+  }else{
+    h+=ms.map(m=>{
+      const st=m.failed?'failed':m.state,tone=m.failed?'err':(RT_TONE[m.state]||'mut');
+      const busy=m.state==='loading';
+      return '<div class="rt-row" data-id="'+esc(m.id)+'" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%;padding:4px 0">'
+        +'<b style="flex:1;min-width:12rem;overflow-wrap:anywhere">'+esc(m.id)+'</b>'
+        +'<span class="tag '+tone+'">'+esc(st)+(m.progress!=null?' '+Math.round(100*m.progress)+'%':'')+(m.failed&&m.exit_code!=null?' (exit '+esc(m.exit_code)+')':'')+'</span>'
+        +(s.chat_model===m.id?'<span class="tag acc" title="Panel chat, benchmark and eval route here">chat</span>':'<button class="btn xs" data-rt-act="select">Use for chat</button>')
+        +(m.state==='loaded'||m.state==='sleeping'
+          ?'<button class="btn xs" data-rt-act="unload">Unload</button>'
+          :'<button class="btn xs primary" data-rt-act="load"'+(busy?' disabled':'')+'>'+(busy?'Loading…':'Load')+'</button>')
+        +'</div>';
+    }).join('');
+  }
+  $('#rt-models').innerHTML=h;
+  rtRelabel();
+}
+function rtRelabel(){
+  $$('#modellist [data-act="start"]').forEach(b=>{
+    if(rtRunning()){if(!b.dataset.rtOrig)b.dataset.rtOrig=b.textContent;b.textContent='Load in router';b.title='Load into the running router (no restart)'}
+    else if(b.dataset.rtOrig){b.textContent=b.dataset.rtOrig;delete b.dataset.rtOrig;b.removeAttribute('title')}
+  });
+}
+function rtSse(){
+  const s=RT.st||{};
+  if(!s.running||RT.ssePort!==s.port){
+    if(RT.es){RT.es.close();RT.es=null}
+    if(!s.running){RT.ssePort=null;RT.sseFailed=false;return}
+  }
+  if(RT.es||RT.sseFailed||typeof EventSource==='undefined')return;
+  RT.ssePort=s.port;
+  const es=new EventSource('/api/router/events');RT.es=es;
+  const bump=()=>{clearTimeout(RT.debounce);RT.debounce=setTimeout(()=>poll('router',rtLoad),250)};
+  es.onmessage=bump;
+  es.addEventListener('unavailable',()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null});
+  es.onerror=()=>{RT.sseFailed=true;es.close();if(RT.es===es)RT.es=null};   // fall back to 3s polling
+}
+async function rtLoad(){
+  try{
+    RT.st=await api('/api/router/state');
+    if(!RT.filled){rtFillCfg(RT.st.cfg||{});RT.filled=true}
+    rtDraw();rtSse();
+  }catch(e){}
+}
+async function rtPreset(){const r=await api('/api/router/preset');RT.ini=r.ini||'';return r}
+function rtInit(){
+  new MutationObserver(rtRelabel).observe($('#modellist'),{childList:true});
+  // Library "Load" becomes a router load while the router runs (capture beats the row handler).
+  $('#modellist').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-act="start"]');
+    if(!b||!rtRunning())return;
+    e.stopPropagation();e.preventDefault();
+    const row=b.closest('.mrow');if(!row)return;
+    b.disabled=true;b.textContent='Loading…';
+    try{const r=await post('/api/router/load',{model:row.dataset.path});toast('Router loaded '+r.model,'ok')}
+    catch(err){toast('Router load failed: '+err.message,'err',12000)}
+    b.disabled=false;b.textContent='Load in router';rtLoad();
+  },true);
+  $('#rt-on').addEventListener('change',async e=>{
+    const on=e.target.checked;
+    try{
+      await post('/api/router/config',{enabled:on});
+      toast(on?'Router mode on: Load and Start router launch llama-server with the library preset'
+        :(rtRunning()?'Router mode off: the running router stays up until you stop it':'Router mode off'),'ok',5000);
+    }catch(err){e.target.checked=!on;toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-save').addEventListener('click',async()=>{
+    try{await post('/api/router/config',rtCfgBody());RT.filled=false;toast('Router settings saved'+(rtRunning()?' (restart the router to apply)':''),'ok')}
+    catch(err){toast('Save failed: '+err.message,'err')}
+    rtLoad();
+  });
+  $('#rt-suggest').addEventListener('click',async()=>{
+    try{
+      const r=await api('/api/router/suggest');
+      $('#rt-max').value=r.suggested;
+      $('#rt-suggest-out').textContent=r.models.length
+        ?('suggested '+r.suggested+': '+r.models.filter(m=>m.fits).map(m=>m.id+' '+n0(m.vram_mb)+' MB').join(' + ')+' of '+n0(r.usable_mb)+' MB usable')
+        :'no launch history yet: suggested 1';
+      toast('Suggested models max: '+r.suggested+' (press Save settings to keep it)','info',5000);
+    }catch(err){toast('Suggestion failed: '+err.message,'err')}
+  });
+  $('#rt-start').addEventListener('click',async()=>{
+    if(rtRunning()&&!await confirmDlg('Restart router','Restart the router? Loaded models are unloaded and in-flight requests are interrupted.','Restart',true))return;
+    const b=$('#rt-start');b.disabled=true;
+    try{await withConflictRetry(()=>post('/api/router/start',{}));toast('Router starting…','ok')}
+    catch(err){if(!err.cancelled)toast('Router start failed: '+err.message,'err',12000)}
+    b.disabled=false;pollStatus(true);rtLoad();
+  });
+  $('#rt-preview').addEventListener('click',async()=>{
+    const box=$('#rt-ini');
+    if(!box.classList.contains('hide')){box.classList.add('hide');return}
+    try{await rtPreset();box.textContent=RT.ini;box.classList.remove('hide')}
+    catch(err){toast('Preview failed: '+err.message,'err')}
+  });
+  $('#rt-copy').addEventListener('click',async()=>{
+    try{if(!RT.ini)await rtPreset();copy(RT.ini,'Preset INI')}catch(err){toast('Copy failed: '+err.message,'err')}
+  });
+  $('#rt-write').addEventListener('click',async()=>{
+    try{const r=await post('/api/router/preset',{});RT.ini=r.ini||RT.ini;toast('Wrote '+r.path,'ok')}
+    catch(err){toast('Write failed: '+err.message,'err')}
+  });
+  $('#rt-models').addEventListener('click',async e=>{
+    const b=e.target.closest('[data-rt-act]');if(!b)return;
+    const id=b.closest('.rt-row').dataset.id,act=b.dataset.rtAct;
+    b.disabled=true;
+    try{
+      if(act==='select'){await post('/api/router/select',{model:id});toast('Chat now routes to '+id,'ok')}
+      else{const r=await post('/api/router/'+act,{model:id});toast((act==='load'?'Loaded ':'Unloaded ')+r.model,'ok')}
+    }catch(err){toast('Router '+act+' failed: '+err.message,'err',12000)}
+    b.disabled=false;rtLoad();pollStatus(true);
+  });
+  rtLoad();
+  RT.timer=setInterval(()=>{
+    if(document.hidden)return;
+    const onTab=(typeof tab!=='undefined'&&tab==='server');
+    if(!onTab&&!rtRunning()&&(RT.tick++%10))return;     // idle: check every 30s
+    if(RT.es&&(RT.tick++%5))return;                        // live via SSE: light refresh only
+    poll('router',rtLoad);
+  },3000);
+}
+/* ==== end feature:router ==== */
+/* ==== feature:lastgood ==== */
+// Last-good badges + relaunch, crash-toast relaunch, A/B compare job, regression-check
+// offer, HF fit-ranked quants, and the Notifications settings card.
+let LG={by_model:{},entries:[],offer:null,job:null,build_id:'',config:{}},LG_JOB=null,LG_JOB_PREV=null,LG_OFFER_SHOWN=null,AB_SRC=null,HFR_TOKEN=0,NT=null;
+const lgName=p=>String(p||'').split('/').pop().replace(/\.gguf$/i,'');
+const lgUrl=(m,tail)=>'/api/lastgood/'+encodeURIComponent(m)+(tail||'');
+function lgHas(model){return !!(model&&LG.by_model&&LG.by_model[model])}
+async function lgLoad(){
+  try{LG=await api('/api/lastgood')}catch(e){return}
+  $('#lg-build').textContent='build '+(LG.build_id||'unknown');
+  $('#lg-autoreg').checked=!!(LG.config&&LG.config.auto_regress_check);
+  lgPaintList();lgPaintRegress();lgDecorateModels(true);lgOffer();
+  if(LG.job)lgPaintJob(LG.job);
+}
+async function lgLaunch(model){
+  try{await post(lgUrl(model,'/launch'),{});toast('Launching last-good config · '+lgName(model),'ok');pollStatus(true)}
+  catch(e){toast('Last-good launch failed: '+e.message,'err')}
+}
+function lgCrashActions(model){return lgHas(model)?[{label:'Relaunch last-good',run:()=>lgLaunch(model)}]:[]}
+function lgPaintList(){
+  const es=LG.entries||[];
+  if(!es.length){$('#lg-list').innerHTML='<div class="empty"><b>No last-good configs yet</b>Load a model and run a benchmark: a clean run is saved here per model and build.</div>';return}
+  $('#lg-list').innerHTML='<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Model</th><th>Engine</th><th>Build</th><th>Decode</th><th>Prefill</th><th>When</th><th></th></tr></thead><tbody>'
+    +es.map(e=>{const b=e.bench||{};const cur=e.build_id===LG.build_id;
+      return '<tr><td><b title="'+esc(e.model)+'">'+esc(lgName(e.model))+'</b></td><td><span class="tag mut">'+esc(e.engine)+'</span></td>'
+        +'<td><span class="tag '+(cur||e.engine!=='llama'?'ok':'warn')+'">'+esc(e.build_id)+'</span></td>'
+        +'<td>'+(b.tok_s!=null?esc(b.tok_s)+' tok/s':'—')+'</td><td>'+(b.prefill_long_tps!=null?esc(b.prefill_long_tps):(b.prompt_s!=null?esc(b.prompt_s):'—'))+'</td>'
+        +'<td class="hint">'+esc(ago(e.ts))+'</td>'
+        +'<td style="white-space:nowrap"><button class="btn xs" data-lgl="'+esc(e.model)+'" data-eng="'+esc(e.engine)+'">Launch</button> '
+        +'<button class="btn xs danger" data-lgd="'+esc(e.model)+'" data-build="'+esc(e.build_id)+'">Del</button></td></tr>'}).join('')
+    +'</tbody></table></div>';
+}
+$('#lg-list').addEventListener('click',async e=>{
+  const l=e.target.closest('[data-lgl]');
+  if(l){if(l.dataset.eng==='avalon'){try{await post(lgUrl(l.dataset.lgl,'/launch?engine=avalon'),{});toast('Launching Avalon last-good','ok')}catch(x){toast('Launch failed: '+x.message,'err')}}else lgLaunch(l.dataset.lgl);return}
+  const d=e.target.closest('[data-lgd]');if(!d)return;
+  if(!await confirmDlg('Forget last-good','Forget the last-good config for <b>'+esc(lgName(d.dataset.lgd))+'</b> on build <code>'+esc(d.dataset.build)+'</code>?','Forget',true))return;
+  try{await api(lgUrl(d.dataset.lgd,'?build='+encodeURIComponent(d.dataset.build)),{method:'DELETE'});lgLoad()}catch(x){toast('Delete failed: '+x.message,'err')}
+});
+$('#lg-autoreg').addEventListener('change',async e=>{
+  try{await post('/api/lastgood/config',{auto_regress_check:e.target.checked});toast('Regression check '+(e.target.checked?'on':'off'),'ok',1800)}
+  catch(x){toast('Save failed: '+x.message,'err');e.target.checked=!e.target.checked}
+});
+// model rows: badge + action, added after every renderModels() without touching modelRow()
+function lgDecorateModels(force){
+  $$('#modellist .mrow[data-path]').forEach(row=>{
+    if(force){row.querySelectorAll('.lgx').forEach(x=>x.remove());delete row.dataset.lg}
+    if(row.dataset.lg)return;row.dataset.lg='1';
+    const m=LG.by_model&&LG.by_model[row.dataset.path];if(!m)return;
+    const tags=row.querySelector('.tags'),acts=row.querySelector('.acts');
+    if(tags)tags.insertAdjacentHTML('beforeend','<span class="tag '+(m.current_build||m.engine!=='llama'?'ok':'warn')+' lgx" title="Last-good on build '+esc(m.build_id)+(m.tok_s?' · '+esc(m.tok_s)+' tok/s':'')+'">last good'+(m.current_build||m.engine!=='llama'?'':' · old build')+'</span>');
+    if(acts&&m.engine==='llama')acts.insertAdjacentHTML('afterbegin','<button class="btn xs lgx" data-lg-launch title="Relaunch the last-good config for this model">Launch last-good</button>');
+  });
+}
+new MutationObserver(()=>lgDecorateModels(false)).observe($('#modellist'),{childList:true});
+$('#modellist').addEventListener('click',e=>{const b=e.target.closest('[data-lg-launch]');if(!b)return;e.stopPropagation();lgLaunch(b.closest('.mrow').dataset.path)});
+// regression offer (never automatic)
+function lgOffer(){
+  const o=LG.offer;if(!o||LG_OFFER_SHOWN===o.ts)return;LG_OFFER_SHOWN=o.ts;
+  toast('llama.cpp build changed ('+o.old+' → '+o.new+'). Re-bench the last-good configs of '+(o.models||[]).length+' recent model(s)?','warn',0,
+    {sticky:true,actions:[{label:'Re-bench',run:lgRegress},{label:'Dismiss',run:()=>post('/api/lastgood/regress/dismiss',{}).then(lgLoad).catch(()=>{})}]});
+}
+async function lgRegress(){
+  if(!await confirmDlg('Regression check','This stops the running llama-server, relaunches each last-good config on the new build, benchmarks it and then restores the original config.','Re-bench'))return;
+  try{const j=await post('/api/lastgood/regress/start',{});lgPaintJob(j);drawJobs();toast('Regression check started','ok')}
+  catch(e){toast('Regression check failed to start: '+e.message,'err')}
+}
+function lgPaintRegress(){
+  const r=LG.last_regress;if(!r||!r.rows){$('#lg-regress').innerHTML='';return}
+  $('#lg-regress').innerHTML='<div class="hint" style="margin-bottom:4px">Last regression check · build '+esc(r.build)+' · '+esc(ago(r.ts))+'</div>'
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Model</th><th>Was</th><th>Decode</th><th>Prefill</th><th></th></tr></thead><tbody>'
+    +r.rows.map(x=>{const mt=k=>{const m=(x.metrics||[]).find(y=>y.metric===k);return m&&m.new!=null?esc(m.old)+' → '+esc(m.new)+(m.drop_pct!=null?' ('+(m.drop_pct>0?'-':'+')+esc(Math.abs(m.drop_pct))+'%)':''):'—'};
+      return '<tr><td><b>'+esc(lgName(x.model))+'</b></td><td><span class="tag mut">'+esc(x.old_build)+'</span></td><td>'+mt('decode')+'</td><td>'+mt('prefill')+'</td>'
+        +'<td>'+(x.error?'<span class="tag err" title="'+esc(x.error)+'">failed</span>':x.flagged?'<span class="tag err">regression</span>':'<span class="tag ok">ok</span>')+'</td></tr>'}).join('')
+    +'</tbody></table></div>';
+}
+// A/B
+function abOpts(){
+  const s=AB_SRC||{},o=[];
+  if(s.current&&s.current.running)o.push(['current','Current launch · '+lgName(s.current.model)]);
+  (s.lastgood||[]).forEach(x=>o.push(['lastgood:'+x.key,'Last-good · '+x.label]));
+  (s.profiles||[]).forEach(x=>o.push(['profile:'+x.model,'Profile · '+x.name]));
+  (s.checkpoints||[]).forEach(x=>o.push(['checkpoint:'+x.id,'Checkpoint · '+(x.label||x.id)+' · '+lgName(x.model)]));
+  return o;
+}
+async function abLoadSources(){
+  try{AB_SRC=await api('/api/abtest/sources')}catch(e){return}
+  const o=abOpts();
+  ['#ab-a','#ab-b'].forEach((id,i)=>{const sel=$(id),cur=sel.value;
+    sel.innerHTML=o.length?o.map(x=>'<option value="'+esc(x[0])+'">'+esc(x[1])+'</option>').join(''):'<option value="">no configs: launch a model first</option>';
+    if(cur&&o.some(x=>x[0]===cur))sel.value=cur;else if(o[i])sel.value=o[i][0];});
+}
+function abSpec(v){
+  if(v==='current')return {source:'current'};
+  const i=v.indexOf(':'),k=v.slice(0,i),r=v.slice(i+1);
+  if(k==='lastgood')return {source:'lastgood',key:r};
+  if(k==='profile')return {source:'profile',model:r};
+  if(k==='checkpoint')return {source:'checkpoint',id:r};
+  return {source:''};
+}
+$('#ab-reload').addEventListener('click',abLoadSources);
+$('#ab-start').addEventListener('click',async()=>{
+  const a=$('#ab-a').value,b=$('#ab-b').value;
+  if(!a||!b)return toast('Pick two configs','warn');
+  if(a===b&&!await confirmDlg('Same config twice','A and B are the same config. Run anyway (useful to measure noise)?','Run'))return;
+  if(!await confirmDlg('Run A/B compare','The running llama-server is stopped, each config is launched and benchmarked in turn, and then the original config is restored.','Run A/B'))return;
+  try{const j=await post('/api/abtest/start',{a:abSpec(a),b:abSpec(b),runs:Number($('#ab-runs').value)||3,prefill_tokens:Number($('#ab-prefill').value)||0});
+    lgPaintJob(j);drawJobs();toast('A/B compare started','ok')}
+  catch(e){toast('A/B failed to start: '+e.message,'err')}
+});
+$('#ab-cancel').addEventListener('click',async()=>{try{await post('/api/abtest/cancel',{});toast('Cancel requested: finishing the current step, then restoring','warn')}catch(e){toast(e.message,'err')}});
+function abCell(s,ms){if(!s)return '—';const f=v=>ms?n0(Math.round(v)):(Math.abs(v)<10?Number(v).toFixed(2):Number(v).toFixed(1));
+  return '<b>'+f(s.median)+'</b> <span class="hint">'+f(s.min)+'–'+f(s.max)+'</span>'}
+function abPaintResult(res){
+  if(!res||!res.rows){return}
+  const side=x=>x?(x.error?'<span class="tag err" title="'+esc(x.error)+'">'+esc(x.label)+': '+esc(x.error.slice(0,80))+'</span>':'<span class="tag mut">'+esc(x.label)+(x.build_id?' · '+esc(x.build_id):'')+'</span>'):'';
+  $('#ab-table').innerHTML='<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">'+side(res.a)+side(res.b)
+    +(res.restore&&res.restore.error?'<span class="tag warn">restore: '+esc(res.restore.error)+'</span>':'')+'</div>'
+    +'<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Metric</th><th>A median (range)</th><th>B median (range)</th><th>B vs A</th><th>Verdict</th></tr></thead><tbody>'
+    +res.rows.map(r=>{const pct=r.metric==='draft_accept'?false:true;const ms=r.metric==='ttft_ms'||r.metric==='vram_peak_mb';
+      const v=r.within_noise==null?'<span class="hint">n/a</span>':r.within_noise?'<span class="tag mut">within noise</span>':'<span class="tag ok">'+esc(r.better)+' better</span>';
+      return '<tr><td>'+esc(r.label)+(r.higher_is_better?'':' <span class="hint">(lower is better)</span>')+'</td><td>'+abCell(r.a,ms)+'</td><td>'+abCell(r.b,ms)+'</td>'
+        +'<td>'+(pct&&r.delta_pct!=null?(r.delta_pct>0?'+':'')+esc(r.delta_pct)+'%':'—')+'</td><td>'+v+'</td></tr>'}).join('')
+    +'</tbody></table></div><div class="hint" style="margin-top:4px">'+esc(res.runs)+' run(s) per config · prefill probe '+esc(res.prefill_tokens)+' tokens</div>';
+}
+function lgPaintJob(j){
+  LG_JOB=j;const run=j&&j.state==='running';
+  $('#ab-start').disabled=run;$('#ab-cancel').classList.toggle('hide',!run);
+  $('#ab-progress').textContent=j&&j.state&&j.state!=='idle'?((j.kind==='regress'?'Regression check':'A/B')+' · '+(j.stage||j.state)+(j.error?' · '+j.error:'')):'';
+  if(j&&j.kind==='ab'&&j.result)abPaintResult(j.result);
+}
+function lgJobPill(){const j=LG_JOB;return j&&j.state==='running'?{t:'server',txt:(j.kind==='regress'?'regress check':'A/B')+' '+(j.stage||'')}:null}
+async function lgPollJob(){
+  let j;try{j=await api('/api/abtest/status')}catch(e){return}
+  const prev=LG_JOB_PREV;LG_JOB_PREV=j.state;lgPaintJob(j);
+  if(prev==='running'&&j.state!=='running'){
+    toast((j.kind==='regress'?'Regression check ':'A/B compare ')+j.state+(j.error?': '+j.error:''),j.state==='done'?'ok':'warn',6000);
+    lgLoad();abLoadSources();pollStatus(true);
+  }
+}
+// HF tab: fit labels, recommended star and grouped shards, added after every hfFiles() render
+function hfrControls(){
+  if($('#hfr-goal'))return;
+  const meta=$('#hffilesbox .hd .meta');if(!meta)return;
+  meta.insertAdjacentHTML('afterbegin','<select id="hfr-goal" aria-label="Recommend for"><option value="quality">★ quality</option><option value="speed">★ speed</option><option value="long_context">★ long context</option></select>'
+    +'<input id="hfr-ctx" type="number" min="512" step="1024" style="width:96px" title="Context used for the fit estimate" aria-label="Fit context">'
+    +'<span class="tag mut" id="hfr-chip"></span>');
+  $('#hfr-ctx').value=DEF_CTX||8192;
+  $('#hfr-goal').addEventListener('change',()=>hfRank());
+  $('#hfr-ctx').addEventListener('change',()=>hfRank());
+}
+async function hfRank(){
+  const box=$('#hffiles');if(!box||!HFREPO||!box.querySelector('input[type=checkbox]'))return;
+  hfrControls();
+  const tok=++HFR_TOKEN,repo=HFREPO,goal=($('#hfr-goal')||{}).value||'quality',ctx=Number(($('#hfr-ctx')||{}).value)||0;
+  if($('#hfr-chip'))$('#hfr-chip').textContent='ranking…';
+  let r;try{r=await api('/api/hf/rank?repo='+encodeURIComponent(repo)+'&goal='+goal+'&ctx='+ctx)}
+  catch(e){if($('#hfr-chip'))$('#hfr-chip').textContent='fit unknown';return}
+  if(tok!==HFR_TOKEN||repo!==HFREPO)return;
+  if($('#hfr-chip')){$('#hfr-chip').textContent=n0(r.ctx)+' ctx'+(r.moe?' · MoE':'');$('#hfr-chip').title='Architecture from '+r.meta_source}
+  box.querySelectorAll('.hfx').forEach(x=>x.remove());
+  box.querySelectorAll('label.frow').forEach(l=>{l.style.display=''});
+  box.querySelectorAll('label.frow').forEach(l=>{
+    const inp=l.querySelector('input[type=checkbox]');if(!inp)return;
+    const f=r.files[inp.value];if(!f)return;
+    [...l.querySelectorAll('.tag')].forEach(t=>{if(/^(fits VRAM|large)$/.test(t.textContent))t.remove()});
+    if(!f.head){l.style.display='none';return}
+    const tone=f.fit==='vram'?'ok':f.fit==='hybrid'?'warn':'err';
+    let h='';
+    if(f.recommended&&f.recommended.includes(goal))h+='<span class="tag acc hfx" title="Recommended for '+esc(goal.replace('_',' '))+'">★ recommended</span>';
+    if(f.fit)h+='<span class="tag '+tone+' hfx" title="'+(f.est_vram_mb?'~'+n0(f.est_vram_mb)+' MB VRAM at '+n0(r.ctx)+' ctx':'')+(f.fits_128k?' · fits at 128k':'')+'">'+esc(f.label)+'</span>';
+    if(f.shards>1)h+='<span class="tag mut hfx" title="Selecting this pulls every shard">'+f.shards+' shards · '+gib(f.group_size)+(f.complete?'':' · incomplete')+'</span>';
+    const p=l.querySelector('.p');if(p)p.insertAdjacentHTML('afterend',h);else l.insertAdjacentHTML('beforeend',h);
+    inp.dataset.hfgroup=f.group;
+  });
+  box.querySelectorAll('label.frow input[type=checkbox]').forEach(i=>{const f=r.files[i.value];if(f)i.dataset.hfgroup=f.group});
+}
+$('#hffiles').addEventListener('change',e=>{
+  const i=e.target;if(!i.dataset||!i.dataset.hfgroup)return;
+  $$('#hffiles input[type=checkbox]').forEach(x=>{if(x!==i&&x.dataset.hfgroup===i.dataset.hfgroup)x.checked=i.checked});
+  totsize();
+});
+new MutationObserver(()=>{if($('#hffiles').querySelector('label.frow:not([data-hfr])')){$$('#hffiles label.frow').forEach(l=>l.dataset.hfr='1');hfRank()}}).observe($('#hffiles'),{childList:true});
+// Notifications card (Settings)
+async function ntLoad(){
+  try{NT=await api('/api/notify')}catch(e){return}
+  $('#nt-tg-on').checked=!!NT.telegram.enabled;$('#nt-ntfy-on').checked=!!NT.ntfy.enabled;$('#nt-wh-on').checked=!!NT.webhook.enabled;
+  $('#nt-tg-token').value='';$('#nt-tg-token').placeholder=NT.telegram.bot_token_set?'saved '+NT.telegram.bot_token:'bot token';
+  $('#nt-tg-chat').value=NT.telegram.chat_id||'';
+  $('#nt-ntfy-url').value=NT.ntfy.url||'';
+  $('#nt-ntfy-topic').value='';$('#nt-ntfy-topic').placeholder=NT.ntfy.topic_set?'saved '+NT.ntfy.topic:'topic';
+  $('#nt-wh-url').value='';$('#nt-wh-url').placeholder=NT.webhook.url_set?'saved '+NT.webhook.url:'https://example.com/hook';
+  $('#nt-events').innerHTML=(NT.all_events||[]).map(ev=>'<label class="switch"><input type="checkbox" data-ntev="'+esc(ev)+'"'+((NT.events||[]).includes(ev)?' checked':'')+'><span class="track"></span><span class="hint">'+esc(ev.replace(/_/g,' '))+'</span></label>').join('');
+  const on=['telegram','ntfy','webhook'].filter(b=>NT[b].enabled);
+  $('#nt-chip').textContent=on.length?on.join(' + '):'off';
+  const h=(NT.history||[])[0];
+  $('#nt-last').textContent=h?'Last: '+h.event+' · '+ago(h.ts)+' · '+(h.results||[]).map(r=>r.backend+(r.ok?' ok':' failed')).join(', '):'';
+}
+function ntSecret(id){const v=$(id).value.trim();return v?v:undefined}
+$('#nt-save').addEventListener('click',async()=>{
+  const body={telegram:{enabled:$('#nt-tg-on').checked,chat_id:$('#nt-tg-chat').value.trim()},
+    ntfy:{enabled:$('#nt-ntfy-on').checked,url:$('#nt-ntfy-url').value.trim()},
+    webhook:{enabled:$('#nt-wh-on').checked},
+    events:$$('#nt-events [data-ntev]').filter(i=>i.checked).map(i=>i.dataset.ntev)};
+  const t=ntSecret('#nt-tg-token');if(t!==undefined)body.telegram.bot_token=t;
+  const tp=ntSecret('#nt-ntfy-topic');if(tp!==undefined)body.ntfy.topic=tp;
+  const w=ntSecret('#nt-wh-url');if(w!==undefined)body.webhook.url=w;
+  try{await post('/api/notify',body);toast('Notification settings saved','ok',2000);ntLoad()}catch(e){toast('Save failed: '+e.message,'err')}
+});
+$('#nt-test').addEventListener('click',async()=>{
+  const b=$('#nt-test');b.disabled=true;
+  try{const r=await post('/api/notify/test',{});
+    toast('Test: '+r.results.map(x=>x.backend+(x.ok?' ok':' failed ('+(x.error||'')+')')).join(', '),r.ok?'ok':'warn',7000)}
+  catch(e){toast('Test failed: '+e.message,'err')}
+  b.disabled=false;ntLoad();
+});
+function lgInit(){
+  const nt=$('#nt-card'),st=$('#t-settings');
+  if(nt&&st){st.appendChild(nt);nt.classList.remove('hide')}
+  lgLoad();abLoadSources();ntLoad();lgPollJob();
+  setInterval(()=>{if(!document.hidden)lgLoad()},30000);
+}
+/* ==== end feature:lastgood ==== */
+/* ==== feature:proxy ==== */
+// Requests tab: stable /v1 proxy settings, live queue (engine /slots + /metrics, proxy
+// in-flight/queued) and the request inspector. Polls only while the tab is visible.
+let RQ_STATUS=null,RQ_CFG=null,RQ_ROWS=[],RQ_TIMER=null;
+function proxyCopyBtn(){
+  const s=RQ_STATUS;
+  if(!s||!s.running)return '';
+  return '<button class="btn xs" data-copy="'+esc(s.base_url)+'" title="Stable proxy: routes to whichever engine is live">Copy proxy URL</button>';
+}
+function agProxyRow(p){
+  const up=Boolean(p&&p.running);
+  const on=up&&localStorage.getItem('ic.agproxy')==='1';
+  return '<label class="switch" style="margin:0 0 8px"><input type="checkbox" id="ag-proxy"'+(on?' checked':'')+(up?'':' disabled')+'>'
+    +'<span class="track"></span><span class="hint">Point agents at the stable proxy'
+    +(up?' <b class="mono">'+esc(p.base_url)+'</b> (configs never need rewriting)':' (proxy not listening: enable it on the Requests tab)')+'</span></label>';
+}
+document.addEventListener('change',e=>{if(e.target&&e.target.id==='ag-proxy')localStorage.setItem('ic.agproxy',e.target.checked?'1':'0');});
+const rqNum=(v,d)=>v==null?'—':(typeof v==='number'?(d!=null?v.toFixed(d):n0(v)):esc(v));
+const rqMs=v=>v==null?'—':(v>=1000?(v/1000).toFixed(2)+' s':Math.round(v)+' ms');
+function rqStatusTag(r){
+  const st=r.status||0,bad=!(st>=200&&st<400)||r.error;
+  return '<span class="tag '+(bad?(st===503?'warn':'err'):'ok')+'"'+(r.error?' title="'+esc(r.error)+'"':'')+'>'+(st||'…')+'</span>';
+}
+async function rqLoadStatus(){
+  try{RQ_STATUS=await api('/api/proxy/status')}catch(e){return}
+  const s=RQ_STATUS,chip=$('#rq-chip'),nd=$('#nd-requests');
+  const cls=s.running?(s.exposed_without_key?'warn':'ok'):(s.enabled?'err':'mut');
+  chip.className='tag '+cls;
+  chip.textContent=s.running?('listening :'+s.port+(s.queued?' · '+s.queued+' queued':'')+(s.in_flight?' · '+s.in_flight+' in flight':'')):(s.enabled?'not listening':'disabled');
+  if(nd){nd.className='ndot'+(s.running?(s.default_engine?' ok':' warn'):'');nd.title='Proxy '+chip.textContent;}
+  $('#rq-baseurl').textContent=s.base_url;$('#rq-anthurl').textContent=s.anthropic_base_url;
+  const rt=$('#rq-route');
+  rt.textContent=s.default_engine?('default → '+s.default_engine):'no engine ready';
+  rt.className='tag '+(s.default_engine?'acc':'warn');
+  const err=$('#rq-err');
+  const msg=s.error||(s.exposed_without_key?'Listening on '+s.bind+' without a client key: anyone on the network can use your engines. Set a key or bind 127.0.0.1.':'');
+  err.textContent=msg;err.classList.toggle('hide',!msg);
+  const sel=$('#rq-f-engine'),cur=sel.value;
+  const names=(s.backends||[]).map(b=>b.name);
+  sel.innerHTML='<option value="">all engines</option>'+names.map(n=>'<option'+(n===cur?' selected':'')+'>'+esc(n)+'</option>').join('');
+}
+async function rqLoadConfig(){
+  try{RQ_CFG=await api('/api/proxy/config')}catch(e){return toast('Proxy config: '+e.message,'err')}
+  const c=RQ_CFG;
+  $('#rq-enabled').checked=Boolean(c.enabled);$('#rq-port').value=c.port;
+  $('#rq-bind').value=c.bind_raw||'';$('#rq-bind').placeholder='same as panel ('+(c.bind_default||'0.0.0.0')+')';
+  $('#rq-qto').value=c.queue_timeout_s;$('#rq-key').value=c.require_key||'';$('#rq-capture').checked=Boolean(c.capture_bodies);
+}
+async function rqSave(extra){
+  const btn=$('#rq-save');btn.disabled=true;
+  try{
+    await post('/api/proxy/config',Object.assign({enabled:$('#rq-enabled').checked,port:Number($('#rq-port').value)||8800,
+      bind:$('#rq-bind').value.trim(),queue_timeout_s:Number($('#rq-qto').value)||0,
+      require_key:$('#rq-key').value.trim(),capture_bodies:$('#rq-capture').checked},extra||{}));
+    await rqLoadConfig();await rqLoadStatus();
+    toast(RQ_STATUS&&RQ_STATUS.running?'Proxy listening at '+RQ_STATUS.base_url:(RQ_STATUS&&RQ_STATUS.error)||'Proxy disabled',RQ_STATUS&&RQ_STATUS.error?'err':'ok');
+  }catch(e){toast('Proxy: '+e.message,'err')}
+  finally{btn.disabled=false}
+}
+async function rqLoadQueue(){
+  let d;try{d=await api('/api/proxy/queue')}catch(e){return}
+  const p=d.proxy||{in_flight:[],queued:[]};
+  $('#rq-qchip').textContent=p.in_flight.length+' in flight · '+p.queued.length+' queued';
+  const cards=(d.engines||[]).map(e=>{
+    const slots=e.slots||[],busy=slots.filter(s=>s.is_processing).length,m=e.metrics||{};
+    return '<div class="card" style="margin:0"><div class="hd" style="margin-bottom:6px"><h2>'+esc(e.name)+'</h2>'
+      +'<span class="tag '+(e.state==='ready'?'ok':'warn')+'">'+esc(e.state)+(e.kind==='remote'?' · remote':'')+'</span></div>'
+      +(e.slots?'<div class="hint">slots '+busy+' / '+slots.length+' busy</div><div class="rq-slots">'
+        +slots.map(s=>'<span class="rq-slot'+(s.is_processing?' busy':'')+'" title="slot '+esc(s.id)+(s.n_ctx?' · ctx '+n0(s.n_ctx):'')+(s.n_decoded!=null?' · decoded '+n0(s.n_decoded):'')+'">'+esc(s.id)+'</span>').join('')+'</div>'
+        :'<div class="hint">slots: '+esc(e.slots_error||'n/a')+'</div>')
+      +(e.metrics?'<div class="kvs"><span class="tag">processing <b>'+rqNum(m.requests_processing)+'</b></span><span class="tag">deferred <b>'+rqNum(m.requests_deferred)+'</b></span>'
+        +(m.draft_acceptance!=null?'<span class="tag acc">draft acc <b>'+(m.draft_acceptance*100).toFixed(1)+'%</b></span>':'')+'</div>'
+        :'<div class="hint">metrics: '+esc(e.metrics_error||'n/a')+'</div>')
+      +'</div>';
+  });
+  const pl=p.in_flight.concat(p.queued);
+  cards.push('<div class="card" style="margin:0"><div class="hd" style="margin-bottom:6px"><h2>Proxy</h2><span class="tag mut">'+pl.length+' open</span></div>'
+    +(pl.length?pl.map(x=>'<div class="hint mono">'+esc(x.phase)+' · '+esc(x.route)+' · '+esc(x.model||'—')+' → '+esc(x.engine||'?')+' · '+x.age_s+'s</div>').join(''):'<div class="hint">idle</div>')+'</div>');
+  $('#rq-queue').innerHTML=cards.join('');
+}
+async function rqLoadRequests(){
+  const q=new URLSearchParams({limit:$('#rq-f-limit').value});
+  if($('#rq-f-engine').value)q.set('engine',$('#rq-f-engine').value);
+  if($('#rq-f-status').value)q.set('status',$('#rq-f-status').value);
+  if($('#rq-f-q').value.trim())q.set('q',$('#rq-f-q').value.trim());
+  let d;try{d=await api('/api/proxy/requests?'+q)}catch(e){return}
+  RQ_ROWS=d.requests||[];
+  $('#rq-count').textContent=RQ_ROWS.length+' shown · '+d.total+' logged';
+  $('#rq-rows').innerHTML=RQ_ROWS.length?RQ_ROWS.map(r=>'<tr data-rq="'+esc(r.id)+'">'
+    +'<td>'+esc(new Date(r.ts*1000).toLocaleTimeString())+'</td><td>'+esc(r.route)+(r.stream?' <span class="tag mut">sse</span>':'')+'</td>'
+    +'<td>'+esc(r.model||'—')+'</td><td>'+esc(r.engine||'—')+'</td><td>'+rqStatusTag(r)+'</td>'
+    +'<td>'+rqNum(r.prompt_tokens)+'</td><td>'+rqNum(r.cached_tokens)+'</td><td>'+rqNum(r.completion_tokens)+'</td>'
+    +'<td>'+rqMs(r.ttft_ms)+'</td><td>'+rqNum(r.prefill_tps,1)+'</td><td>'+rqNum(r.decode_tps,1)+'</td>'
+    +'<td>'+(r.draft_acceptance!=null?(r.draft_acceptance*100).toFixed(0)+'%':'—')+'</td><td>'+rqMs(r.duration_ms)+'</td></tr>').join('')
+    :'<tr><td colspan="13" class="hint">No requests match. Point a client at '+esc(RQ_STATUS?RQ_STATUS.base_url:'the proxy')+'.</td></tr>';
+}
+async function rqOpen(id){
+  let r;try{r=await api('/api/proxy/requests/'+encodeURIComponent(id))}catch(e){return toast(e.message,'err')}
+  $('#rq-dlg-title').textContent=(r.method||'')+' '+r.route+' · '+(r.engine||'no engine');
+  const kv=[['id',r.id],['time',new Date(r.ts*1000).toLocaleString()],['client',r.client],['model',r.model],['engine',r.engine],
+    ['status',r.status],['stream',r.stream?'yes':'no'],['prompt',r.prompt_tokens],['cached',r.cached_tokens],['completion',r.completion_tokens],
+    ['ttft',rqMs(r.ttft_ms)],['prefill t/s',r.prefill_tps],['decode t/s',r.decode_tps],['draft',r.draft_n!=null?(r.draft_accepted||0)+' / '+r.draft_n:null],
+    ['queued',r.queued_ms!=null?rqMs(r.queued_ms)+(r.queued_for?' for '+r.queued_for:''):null],['duration',rqMs(r.duration_ms)],
+    ['bytes',(r.req_bytes||0)+' in / '+(r.resp_bytes||0)+' out']].filter(x=>x[1]!=null&&x[1]!=='');
+  const body=$('#rq-dlg-body');
+  body.innerHTML='<div class="kvs" style="margin-bottom:10px">'+kv.map(x=>'<span class="tag">'+esc(x[0])+' <b>'+esc(x[1])+'</b></span>').join('')+'</div>'
+    +(r.error?'<p class="hint" style="color:var(--warn,#c80)">'+esc(r.error)+'</p>':'')
+    +'<h3 style="margin:8px 0 4px">Rendered prompt</h3><pre class="log" id="rq-tpl">'+(r.req_body?'rendering via /apply-template…':'Turn on body capture to see the request and its rendered prompt.')+'</pre>'
+    +(r.req_body?'<h3 style="margin:8px 0 4px">Request body</h3><pre class="log">'+esc(r.req_body)+'</pre>':'')
+    +(r.resp_body?'<h3 style="margin:8px 0 4px">Response body</h3><pre class="log">'+esc(r.resp_body)+'</pre>':'');
+  const dlg=$('#rq-dlg');if(!dlg.open)dlg.showModal();
+  if(r.req_body){
+    try{const t=await api('/api/proxy/requests/'+encodeURIComponent(id)+'/template');
+      const el=$('#rq-tpl');if(el)el.textContent=t.supported?t.prompt:('Not rendered: '+t.detail);}
+    catch(e){const el=$('#rq-tpl');if(el)el.textContent='Not rendered: '+e.message;}
+  }
+}
+let RQ_TICKS=0;
+function rqTick(){
+  if(document.hidden)return;
+  RQ_TICKS++;
+  if(tab!=='requests'){if(RQ_TICKS%4===0)poll('rqstatus',rqLoadStatus);return;}
+  if(!RQ_CFG)poll('rqcfg',rqLoadConfig);
+  poll('rqstatus',rqLoadStatus);poll('rqqueue',rqLoadQueue);
+  if($('#rq-live').checked)poll('rqreqs',rqLoadRequests);
+}
+function rqInit(){
+  $('#rq-copyurl').addEventListener('click',()=>RQ_STATUS&&copy(RQ_STATUS.base_url,'Proxy base URL'));
+  $('#rq-copyanth').addEventListener('click',()=>RQ_STATUS&&copy(RQ_STATUS.anthropic_base_url,'Anthropic base URL'));
+  $('#rq-copykey').addEventListener('click',()=>{const k=$('#rq-key').value.trim();if(!k)return toast('No client key set','warn');copy(k,'Proxy key')});
+  $('#rq-genkey').addEventListener('click',async()=>{
+    if(RQ_CFG&&RQ_CFG.require_key&&!(await confirmDlg('Replace proxy key?','Clients using the current key will get 401 until they are updated.','Replace',true)))return;
+    rqSave({regenerate_key:true});
+  });
+  $('#rq-save').addEventListener('click',()=>rqSave());
+  $('#rq-clear').addEventListener('click',async()=>{
+    if(!(await confirmDlg('Clear request log?','Removes every logged proxy request.','Clear',true)))return;
+    try{await api('/api/proxy/requests',{method:'DELETE'});rqLoadRequests();toast('Request log cleared','ok')}catch(e){toast(e.message,'err')}
+  });
+  ['#rq-f-engine','#rq-f-status','#rq-f-limit'].forEach(s=>$(s).addEventListener('change',rqLoadRequests));
+  let qt=null;$('#rq-f-q').addEventListener('input',()=>{clearTimeout(qt);qt=setTimeout(rqLoadRequests,250)});
+  $('#rq-rows').addEventListener('click',e=>{const tr=e.target.closest('tr[data-rq]');if(tr)rqOpen(tr.dataset.rq)});
+  const nb=$('.nav button[data-t="requests"]');
+  if(nb)nb.addEventListener('click',()=>{rqLoadConfig();rqLoadStatus().then(()=>{rqLoadQueue();rqLoadRequests();});});
+  rqLoadStatus().then(()=>{if(tab==='requests'){rqLoadConfig();rqLoadQueue();rqLoadRequests();}});
+  if(!RQ_TIMER)RQ_TIMER=setInterval(rqTick,2500);
+}
+/* ==== end feature:proxy ==== */
+
+/* ==== feature:remote ==== */
+TAB_TITLES.remote='Remote Engines';
+let RM={hosts:[]},RM_AT=0,RM_EDIT=null,RM_LOGID=null;
+const RM_TONE={up:'ok',loading:'warn',degraded:'warn',down:'err',unknown:'mut',disabled:'mut'};
+const rmV=(v,suf)=>(v==null||v==='')?'—':esc(String(v))+(suf||'');
+const rmHost=id=>(RM.hosts||[]).find(h=>h.id===id);
+async function loadRemote(){
+  RM_AT=Date.now();   // also on failure, so the 1 s ticker does not hammer a failing endpoint
+  try{RM=await api('/api/remote')}
+  catch(e){$('#rm-list').innerHTML='<p class="hint">Could not load remote hosts: '+esc(e.message)+'</p>';return}
+  renderRemote();rmChatSync();
+}
+function rmCard(h){
+  const s=h.status||{},st=s.state||'unknown';
+  const hist=(s.history||[]).slice(-40),live=s.live_tok_s;
+  const kv=[['model',s.model],['ctx',s.ctx],['build',s.build],['slots',s.total_slots!=null?(s.slots_busy||0)+'/'+s.total_slots+' busy':null],
+    ['queue',s.requests_processing!=null?s.requests_processing+' running · '+s.requests_deferred+' deferred':null],['latency',s.latency_ms!=null?s.latency_ms+' ms':null]];
+  const ssh=h.ssh&&h.ssh.unit;
+  return '<div class="card sub" style="margin:0" data-rmid="'+esc(h.id)+'">'
+    +'<div class="hd" style="margin-bottom:6px"><h2>'+esc(h.name)+'</h2><span class="tag '+(RM_TONE[st]||'mut')+'">'+esc(st)+(s.fails&&st!=='down'?' · '+s.fails+' fail':'')+'</span></div>'
+    +'<div class="hint mono" style="margin-bottom:6px;word-break:break-all">'+esc(h.base_url)+(h.has_api_key?' · key '+esc(h.api_key):'')+'</div>'
+    +'<div class="stat"><span>'+(live!=null?esc(live):'—')+'</span> <small>tok/s live</small>'
+    +(s.avg_tok_s!=null?' <small class="hint">· avg '+esc(s.avg_tok_s)+'</small>':'')+'</div>'
+    +(s.metrics_enabled===false?'<p class="hint" style="margin:2px 0">/metrics is off on this server (start it with --metrics for tok/s).</p>':'')
+    +(hist.length?'<div style="color:var(--primary)">'+spark(hist)+'</div>':'')
+    +(kv.some(x=>x[1]!=null&&x[1]!=='')?'<div class="kvs" style="margin:8px 0">'+kv.filter(x=>x[1]!=null&&x[1]!=='').map(x=>'<span class="tag">'+esc(x[0])+' <b>'+rmV(x[1])+'</b></span>').join('')+'</div>':'')
+    +(s.auth_error?'<p class="hint" style="color:var(--err)">The server refused the API key (401).</p>':'')
+    +(s.error&&st!=='up'?'<p class="hint" style="color:var(--err);word-break:break-word">Last check failed: '+esc(s.error)+'</p>':'')
+    +(s.is_sleeping?'<p class="hint">Model is sleeping (unloads on idle; the next request reloads it).</p>':'')
+    +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'
+    +'<button type="button" class="btn xs primary" data-rm-act="bench"'+(st==='up'?'':' disabled')+'>Bench</button>'
+    +'<button type="button" class="btn xs" data-rm-act="chat"'+(h.enabled&&st!=='down'?'':' disabled')+'>Chat</button>'
+    +'<button type="button" class="btn xs" data-rm-act="refresh">Refresh</button>'
+    +(ssh?'<button type="button" class="btn xs acc2" data-rm-act="ssh" data-a="start">Start</button>'
+      +'<button type="button" class="btn xs acc2" data-rm-act="ssh" data-a="restart">Restart</button>'
+      +'<button type="button" class="btn xs danger" data-rm-act="ssh" data-a="stop">Stop</button>'
+      +'<button type="button" class="btn xs" data-rm-act="logs">Logs</button>':'')
+    +'<button type="button" class="btn xs" data-rm-act="edit">Edit</button>'
+    +'<button type="button" class="btn xs danger" data-rm-act="del">Delete</button>'
+    +'</div></div>';
+}
+function renderRemote(){
+  const hs=RM.hosts||[];
+  $('#rm-list').innerHTML=hs.length?hs.map(rmCard).join(''):'<p class="hint">No remote hosts yet. Add one with <b>+ Add host</b>.</p>';
+  const up=hs.filter(h=>(h.status||{}).state==='up').length,bad=hs.filter(h=>['down','degraded'].includes((h.status||{}).state)).length;
+  $('#rm-sum').textContent=hs.length?up+'/'+hs.length+' up':'';
+  const d=$('#nd-remote');if(d)d.className='ndot'+(bad?' warn':up?' ok':'');
+}
+function rmChatSync(){
+  const sel=$('#chatremote'),hs=(RM.hosts||[]).filter(h=>h.enabled);
+  const want=localStorage.getItem('ic.remotechat')||'';
+  const h=want&&rmHost(want);
+  if(want&&(!h||!h.enabled))localStorage.removeItem('ic.remotechat');
+  window.RC_TARGET=(h&&h.enabled)?{alias:(h.status&&h.status.model)||h.name,port:h.name,src:'remote',target:'remote:'+h.id}:null;
+  sel.innerHTML='<option value="">Local engine</option>'+hs.map(x=>'<option value="'+esc(x.id)+'">Remote · '+esc(x.name)+'</option>').join('');
+  sel.value=window.RC_TARGET?h.id:'';
+  sel.classList.toggle('hide',!hs.length);
+  drawChatTarget();
+}
+$('#chatremote').addEventListener('change',e=>{
+  if(e.target.value)localStorage.setItem('ic.remotechat',e.target.value);else localStorage.removeItem('ic.remotechat');
+  rmChatSync();
+});
+async function loadRemoteRpc(){
+  try{
+    const d=await api('/api/remote/rpc/info');
+    const on=!!(d.supported&&d.endpoints);
+    $('#ld-rpc-field').classList.toggle('hide',!on);
+    if(!on)$('#ld-rpc').checked=false;
+    $('#ld-rpc-eps').textContent=d.endpoints||'';
+  }catch(e){}
+}
+function rmOpenDlg(h){
+  RM_EDIT=h||null;
+  $('#rm-dlgtitle').textContent=h?'Edit '+h.name:'Add remote host';
+  $('#rm-name').value=h?h.name:'';$('#rm-url').value=h?h.base_url:'';
+  $('#rm-key').value=h&&h.has_api_key?h.api_key:'';
+  $('#rm-key').placeholder=h&&h.has_api_key?'leave as-is to keep, clear to remove':'--api-key of the remote server';
+  $('#rm-prio').value=h?(h.priority||0):0;$('#rm-enabled').checked=h?!!h.enabled:true;
+  const ss=(h&&h.ssh)||{};$('#rm-sshhost').value=ss.host||'';$('#rm-sshuser').value=ss.user||'';$('#rm-sshunit').value=ss.unit||'';
+  $('#rm-rpc').value=(h&&h.rpc_endpoint)||'';
+  $('#rm-testres').textContent='';
+  $('#rmdlg').showModal();$('#rm-name').focus();
+}
+function rmForm(){
+  const b={name:$('#rm-name').value.trim(),base_url:$('#rm-url').value.trim(),api_key:$('#rm-key').value,
+    priority:Number($('#rm-prio').value)||0,enabled:$('#rm-enabled').checked,rpc_endpoint:$('#rm-rpc').value.trim()};
+  const sh=$('#rm-sshhost').value.trim(),su=$('#rm-sshuser').value.trim(),sn=$('#rm-sshunit').value.trim();
+  if(sh||su||sn)b.ssh={host:sh,user:su,unit:sn||null};else if(RM_EDIT)b.clear_ssh=true;
+  return b;
+}
+$('#rm-add').addEventListener('click',()=>rmOpenDlg(null));
+$('#rm-test').addEventListener('click',async()=>{
+  const b=rmForm(),box=$('#rm-testres'),btn=$('#rm-test');
+  if(!b.base_url){box.textContent='Enter a base URL first.';return}
+  btn.disabled=true;box.textContent='Testing…';
+  try{
+    const r=await post('/api/remote/test',{base_url:b.base_url,api_key:b.api_key,id:RM_EDIT?RM_EDIT.id:null});
+    if(!r.reachable)box.innerHTML='<span style="color:var(--err)">Unreachable: '+esc(r.error||'no answer')+'</span>';
+    else box.innerHTML='<span style="color:var(--'+(r.ok?'success':'err')+')">'+(r.health==='loading'?'Reachable, model still loading':'Reachable')
+      +(r.auth_error?' · API key refused (401)':'')+'</span> · '+esc(r.latency_ms)+' ms'
+      +(r.model?' · <b>'+esc(r.model)+'</b>':'')+(r.ctx?' · ctx '+esc(r.ctx):'')+(r.build?' · '+esc(r.build):'')
+      +(r.metrics_enabled===false?' · /metrics off':'')+(r.slots_enabled===false?' · /slots off':'');
+  }catch(e){box.innerHTML='<span style="color:var(--err)">'+esc(e.message)+'</span>'}
+  btn.disabled=false;
+});
+$('#rm-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const b=rmForm(),btn=$('#rm-save');btn.disabled=true;
+  try{
+    if(RM_EDIT)await api('/api/remote/'+encodeURIComponent(RM_EDIT.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+    else await post('/api/remote',b);
+    $('#rmdlg').close();toast('Saved '+(b.name||b.base_url),'ok');
+    loadRemote();loadRemoteRpc();
+  }catch(err){toast('Save failed: '+err.message,'err')}
+  btn.disabled=false;
+});
+async function rmLogs(id){
+  RM_LOGID=id;const h=rmHost(id);
+  $('#rm-logcard').classList.remove('hide');$('#rm-logtitle').textContent='Remote log · '+(h?h.name:id);
+  $('#rm-log').textContent='Fetching journalctl over ssh…';
+  try{const r=await api('/api/remote/'+encodeURIComponent(id)+'/logs');$('#rm-log').textContent=r.stdout||'(empty)';$('#rm-log').scrollTop=1e9}
+  catch(e){$('#rm-log').textContent='ssh failed: '+e.message}
+}
+$('#rm-logref').addEventListener('click',()=>{if(RM_LOGID)rmLogs(RM_LOGID)});
+$('#rm-logclose').addEventListener('click',()=>{RM_LOGID=null;$('#rm-logcard').classList.add('hide')});
+$('#rm-list').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-rm-act]');if(!b)return;
+  const id=b.closest('[data-rmid]').dataset.rmid,h=rmHost(id);if(!h)return;
+  const act=b.dataset.rmAct,u='/api/remote/'+encodeURIComponent(id);
+  if(act==='edit')return rmOpenDlg(h);
+  if(act==='logs')return rmLogs(id);
+  if(act==='chat'){localStorage.setItem('ic.remotechat',id);rmChatSync();setTab('chat');return}
+  if(act==='del'){
+    if(!await confirmDlg('Delete remote host','Remove <b>'+esc(h.name)+'</b> ('+esc(h.base_url)+') from the console? The remote server is not touched.','Delete',true))return;
+    try{await api(u,{method:'DELETE'});toast('Deleted '+h.name,'ok');loadRemote();loadRemoteRpc()}catch(err){toast('Delete failed: '+err.message,'err')}
+    return;
+  }
+  const old=b.textContent;b.disabled=true;
+  try{
+    if(act==='refresh'){await post(u+'/refresh',{});await loadRemote()}
+    else if(act==='bench'){
+      b.textContent='Benching…';
+      const r=await post(u+'/bench',{runs:1,warmup:true});
+      toast(h.name+': '+r.tok_s+' tok/s gen · '+r.prompt_s+' tok/s prefill · TTFT '+r.ttft_ms+' ms','ok',8000);
+      if(typeof loadBenchmarks==='function')loadBenchmarks();
+    }else if(act==='ssh'){
+      const a=b.dataset.a;
+      if(a!=='start'&&!await confirmDlg(a==='stop'?'Stop remote engine':'Restart remote engine',
+        esc(a)+' <code>'+esc(h.ssh.unit)+'</code> on <b>'+esc(h.ssh.user+'@'+h.ssh.host)+'</b>? Requests in flight there are interrupted.',a==='stop'?'Stop':'Restart',true)){b.disabled=false;return}
+      b.textContent='…';
+      await post(u+'/ssh',{action:a});
+      toast(h.name+': systemctl --user '+a+' '+h.ssh.unit+' ok','ok');
+      setTimeout(loadRemote,1500);
+    }
+  }catch(err){toast(h.name+': '+err.message,'err',12000)}
+  b.disabled=false;b.textContent=old;
+});
+setInterval(()=>{
+  if(document.hidden)return;
+  const every=tab==='remote'?5000:30000;
+  if(Date.now()-RM_AT>=every)poll('remote',loadRemote);
+},1000);
+/* ==== end feature:remote ==== */
 
 /* ============================== boot ============================== */
 setTab(localStorage.getItem('ic.tab')||'models');
@@ -10690,8 +13945,12 @@ loadModels().then(()=>{pollStatus(true);pollTelemetry();}).catch(e=>toast('Panel
 loadChatList();
 (async()=>{const s=localStorage.getItem('ic.cid');
   if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
-refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
+refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
+rtInit();
+lgInit();
+loadRemote();loadRemoteRpc();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
+rqInit();
 </script>
 </body></html>"""
 
