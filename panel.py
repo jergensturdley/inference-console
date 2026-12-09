@@ -20,6 +20,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 import launch_knobs
+import gguf_tensors
+import vram_budget
 
 HOME = Path.home()
 APP_DIR = HOME / ".local/share/inference-console"
@@ -60,6 +62,10 @@ DEFAULT_CONFIG = {
     "agent_llm_model": "",
     "agent_llm_headers": "",
     "agent_llm_fallback_local": True,
+    # Fallback commentary from the served model is skipped below this size (params from the
+    # GGUF size label, else file size): small models hallucinate launch advice.
+    "agent_llm_local_min_params_b": 7,
+    "agent_llm_local_min_file_gb": 4,
     "thermal_guard": {},         # graduated GPU thermal & VRAM pressure guard settings
     # Private coding eval (eval_bench.py): real repo tasks graded by their own test command.
     "eval_tasks": "",            # manifest path; empty = ~/.local/share/inference-console/evals/tasks.json
@@ -519,6 +525,10 @@ def gguf_metadata(path: Path, limit_mb: int = 64):
                 # converter emits a single element, so collapse numeric arrays to element 0 —
                 # dropping them made GQA models look like MHA and inflated the KV estimate.
                 if isinstance(val, list):
+                    # Hybrid recurrent/attention stacks (Qwen3-Next style) flag each layer;
+                    # only the attention layers hold a KV cache, so keep that count.
+                    if key.endswith(".attention.recurrent_layers") and val:
+                        out[arch + ".attention_layer_count"] = sum(1 for x in val if not x)
                     if val and not isinstance(val[0], str):
                         out[key] = val[0]
                 else:
@@ -670,6 +680,10 @@ def scan_models():
             k_len = md.get(f"{arch}.attention.key_length", (embd // n_head) if n_head else 128) or 128
             v_len = md.get(f"{arch}.attention.value_length", k_len) or k_len
             blocks = md.get(f"{arch}.block_count", 0) or 0
+            attn_layers = md.get(f"{arch}.attention_layer_count", 0) or 0
+            fai = md.get(f"{arch}.full_attention_interval", 0) or 0
+            if not attn_layers and fai and blocks and fai > 1:
+                attn_layers = blocks // fai
             mmproj = find_mmproj(str(f))
             m = {
                 "path": str(f), "name": disp_name, "arch": arch,
@@ -678,6 +692,7 @@ def scan_models():
                 "params": name_label, "ctx_len": md.get(f"{arch}.context_length", 0),
                 "blocks": blocks, "embd": embd, "n_head": n_head, "n_kv": n_kv,
                 "k_len": k_len, "v_len": v_len,
+                "attn_layers": attn_layers,
                 "experts": expert_count, "experts_used": expert_used,
                 "imatrix": bool(md.get("general.quantization_imatrix", False)),
                 "mmproj": mmproj,
@@ -722,25 +737,114 @@ VL_NAME_RE = re.compile(
     r"(?i)(?:vlm|internvl|llava|pixtral|molmo|minicpm-v|vision|visual"
     r"|omni(?![a-z])|vl(?![a-z]))")
 
+_own_pids_cache: dict = {"ts": 0.0, "pids": None}
+_own_vram_cache: dict = {"ts": 0.0, "key": None, "mb": None}
+
+def _own_engine_pids(ttl: float = 3.0) -> set:
+    """Pids of engines this panel manages (llama.cpp incl. adopted, Avalon, Maya) plus their
+    direct children; their VRAM is reclaimable because a relaunch replaces them. Cached for a
+    few seconds: status() probes /health, and the Models tab estimates once per model."""
+    now = time.time()
+    if _own_pids_cache["pids"] is not None and now - _own_pids_cache["ts"] < ttl:
+        return set(_own_pids_cache["pids"])
+    pids: set = set()
+    for getter in (lambda: MGR.status(), lambda: SMGR.status(),
+                   lambda: globals()["MAYA"].status() if "MAYA" in globals() else {}):
+        try:
+            st = getter() or {}
+        except Exception:
+            continue
+        if st.get("running") and st.get("pid"):
+            pids.add(int(st["pid"]))
+    for pid in list(pids):
+        try:
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                pids.update(int(k) for k in (task / "children").read_text().split() if k.isdigit())
+        except OSError:
+            pass
+    _own_pids_cache.update(ts=now, pids=set(pids))
+    return pids
+
+def _own_amd_vram_mb(pids: set) -> int | None:
+    """VRAM the panel's own engines hold on amdgpu (fdinfo), cached a few seconds."""
+    key = tuple(sorted(pids))
+    now = time.time()
+    if _own_vram_cache["key"] == key and now - _own_vram_cache["ts"] < 3.0:
+        return _own_vram_cache["mb"]
+    try:
+        from thermal_guard import proc_vram_mb
+        mb = proc_vram_mb(list(pids))
+    except Exception:
+        mb = None
+    mb = None if mb is None else int(mb)
+    _own_vram_cache.update(ts=now, key=key, mb=mb)
+    return mb
+
+def _weight_split_for(model_meta: dict) -> dict | None:
+    """Expert vs hot-path byte split from the GGUF tensor table (cached by file stat).
+    None for models without a readable file, which keeps the file-size heuristics."""
+    if "weight_split" in model_meta:
+        return model_meta.get("weight_split") or None
+    paths = [sh["path"] for sh in (model_meta.get("shards") or []) if sh.get("path")]
+    if not paths and model_meta.get("path"):
+        paths = [model_meta["path"]]
+    if not paths or not all(Path(p).is_file() for p in paths):
+        return None
+    ws = gguf_tensors.weight_split(paths)
+    if not ws or (ws.get("hot_bytes", 0) + ws.get("expert_bytes", 0)) <= 0:
+        return None
+    return ws
+
 def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
                   ctk: str = "f16", ctv: str = "f16", parallel: int = 1,
                   preset: str = "auto", ncmoe: int = 0,
-                  vit: dict | None = None, srv_running: bool | None = None) -> dict:
-    """Estimate VRAM & RAM footprint in MB for loading `model_meta` with given launch settings."""
-    size_mb = (model_meta.get("size", 0) or 0) / 1048576.0
+                  vit: dict | None = None, srv_running: bool | None = None,
+                  no_kv_offload: bool = False, ubatch: int = 512,
+                  own_pids: set | None = None, reclaim_pids=()) -> dict:
+    """Estimate VRAM & RAM footprint in MB for loading `model_meta` with given launch settings.
+
+    Weights: from the GGUF tensor table when the file is readable (routed experts vs the
+    hot path, input embeddings on the host), else from file-size fractions.
+    Budget: measured per process when the GPU reports it (vram_budget), else the old
+    heuristic. own_pids' VRAM is reclaimable; reclaim_pids adds other processes the caller
+    plans to replace."""
+    MB = 1048576.0
+    size_mb = (model_meta.get("size", 0) or 0) / MB
     blocks = int(model_meta.get("blocks") or 32)
     n_kv = int(model_meta.get("n_kv") or 8)
     k_len = int(model_meta.get("k_len") or 128)
     v_len = int(model_meta.get("v_len") or 128)
+    attn_layers = int(model_meta.get("attn_layers") or 0) or blocks
     moe = bool(model_meta.get("moe"))
     if preset in ("auto", ""):
         preset = "moe-split" if moe else ("vision" if (model_meta.get("vl") and model_meta.get("mmproj")) else "dense-gpu")
 
     eff_ngl = min(blocks, max(0, int(ngl))) if blocks > 0 else 32
     layer_frac = (eff_ngl / blocks) if blocks > 0 else 1.0
+    ws = _weight_split_for(model_meta)
+    staging_mb = 0.0
+    cpu_expert_layers = 0
 
+    if ws:
+        hot_mb = ws["hot_bytes"] / MB
+        per_layer_exp = [b / MB for b in ws.get("per_layer_expert_bytes") or []]
+        if moe and per_layer_exp:
+            n_exp_layers = len(per_layer_exp)
+            if preset == "moe-split" and not (ncmoe and ncmoe > 0):
+                cpu_expert_layers = n_exp_layers          # -ot ".ffn_.*_exps.=CPU"
+            elif ncmoe and ncmoe > 0:
+                cpu_expert_layers = min(n_exp_layers, int(ncmoe))   # first N layers' experts
+            gpu_exp_mb = sum(per_layer_exp[cpu_expert_layers:])
+            if cpu_expert_layers and eff_ngl > 0:
+                # Prompt batches run the CPU experts' matmuls on the GPU (op offload), copying
+                # one layer's expert weights at a time into the compute buffer.
+                staging_mb = max(per_layer_exp[:cpu_expert_layers])
+        else:
+            gpu_exp_mb = ws.get("expert_bytes", 0) / MB
+        weights_vram_mb = (hot_mb + gpu_exp_mb) * layer_frac
+        weights_ram_mb = max(0.0, size_mb - weights_vram_mb)
     # MoE expert split or --n-cpu-moe keeps expert FFN weights (~75% of MoE file) on CPU RAM
-    if preset == "moe-split" and moe:
+    elif preset == "moe-split" and moe:
         weights_vram_mb = size_mb * 0.24 * layer_frac
         weights_ram_mb = size_mb - weights_vram_mb
     elif ncmoe and ncmoe > 0 and moe and blocks > 0:
@@ -756,7 +860,7 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     mm_mb = 0.0
     if model_meta.get("mmproj") and (preset in ("vision", "igpu-vision") or model_meta.get("vl")):
         try:
-            mm_mb = Path(model_meta["mmproj"]).stat().st_size / 1048576.0
+            mm_mb = Path(model_meta["mmproj"]).stat().st_size / MB
         except OSError:
             mm_mb = 600.0
 
@@ -764,12 +868,23 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     vb = KV_TYPE_BYTES.get((ctv or "f16").lower(), 2.0)
     # KV cache scales with total context across slots (llama.cpp -c is total context across slots unless divided,
     # but users often scale -c with parallel; we compute KV for the configured -c plus a small slot overhead).
-    kv_per_tok_bytes = blocks * n_kv * (k_len * kb + v_len * vb)
-    kv_total_mb = (kv_per_tok_bytes * max(512, int(ctx))) / 1048576.0
-    kv_vram_mb = kv_total_mb * layer_frac
-    kv_ram_mb = kv_total_mb * (1.0 - layer_frac)
+    # Only attention layers hold KV: hybrid recurrent stacks report fewer than block_count.
+    kv_per_tok_bytes = attn_layers * n_kv * (k_len * kb + v_len * vb)
+    kv_total_mb = (kv_per_tok_bytes * max(512, int(ctx))) / MB
+    if no_kv_offload:
+        kv_vram_mb, kv_ram_mb = 0.0, kv_total_mb      # --no-kv-offload: KV stays in system RAM
+    else:
+        kv_vram_mb = kv_total_mb * layer_frac
+        kv_ram_mb = kv_total_mb * (1.0 - layer_frac)
 
     compute_mb = 280.0 + (120.0 if int(ctx) >= 32768 else 0.0) + (60.0 * max(0, int(parallel) - 1))
+    if ws:
+        ub = max(32, int(ubatch or 512))
+        if ws.get("n_vocab"):
+            compute_mb += ws["n_vocab"] * ub * 4 / MB          # f32 logits for one ubatch
+        if not no_kv_offload and eff_ngl > 0:
+            compute_mb += max(512, int(ctx)) * ub * 2 / MB      # f16 KQ mask over the context
+        compute_mb += staging_mb
     total_vram_mb = round(weights_vram_mb + mm_mb + kv_vram_mb + (compute_mb if eff_ngl > 0 else 0))
     total_ram_mb = round(weights_ram_mb + kv_ram_mb + 250.0)
 
@@ -777,25 +892,37 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     if vit is None:
         vit = vitals()
     igpu = preset.startswith("igpu")
+    reserve_mb = int(CFG.get("vram_reserve_mb", 512) or 512)
+    bud = None
     if igpu:
         _, free_mib = igpu_device()
         budget_mb = free_mib or int(vit.get("mem", {}).get("total_gb", 16) * 1024 * 0.6)
         device_label = "iGPU (780M)"
     elif "gpu" in vit and vit["gpu"].get("total_mb"):
         g = vit["gpu"]
-        # If our own managed server is currently holding VRAM, count its VRAM as reclaimable on reload
-        if srv_running is None:
-            srv_running = MGR.status().get("running") or SMGR.status().get("running")
-        used_other = 0 if srv_running else min(g.get("used_mb", 0), 1024)
-        budget_mb = max(0, g["total_mb"] - used_other)
         device_label = g.get("name", "dGPU VRAM")
+        measurable = isinstance(g.get("procs"), list) or g.get("source") == "amdgpu-sysfs"
+        if measurable:
+            if own_pids is None:
+                own_pids = set() if srv_running is False else _own_engine_pids()
+            if g.get("source") == "amdgpu-sysfs":
+                g = {**g, "own_vram_mb": _own_amd_vram_mb(set(own_pids)) if own_pids else 0}
+            bud = vram_budget.compute_budget(g, own_pids, reclaim_pids, reserve_mb)
+        if bud:
+            budget_mb = bud["budget_mb"]
+        else:
+            # Nothing attributable: our own managed server's VRAM is reclaimable on reload,
+            # and anything else is assumed to be at most 1 GB.
+            if srv_running is None:
+                srv_running = MGR.status().get("running") or SMGR.status().get("running")
+            used_other = 0 if srv_running else min(g.get("used_mb", 0), 1024)
+            budget_mb = max(0, g["total_mb"] - used_other)
     else:
         budget_mb = int(vit.get("mem", {}).get("total_gb", 16) * 1024 * 0.75)
         device_label = "Unified / System RAM"
 
-    reserve_mb = int(CFG.get("vram_reserve_mb", 512) or 512)
-    usable_mb = max(512, budget_mb - reserve_mb)
-    ratio = total_vram_mb / usable_mb if usable_mb > 0 else 1.0
+    usable_mb = bud["usable_mb"] if bud else max(512, budget_mb - reserve_mb)
+    ratio = total_vram_mb / usable_mb if usable_mb > 0 else 99.0
     if ratio <= 0.85:
         status, badge = "fit", "Comfortably fits"
     elif ratio <= 1.0:
@@ -806,8 +933,14 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     return {
         "weights_vram_mb": round(weights_vram_mb + mm_mb),
         "kv_vram_mb": round(kv_vram_mb),
+        "kv_total_mb": round(kv_total_mb),
+        "kv_ram_mb": round(kv_ram_mb),
+        "kv_offloaded": not no_kv_offload,
         "compute_vram_mb": round(compute_mb if eff_ngl > 0 else 0),
         "compute_mb": round(compute_mb if eff_ngl > 0 else 0),
+        "expert_staging_mb": round(staging_mb),
+        "cpu_expert_layers": cpu_expert_layers,
+        "weights_source": "gguf tensor table" if ws else "file size",
         "total_vram_mb": total_vram_mb,
         "vram_used_mb": total_vram_mb,
         "total_ram_mb": total_ram_mb,
@@ -816,6 +949,8 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
         "usable_mb": round(usable_mb),
         "device": device_label,
         "budget_source": device_label,
+        "vram_budget": bud,
+        "budget_breakdown": bud["text"] if bud else None,
         # Same denominator as `status`/`badge` above: the reserve is what the verdict is
         # measured against, so a "Tight fit" badge can't sit next to a smaller percentage.
         "pct": min(999, round(100 * total_vram_mb / max(1, usable_mb))),
@@ -2945,10 +3080,23 @@ def _vitals_now():
     global _prev_cpu, _gpu_last
     v = {}
     try:
-        out = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu",
+        out = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu,memory.free,name",
                                        "--format=csv,noheader,nounits"], text=True, timeout=2)
-        mu, mt, util, temp = [x.strip() for x in out.splitlines()[0].split(",")]
-        v["gpu"] = {"used_mb": int(mu), "total_mb": int(mt), "util": int(util), "temp": int(temp)}
+        mu, mt, util, temp, mf, *name = [x.strip() for x in out.splitlines()[0].split(",")]
+        v["gpu"] = {"used_mb": int(mu), "total_mb": int(mt), "util": int(util), "temp": int(temp),
+                    "source": "nvidia-smi"}
+        try:
+            # memory.free excludes what the driver reserves, which memory.used does not count.
+            v["gpu"]["free_mb"] = int(mf)
+        except ValueError:
+            v["gpu"]["free_mb"] = max(0, int(mt) - int(mu))
+        if name and name[0]:
+            v["gpu"]["name"] = ", ".join(name)
+        # Per-process usage, so the fit estimator can tell the panel's own engine from
+        # everything else holding VRAM (cached separately for a few seconds).
+        procs = vram_budget.probe_compute_apps()
+        if procs is not None:
+            v["gpu"]["procs"] = procs
     except Exception:
         pass
     if "gpu" not in v:
@@ -2956,6 +3104,7 @@ def _vitals_now():
         for hp in _discrete_gpu_candidates():
             try:
                 v["gpu"] = _read_amdgpu(hp)
+                v["gpu"]["source"] = "amdgpu-sysfs"
                 _gpu_last = {"g": v["gpu"], "ts": time.time()}
                 break
             except Exception as e:
@@ -3841,6 +3990,9 @@ def api_models():
     # nvidia-smi and probe both servers once per model.
     host_vit = vitals()
     srv_running = bool(MGR.status().get("running") or SMGR.status().get("running"))
+    _g = host_vit.get("gpu") or {}
+    own_pids = (_own_engine_pids() if srv_running else set()) \
+        if (isinstance(_g.get("procs"), list) or _g.get("source") == "amdgpu-sysfs") else None
     # Compute latest benchmark per model path
     best_bench = {}
     for b in benches:
@@ -3865,7 +4017,9 @@ def api_models():
             parallel=int(saved.get("parallel") or 1),
             preset=saved.get("preset") or "auto",
             ncmoe=int(saved.get("ncmoe") or 0),
-            vit=host_vit, srv_running=srv_running,
+            no_kv_offload=bool((saved.get("knobs") or {}).get("no_kv_offload")),
+            ubatch=int(saved.get("ubatch") or 512),
+            vit=host_vit, srv_running=srv_running, own_pids=own_pids,
         )
     data["caps"] = bin_caps(CFG.get("server_binary", BIN))
     data["default_ctx"] = int(CFG.get("ctx", 8192) or 8192)
@@ -3925,6 +4079,8 @@ def api_model_fit(b: FitQueryBody):
     fit = estimate_vram(
         meta, ctx=b.ctx, ngl=b.ngl, ctk=b.ctk, ctv=b.ctv,
         parallel=b.parallel, preset=b.preset, ncmoe=b.ncmoe,
+        no_kv_offload=bool((b.knobs or {}).get("no_kv_offload")),
+        ubatch=int(b.ubatch or 512),
     )
     try:
         args, resolved_preset, eff_ctx = MGR.build_args(
@@ -5821,6 +5977,8 @@ class SettingsBody(BaseModel):
     agent_llm_model: str | None = None
     agent_llm_headers: str | None = None
     agent_llm_fallback_local: bool | None = None
+    agent_llm_local_min_params_b: float | None = None
+    agent_llm_local_min_file_gb: float | None = None
 
 @app.get("/api/settings")
 def api_settings_get():
@@ -5877,6 +6035,8 @@ def api_settings_get():
         "agent_llm_key_set": bool(akey),
         "agent_llm_key_masked": akey_masked,
         "agent_llm_fallback_local": bool(CFG.get("agent_llm_fallback_local", True)),
+        "agent_llm_local_min_params_b": CFG.get("agent_llm_local_min_params_b", 7),
+        "agent_llm_local_min_file_gb": CFG.get("agent_llm_local_min_file_gb", 4),
     }
 
 @app.post("/api/settings")
@@ -5933,6 +6093,10 @@ def api_settings_set(b: SettingsBody):
             CFG["agent_llm_key"] = val
     if b.agent_llm_fallback_local is not None:
         CFG["agent_llm_fallback_local"] = bool(b.agent_llm_fallback_local)
+    if b.agent_llm_local_min_params_b is not None:
+        CFG["agent_llm_local_min_params_b"] = max(0.0, min(2000.0, float(b.agent_llm_local_min_params_b)))
+    if b.agent_llm_local_min_file_gb is not None:
+        CFG["agent_llm_local_min_file_gb"] = max(0.0, min(2000.0, float(b.agent_llm_local_min_file_gb)))
     _save_config_secure()
     return api_settings_get()
 
@@ -6820,7 +6984,8 @@ def _router_estimate(m: dict, prof: dict, vit: dict, srv_running: bool) -> dict:
         ngl=99 if prof.get("ngl") is None else int(prof["ngl"]),
         ctk=prof.get("ctk") or "f16", ctv=prof.get("ctv") or "f16",
         parallel=int(prof.get("parallel") or 1), preset=prof.get("preset") or "auto",
-        ncmoe=int(prof.get("ncmoe") or 0), vit=vit, srv_running=srv_running)
+        ncmoe=int(prof.get("ncmoe") or 0), vit=vit, srv_running=srv_running,
+        no_kv_offload=bool((prof.get("knobs") or {}).get("no_kv_offload")))
 
 def _router_bind():
     # Lambdas resolve panel globals at call time, so tests can monkeypatch them.
