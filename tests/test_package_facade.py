@@ -17,6 +17,11 @@ import panel  # noqa: E402
 PKG_DIR = REPO / "inference_console"
 
 
+def _mod(name):
+    """This panel's own module (a later re-import of panel puts new ones in sys.modules)."""
+    return next(m for m in panel._PKG_MODULES if m.__name__ == "inference_console." + name)
+
+
 def _skip(mod, name):
     return (name.startswith("__") or name == "_LATE" or name == "router" or name.endswith("_router")
             or name in panel._LIVE)
@@ -44,8 +49,8 @@ def test_forward_references_are_bound():
 
 
 def test_patching_panel_reaches_every_module_and_undoes(monkeypatch):
-    lib = sys.modules["inference_console.library"]
-    models = sys.modules["inference_console.routes.models"]
+    lib = _mod("library")
+    models = _mod("routes.models")
     real = panel.scan_models
     assert lib.scan_models is real and models.scan_models is real
 
@@ -70,7 +75,7 @@ def test_live_globals_cover_every_global_statement():
 
 
 def test_live_global_reads_and_writes_go_to_the_owner():
-    hw = sys.modules["inference_console.hardware"]
+    hw = _mod("hardware")
     old = hw._prev_cpu
     try:
         panel._prev_cpu = ("sentinel",)

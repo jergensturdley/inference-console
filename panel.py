@@ -70,7 +70,8 @@ def _load(name: str):
 
 
 def _live_owner(name: str):
-    return sys.modules[f"{_PKG}.{_LIVE[name]}"]
+    # this panel's own module, not sys.modules: a later re-import replaces those
+    return next(m for m in _PKG_MODULES if m.__name__ == f"{_PKG}.{_LIVE[name]}")
 
 
 def __getattr__(name):
