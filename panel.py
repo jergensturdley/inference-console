@@ -8,6 +8,7 @@ import json, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, t
 from collections import deque
 from pathlib import Path
 
+import tempfile
 import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Request
@@ -3811,10 +3812,11 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
                 "stdout": "", "stderr": "", "error": "strata CLI not found",
                 "install_cmd": STRATA_INSTALL_CMD}
     try:
-        p = subprocess.run([b] + args, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([b] + args, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, timeout=timeout)
+        rc, out_raw, err_raw = p.returncode, _read_back(fo, p.stdout), _read_back(fe, p.stderr)
     except subprocess.TimeoutExpired as e:
-        raw_out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        raw_err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        raw_out = _read_back(fo, e.stdout)
+        raw_err = _read_back(fe, e.stderr)
         out_s = raw_out.strip()
         err_s = raw_err.strip()
         tail_src = err_s or out_s
@@ -3830,8 +3832,11 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
     except OSError as e:
         return {"ok": False, "rc": None, "installed": True, "json": None, "stdout": "",
                 "stderr": "", "error": f"could not run strata: {e}"}
-    out = (p.stdout or "").strip()
-    err = (p.stderr or "").strip()
+    finally:
+        fo.close()
+        fe.close()
+    out = out_raw.strip()
+    err = err_raw.strip()
     parsed = None
     # Strata can append a human-readable summary line after the JSON payload, which
     # breaks json.loads on the whole stdout. Decode the first JSON value instead;
@@ -3846,7 +3851,7 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
             if isinstance(val, (dict, list)):
                 parsed = val
                 break
-    return {"ok": p.returncode == 0, "rc": p.returncode, "installed": True,
+    return {"ok": rc == 0, "rc": rc, "installed": True,
             "json": parsed if isinstance(parsed, (dict, list)) else None,
             "stdout": out[:6000], "stderr": err[:2000], "error": None}
 
@@ -4219,6 +4224,18 @@ def api_maya_switch(b: MayaStartBody):
 @app.post("/api/maya/stop")
 def api_maya_stop():
     return MAYA.stop()
+    # Output goes to temp files, not pipes: a server that `strata launch` leaves running
+    # inherits stdout/stderr, and with pipes run() would wait on it until the timeout.
+    fo, fe = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    def _read_back(f, extra=None) -> str:
+        try:
+            f.seek(0)
+            data = f.read()
+        except (OSError, ValueError):
+            data = b""
+        if not data and extra:
+            data = extra if isinstance(extra, bytes) else str(extra).encode()
+        return data.decode("utf-8", errors="replace")
 
 @app.get("/api/maya/log")
 def api_maya_log():
