@@ -52,6 +52,7 @@
       <button data-t="maya"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L4 7v10l8 5 8-5V7l-8-5z"/><circle cx="12" cy="12" r="3"/></svg><span class="nl">Maya</span><span class="ndot" id="nd-maya" title="Maya status"></span></button>
       <button data-t="requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h11M4 12h16M4 18h9"/><path d="M17 3l3 3-3 3"/><path d="M17 15l3 3-3 3"/></svg><span class="nl">Requests</span><span class="ndot" id="nd-requests" title="Stable /v1 proxy status"></span></button>
       <button data-t="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg><span class="nl">Remote</span><span class="ndot" id="nd-remote" title="Remote hosts status"></span></button>
+      <button data-t="images"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg><span class="nl">Images</span><span class="ndot" id="nd-images" title="ComfyUI status"></span></button>
     </div>
     <div class="nav-grp">
       <div class="nav-lbl">System</div>
@@ -1177,6 +1178,75 @@
   </dialog>
 </section>
 <!-- ==================== end feature:remote ==================== -->
+<!-- ==================== feature:images ==================== -->
+<section id="t-images" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Image generation</h2>
+      <div class="meta">
+        <select id="ig-host" aria-label="ComfyUI server" class="hide"></select>
+        <span class="tag mut" id="ig-state"></span>
+        <a class="btn sm hide" id="ig-open" target="_blank" rel="noopener" title="Open this ComfyUI server's own editor in a new tab">Open in ComfyUI ↗</a>
+        <button class="btn sm hide" id="ig-free" title="Unload ComfyUI's models and free its VRAM (POST /free)">Free VRAM</button>
+        <button class="btn sm hide" id="ig-edit">Edit server</button>
+        <button class="btn sm primary" id="ig-add">+ Add ComfyUI</button>
+      </div></div>
+    <p class="hint" id="ig-empty" style="margin:0">Runs workflows on a <a href="https://github.com/comfyanonymous/ComfyUI" target="_blank" rel="noopener">ComfyUI</a> server (this machine or another one on the LAN/tailnet).
+      Build workflows in ComfyUI, then pick them here: the panel turns each one into a plain form (prompt, seed, size, steps, models) and runs it. Add a server to start.</p>
+    <div class="kvs hide" id="ig-info"></div>
+  </div>
+
+  <div class="ig-work hide" id="ig-work">
+    <div class="card ig-formcard" style="margin:0">
+      <div class="hd"><h2>Workflow</h2>
+        <div class="meta">
+          <button class="btn xs" id="ig-wfref" title="Reload the workflow list and node info from ComfyUI">Reload</button>
+          <label class="btn xs" for="ig-import" title="Import a ComfyUI workflow file (normal save or Export (API))">Import…</label>
+          <input type="file" id="ig-import" accept=".json,application/json" class="hide">
+          <button class="btn xs danger hide" id="ig-wfdel" title="Delete this imported workflow from the panel">Delete</button>
+        </div></div>
+      <div class="field"><label for="ig-wf">Workflow</label><select id="ig-wf"></select>
+        <span class="hint" id="ig-wfhint">Workflows saved in ComfyUI appear automatically. Edit them there with <b>Open in ComfyUI</b>.</span></div>
+      <div id="ig-form" style="margin-top:12px"></div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:14px">
+        <button class="btn primary" id="ig-go" disabled>Generate</button>
+        <div class="field" style="flex-direction:row;align-items:center;gap:6px"><label for="ig-runs" style="margin:0">Runs</label><input id="ig-runs" type="number" min="1" max="8" value="1" style="width:4.5rem"></div>
+        <label class="switch"><input type="checkbox" id="ig-rand" checked><span class="track"></span><span class="hint">New seed every run</span></label>
+        <button class="btn danger hide" id="ig-cancel">Cancel</button>
+        <span class="hint" id="ig-status" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+    <div class="card ig-rescard" style="margin:0">
+      <div class="hd"><h2>Results</h2>
+        <div class="meta"><button class="btn xs" id="ig-histref" title="Recent outputs from the server's history, including runs started in ComfyUI">Recent on server</button></div></div>
+      <div id="ig-results" class="ig-gal"><p class="hint">Generated images show up here.</p></div>
+    </div>
+  </div>
+
+  <dialog id="igdlg" closedby="closerequest" style="max-width:min(520px,95vw)">
+    <div class="dlg-hd">
+      <h2 id="ig-dlgtitle">Add ComfyUI server</h2>
+      <button class="icon" data-close="igdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+    <form id="ig-hform">
+      <div class="dlg-bd">
+        <div class="form-grid">
+          <div class="field"><label for="ig-name">Name</label><input id="ig-name" type="text" maxlength="64" placeholder="e.g. omarchy"></div>
+          <div class="field"><label for="ig-url">Base URL</label><input id="ig-url" type="text" required placeholder="e.g. http://192.168.1.50:8188"></div>
+          <div class="field" style="grid-column:1 / -1"><label class="switch"><input type="checkbox" id="ig-enabled" checked><span class="track"></span><span class="hint">Enabled</span></label></div>
+        </div>
+        <p class="hint">ComfyUI must listen on an address the panel can reach (<code>--listen 0.0.0.0</code> for another machine). The panel only talks to its HTTP API; nothing on the server is changed.</p>
+        <div id="ig-testres" class="hint" style="margin-top:10px"></div>
+      </div>
+      <div class="dlg-ft">
+        <button type="button" class="btn danger hide" id="ig-hdel">Remove</button>
+        <button type="button" class="btn" id="ig-test">Test connection</button>
+        <button type="button" class="btn" data-close="igdlg">Cancel</button>
+        <button type="submit" class="btn primary" id="ig-hsave">Save</button>
+      </div>
+    </form>
+  </dialog>
+</section>
+<!-- ==================== end feature:images ==================== -->
 </main>
 
 <!-- ==================== AGENT CHAT SIDEBAR ==================== -->

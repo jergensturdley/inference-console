@@ -173,6 +173,12 @@ try:   # F2 proxy (sibling branch): feed it healthy remote hosts once both are m
     proxy.register_backend_provider(remote_engines.backend_provider)
 except (ImportError, AttributeError):
     pass
+# ---------------------------------------------------------------- image generation (ComfyUI)
+import image_gen  # noqa: E402
+image_gen.setup(get_cfg=lambda: CFG, save_cfg=lambda: _save_config_secure(),
+                data_dir=APP_DIR, atomic_write=lambda p, d: _atomic_write(p, d))
+app.include_router(image_gen.router)
+
 _routes_eval = _load("routes.eval")
 _routes_eval.router.register(app)
 _routes_agent.router.register(app)
