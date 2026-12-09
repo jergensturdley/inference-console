@@ -240,13 +240,30 @@ def default_argv(path: str, prof: dict, caps: dict) -> list:
     return a
 
 
+def _section_pairs(path: str, argv: list) -> list:
+    """Key/value pairs for one model, from launch_knobs.preset_section (the same encoder the
+    launch-dialog INI export uses) so the router file and the exporter can't drift apart.
+    Falls back to argv_to_pairs when launch_knobs isn't importable."""
+    try:
+        import launch_knobs
+        text = launch_knobs.preset_section(path, list(argv))
+    except Exception:
+        return argv_to_pairs(argv)
+    pairs = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith((";", "#", "[")) or "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        pairs.append((k, v))
+    return pairs
+
+
 def build_preset_ini(models: list, profiles: dict, caps: dict, argv_fn=None,
                      startup=(), stop_timeout: int = 10) -> str:
     """--models-preset INI for the library: one section per model, its flags taken from the
-    per-model launch profile through the same arg builder as single-model launches.
-
-    TODO(F1): if launch_knobs.preset_section exists after the merge, build each section
-    with it so the router and the F1 exporter can't drift apart.
+    per-model launch profile through the same arg builder as single-model launches, encoded
+    by launch_knobs.preset_section.
     """
     ids = model_ids(models)
     start = set(startup or ())
@@ -267,7 +284,7 @@ def build_preset_ini(models: list, profiles: dict, caps: dict, argv_fn=None,
         if argv is None:
             out += [f"; skipped {path}: {note}", ""]
             continue
-        pairs = [(k, v) for k, v in argv_to_pairs(argv) if k not in ROUTER_OWNED and k != "model"]
+        pairs = [(k, v) for k, v in _section_pairs(path, argv) if k not in ROUTER_OWNED and k != "model"]
         out.append(f"[{ids[path]}]")
         if note:
             out.append(f"; saved profile rejected ({note}); using defaults")
@@ -485,7 +502,10 @@ def model_for(port, requested: str | None = None) -> str | None:
     Order: the requested id, the panel's selected model, the first loaded one, the first
     listed one (the router autoloads it)."""
     rp = router_port()
-    if not rp or int(port) != rp:
+    try:
+        if not rp or int(port) != rp:
+            return None
+    except (TypeError, ValueError):   # a remote engine target is a URL, never the local router
         return None
     ms = list_models(rp)
     ids = [m["id"] for m in ms]

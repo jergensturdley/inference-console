@@ -620,6 +620,6 @@ def test_digit_mapping_with_eleven_tabs():
     prog = tabs + key + "console.log(JSON.stringify(TABS.map((t,i)=>[t,tabKey(i)])))"
     out = json.loads(subprocess.run(["node", "-e", prog], capture_output=True, text=True, check=True).stdout)
     keys = dict(out)
-    assert keys["models"] == "1" and keys["requests"] == "8" and keys["vitals"] == "9"
-    assert keys["settings"] == "0" and keys["hf"] == ""
+    assert keys["models"] == "1" and keys["requests"] == "8" and keys["remote"] == "9"
+    assert keys["settings"] == "0" and keys["vitals"] == "" and keys["hf"] == ""
     assert len({v for v in keys.values() if v}) == 10

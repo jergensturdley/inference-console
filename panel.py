@@ -13,6 +13,7 @@ import tempfile
 
 import httpx
 import yaml
+import remote_engines
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
@@ -459,6 +460,7 @@ def bin_caps(binary: str) -> dict:
         "tbatch": "--threads-batch" in help_txt,
         "keep": bool(re.search(r"--keep\s", help_txt)),
         "jinja": "--jinja" in help_txt,
+        "rpc": _flag_live("--rpc"),
     }
     if not help_txt:   # unknown build: assume a modern llama.cpp
         caps.update(fa_value=True, ncmoe=True, metrics=True, ctk=True, mlock=True, no_mmap=True,
@@ -1310,7 +1312,7 @@ class ServerManager:
                    draft: str = "", draft_max: int = 16, draft_min: int = 0,
                    ot: str = "", tensor_split: str = "", tbatch: int | None = None,
                    keep: int | None = None, jinja: str = "on",
-                   port: int | None = None, host: str | None = None, knobs: dict | None = None):
+                   port: int | None = None, host: str | None = None, knobs: dict | None = None, rpc: str = ""):
         mp = Path(model)
         meta = next((m for m in scan_models()["models"] if m["path"] == model), None)
         igpu = preset.startswith("igpu")
@@ -1418,6 +1420,7 @@ class ServerManager:
                                         launch_knobs.knob_caps(binary, caps))
         if extra_args:
             args += extra_args.split()
+        args += remote_engines.rpc_args(rpc, caps)   # EXPERIMENTAL ggml rpc offload (F4)
         if port is not None:
             args += ["--port", str(port)]
         return args, preset, eff_ctx
@@ -1427,7 +1430,7 @@ class ServerManager:
               fa="auto", ctk="", ctv="", parallel=None, batch=None, ubatch=None,
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
               ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True,
-              knobs=None, router=False):
+              knobs=None, router=False, rpc=""):
         if router:   # F3: llama-server --models-preset instead of -m
             return self._start_router(model, save_profile, dict(
                 preset=preset, extra_args=extra_args, ctx=ctx, ngl=ngl, threads=threads, fa=fa,
@@ -1459,7 +1462,7 @@ class ServerManager:
             fa=fa, ctk=ctk, ctv=ctv, parallel=parallel, batch=batch, ubatch=ubatch,
             ncmoe=ncmoe, mlock=mlock, no_mmap=no_mmap, draft=draft, draft_max=draft_max,
             draft_min=draft_min, ot=ot, tensor_split=tensor_split, tbatch=tbatch, keep=keep,
-            jinja=jinja, port=port, knobs=knobs,
+            jinja=jinja, port=port, knobs=knobs, rpc=rpc,
         )
         if save_profile:
             profs = _read_json(LAUNCH_PROFILES_PATH, {})
@@ -4088,7 +4091,7 @@ def _bench_request(port, headers, prompt_txt, max_toks, *, no_cache: bool, model
     usage = {}
     timings = {}
     with httpx.stream(
-        "POST", f"http://127.0.0.1:{port}/v1/chat/completions",
+        "POST", f"{remote_engines.target_base(port)}/v1/chat/completions",
         headers=headers, json=payload,
         timeout=httpx.Timeout(15.0, read=120.0),
     ) as r:
@@ -5159,8 +5162,11 @@ def _current_llm(prefer: str | None = None):
             int(my.get("ctx") or 131072), MAYA.active_api_key(), "maya"
     return None
 
-def _chat_target():
-    """(port, api_key) for whichever server can answer chat completions right now, else None."""
+def _chat_target(target: str = ""):
+    """(port, api_key) for whichever server can answer chat completions right now, else None.
+    An explicit remote target ('remote:<id>') returns (base_url, api_key) instead."""
+    if target:
+        return remote_engines.chat_target(target)
     m = MGR.status()
     if m.get("running") and m.get("ready") and m["port"] != AVALON_PORT:
         return m["port"], ""
@@ -5744,6 +5750,7 @@ class StartBody(BaseModel):
     jinja: str = "on"
     save_profile: bool = True
     knobs: dict = {}
+    rpc: bool = False          # EXPERIMENTAL: add --rpc <remote rpc_endpoints> (F4)
 
 @app.post("/api/server/start")
 def api_start(b: StartBody):
@@ -5756,6 +5763,7 @@ def api_start(b: StartBody):
         ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
         jinja=b.jinja, save_profile=b.save_profile, knobs=b.knobs,
         router=router_mode.enabled(),
+        rpc=remote_engines.rpc_endpoints() if b.rpc else "",
     )
 
 @app.post("/api/server/stop")
@@ -6246,10 +6254,33 @@ import proxy as _proxy                                # noqa: E402  (needs _chat
 PROXY = _proxy.PROXY.configure(
     get_cfg=lambda: CFG, save_cfg=_save_config_secure, atomic_write=_atomic_write,
     data_dir=APP_DIR, panel=sys.modules[__name__],
-    bind_host=lambda: CFG.get("bind_host", "0.0.0.0"), panel_port=PORT)
+    bind_host=lambda: "127.0.0.1", panel_port=PORT)   # loopback unless the user sets proxy.bind
 app.include_router(_proxy.router)
 app.router.on_startup.append(PROXY.startup)           # background thread: a taken port never blocks boot
 app.router.on_shutdown.append(PROXY.shutdown)
+
+# ---------------------------------------------------------------- remote engines (F4)
+def _record_remote_bench(entry):
+    benches = _read_json(BENCHMARKS_PATH, [])
+    benches.insert(0, entry)
+    _write_json(BENCHMARKS_PATH, benches[:100])
+
+remote_engines.setup(
+    get_cfg=lambda: CFG, save_cfg=lambda: _save_config_secure(),
+    bench_request=lambda *a, **k: _bench_request(*a, **k),
+    bench_prompts=lambda: BENCH_PROMPTS,
+    bench_long_prompt=lambda n: _bench_long_prompt(n),
+    record_bench=_record_remote_bench,
+    bin_caps=lambda: bin_caps(CFG.get("server_binary", BIN)),
+)
+app.include_router(remote_engines.router)
+app.router.on_startup.append(remote_engines.start_poller)   # not at import: tests stay offline
+app.router.on_shutdown.append(remote_engines.stop_poller)
+try:   # F2 proxy (sibling branch): feed it healthy remote hosts once both are merged
+    import proxy
+    proxy.register_backend_provider(remote_engines.backend_provider)
+except (ImportError, AttributeError):
+    pass
 
 # ---------------------------------------------------------------- private coding eval
 from eval_bench import EvalBench, EvalError      # noqa: E402  (needs _chat_target defined)
@@ -6701,7 +6732,8 @@ def api_agent_provider_test():
 @app.post("/api/chat")
 async def api_chat(req: Request):
     # _chat_target() probes engines over HTTP and may fork the strata CLI: keep it off the loop.
-    tgt = await run_in_threadpool(_chat_target)
+    target = (req.query_params.get("target") or "") if req is not None else ""   # F4: remote:<id>
+    tgt = await run_in_threadpool(_chat_target, target) if target else await run_in_threadpool(_chat_target)
     if not tgt:
         raise HTTPException(409, "no model ready — load one in the Models, Strata, Avalon, or Maya tab")
     MGR.touch()
@@ -6713,7 +6745,7 @@ async def api_chat(req: Request):
     rmodel = await run_in_threadpool(router_mode.model_for, port, body.get("model"))
     if rmodel:   # router mode: the body's model must be a router-known id
         body["model"] = rmodel
-    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    url = f"{remote_engines.target_base(port)}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     client = httpx.AsyncClient(timeout=None)
     async def gen():
@@ -7894,6 +7926,7 @@ kbd {
       <button data-t="avalon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg><span class="nl">Avalon</span><span class="ndot" id="nd-avalon" title="Avalon status"></span></button>
       <button data-t="maya"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L4 7v10l8 5 8-5V7l-8-5z"/><circle cx="12" cy="12" r="3"/></svg><span class="nl">Maya</span><span class="ndot" id="nd-maya" title="Maya status"></span></button>
       <button data-t="requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h11M4 12h16M4 18h9"/><path d="M17 3l3 3-3 3"/><path d="M17 15l3 3-3 3"/></svg><span class="nl">Requests</span><span class="ndot" id="nd-requests" title="Stable /v1 proxy status"></span></button>
+      <button data-t="remote"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg><span class="nl">Remote</span><span class="ndot" id="nd-remote" title="Remote hosts status"></span></button>
     </div>
     <div class="nav-grp">
       <div class="nav-lbl">System</div>
@@ -8712,6 +8745,7 @@ kbd {
         <h2 id="chattitle">Conversation</h2>
         <div class="meta">
           <span class="tag" id="chatmodel">no model</span>
+          <select id="chatremote" class="hide" aria-label="Chat target" title="Chat with the local engine or a remote host" style="max-width:180px"></select>
           <button class="btn xs" id="sysbtn" title="System prompt &amp; sampling parameters">Prompt &amp; Sampling</button>
           <button class="btn xs" id="chatexportmd" title="Export chat as Markdown">Export MD</button>
           <button class="btn xs" id="chatexportjson" title="Export chat as JSON">JSON</button>
@@ -8966,6 +9000,58 @@ kbd {
 </section>
 <!-- ==================== end feature:proxy ==================== -->
 
+<!-- ==================== feature:remote ==================== -->
+<section id="t-remote" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Remote engines</h2>
+      <div class="meta"><span class="hint" id="rm-sum"></span><button class="btn sm primary" id="rm-add">+ Add host</button></div></div>
+    <p class="hint" style="margin:0 0 12px">llama-server instances on other machines (for example over the tailnet). Polled every few seconds:
+      <code>/health</code>, <code>/props</code>, <code>/slots</code>, <code>/metrics</code> (needs <code>--metrics</code> on the remote) and <code>/v1/models</code>.
+      Healthy hosts can be chatted with, benchmarked, and are offered to the <code>/v1</code> proxy.</p>
+    <div id="rm-list" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem"></div>
+  </div>
+  <div class="card hide" id="rm-logcard">
+    <div class="hd"><h2 id="rm-logtitle">Remote log</h2>
+      <div class="meta"><button class="btn sm" id="rm-logref">Refresh</button><button class="btn sm" id="rm-logclose">Close</button></div></div>
+    <pre class="log" id="rm-log" style="max-height:340px"></pre>
+  </div>
+  <dialog id="rmdlg" closedby="closerequest" style="max-width:min(580px,95vw)">
+    <div class="dlg-hd">
+      <h2 id="rm-dlgtitle">Add remote host</h2>
+      <button class="icon" data-close="rmdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+    <form id="rm-form">
+      <div class="dlg-bd">
+        <div class="form-grid">
+          <div class="field"><label for="rm-name">Name</label><input id="rm-name" type="text" maxlength="64" placeholder="Acer laptop"></div>
+          <div class="field"><label for="rm-url">Base URL</label><input id="rm-url" type="url" required placeholder="http://100.110.19.28:8080"></div>
+          <div class="field"><label for="rm-key">API key (optional)</label><input id="rm-key" type="password" autocomplete="off" placeholder="--api-key of the remote server"></div>
+          <div class="field"><label for="rm-prio">Proxy priority</label><input id="rm-prio" type="number" step="1" value="0"></div>
+          <div class="field" style="grid-column:1 / -1"><label class="switch"><input type="checkbox" id="rm-enabled" checked><span class="track"></span><span class="hint">Enabled (polled, offered to chat and the proxy)</span></label></div>
+        </div>
+        <details style="margin-top:10px"><summary>SSH control (optional)</summary>
+          <p class="hint">Runs <code>ssh -o BatchMode=yes user@host systemctl --user start|stop|restart &lt;unit&gt;</code> and <code>journalctl --user -u &lt;unit&gt;</code>. Needs key-based ssh from the panel host; nothing is installed remotely.</p>
+          <div class="form-grid">
+            <div class="field"><label for="rm-sshhost">SSH host</label><input id="rm-sshhost" type="text" placeholder="100.110.19.28"></div>
+            <div class="field"><label for="rm-sshuser">SSH user</label><input id="rm-sshuser" type="text" placeholder="me"></div>
+            <div class="field"><label for="rm-sshunit">systemd --user unit</label><input id="rm-sshunit" type="text" placeholder="llama-server.service"></div>
+          </div>
+        </details>
+        <details style="margin-top:10px"><summary>RPC offload endpoint (experimental)</summary>
+          <p class="hint">A ggml <code>rpc-server</code> on this host (<code>host:port</code>). When set, the llama.cpp launch dialog offers <code>--rpc</code>. Usually slower than local over a LAN; off unless you tick it at launch.</p>
+          <div class="field"><label for="rm-rpc">rpc_endpoint</label><input id="rm-rpc" type="text" placeholder="100.110.19.28:50052"></div>
+        </details>
+        <div id="rm-testres" class="hint" style="margin-top:10px"></div>
+      </div>
+      <div class="dlg-ft">
+        <button type="button" class="btn" id="rm-test">Test connection</button>
+        <button type="button" class="btn" data-close="rmdlg">Cancel</button>
+        <button type="submit" class="btn primary" id="rm-save">Save</button>
+      </div>
+    </form>
+  </dialog>
+</section>
+<!-- ==================== end feature:remote ==================== -->
 </main>
 
 <!-- ==================== AGENT CHAT SIDEBAR ==================== -->
@@ -9167,6 +9253,9 @@ kbd {
           <label class="switch"><input type="checkbox" id="ld-mlock"><span class="track"></span><span class="hint">mlock</span></label>
           <label class="switch"><input type="checkbox" id="ld-nommap"><span class="track"></span><span class="hint">no-mmap</span></label>
         </div>
+      </div>
+      <div class="field hide" id="ld-rpc-field" style="grid-column:1 / -1">
+        <label class="switch"><input type="checkbox" id="ld-rpc"><span class="track"></span><span class="hint"><b>Experimental:</b> offload layers to remote ggml rpc-server(s) <code id="ld-rpc-eps"></code> via <code>--rpc</code>. Usually slower than local over a LAN.</span></label>
       </div>
       <div class="field" style="grid-column:1 / -1">
         <label>Extra CLI flags (appended to llama-server command)</label>
@@ -9532,7 +9621,7 @@ $('#logout').addEventListener('click',async()=>{
 
 /* ============================== tabs & workbench rail ============================== */
 // Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
-const TABS=['models','agent','chat','server','strata','avalon','maya','requests','vitals','hf','settings'];
+const TABS=['models','agent','chat','server','strata','avalon','maya','requests','remote','vitals','hf','settings'];
 // 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
 const tabKey=i=>TABS[i]==='settings'?'0':i<9?String(i+1):'';
 const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
@@ -9749,6 +9838,7 @@ function getLaunchForm(){
     keep:Number($('#ld-keep').value)||null,
     jinja:$('#ld-jinja').value,
     extra_args:$('#ld-extra').value.trim(),
+    rpc:!$('#ld-rpc-field').classList.contains('hide')&&$('#ld-rpc').checked,
     save_profile:true
   };
 }
@@ -10030,6 +10120,7 @@ $('#srvhostnote').addEventListener('click',e=>{
 /* ============================== server status, telemetry & bench ============================== */
 let lastRunModel=null,wasLoading=false,TELE=null;
 function chatTarget(){
+  if(window.RC_TARGET)return window.RC_TARGET;   // F4: a remote host picked in the Chat/Remote tab
   const ap=(AV&&AV.port)||8086;
   if(ACTIVE&&ACTIVE.ready&&ACTIVE.port!==ap)return{alias:ACTIVE.alias,port:ACTIVE.port,src:'panel'};
   if(AV&&AV.running&&AV.state==='ready')return{alias:AV.model||'qwen3.8-flash-next',port:ap,src:'avalon'};
@@ -10698,7 +10789,7 @@ async function send(){
   const mx=Number($('#sp-max').value)||0;
   if(mx>0)payload.max_tokens=mx;
   try{
-    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},signal:AC.signal,
+    const r=await fetch('/api/chat'+(ct.target?'?target='+encodeURIComponent(ct.target):''),{method:'POST',headers:{'Content-Type':'application/json','X-IC':'1'},signal:AC.signal,
       body:JSON.stringify(payload)});
     if(r.status===401){authRedirect();throw new Error('session expired, signing in again')}
     if(!r.ok){hadErr=true;const d=await errText(r);ans.innerHTML='<span style="color:var(--err)">'+esc(/no model/i.test(d)?'No model running. Load one first.':'error: '+d)+'</span>'}
@@ -13432,6 +13523,171 @@ function rqInit(){
 }
 /* ==== end feature:proxy ==== */
 
+/* ==== feature:remote ==== */
+TAB_TITLES.remote='Remote Engines';
+let RM={hosts:[]},RM_AT=0,RM_EDIT=null,RM_LOGID=null;
+const RM_TONE={up:'ok',loading:'warn',degraded:'warn',down:'err',unknown:'mut',disabled:'mut'};
+const rmV=(v,suf)=>(v==null||v==='')?'—':esc(String(v))+(suf||'');
+const rmHost=id=>(RM.hosts||[]).find(h=>h.id===id);
+async function loadRemote(){
+  RM_AT=Date.now();   // also on failure, so the 1 s ticker does not hammer a failing endpoint
+  try{RM=await api('/api/remote')}
+  catch(e){$('#rm-list').innerHTML='<p class="hint">Could not load remote hosts: '+esc(e.message)+'</p>';return}
+  renderRemote();rmChatSync();
+}
+function rmCard(h){
+  const s=h.status||{},st=s.state||'unknown';
+  const hist=(s.history||[]).slice(-40),live=s.live_tok_s;
+  const kv=[['model',s.model],['ctx',s.ctx],['build',s.build],['slots',s.total_slots!=null?(s.slots_busy||0)+'/'+s.total_slots+' busy':null],
+    ['queue',s.requests_processing!=null?s.requests_processing+' running · '+s.requests_deferred+' deferred':null],['latency',s.latency_ms!=null?s.latency_ms+' ms':null]];
+  const ssh=h.ssh&&h.ssh.unit;
+  return '<div class="card sub" style="margin:0" data-rmid="'+esc(h.id)+'">'
+    +'<div class="hd" style="margin-bottom:6px"><h2>'+esc(h.name)+'</h2><span class="tag '+(RM_TONE[st]||'mut')+'">'+esc(st)+(s.fails&&st!=='down'?' · '+s.fails+' fail':'')+'</span></div>'
+    +'<div class="hint mono" style="margin-bottom:6px;word-break:break-all">'+esc(h.base_url)+(h.has_api_key?' · key '+esc(h.api_key):'')+'</div>'
+    +'<div class="stat"><span>'+(live!=null?esc(live):'—')+'</span> <small>tok/s live</small>'
+    +(s.avg_tok_s!=null?' <small class="hint">· avg '+esc(s.avg_tok_s)+'</small>':'')+'</div>'
+    +(s.metrics_enabled===false?'<p class="hint" style="margin:2px 0">/metrics is off on this server (start it with --metrics for tok/s).</p>':'')
+    +'<div style="color:var(--primary)">'+spark(hist)+'</div>'
+    +'<div class="kvs" style="margin:8px 0">'+kv.filter(x=>x[1]!=null&&x[1]!=='').map(x=>'<span class="tag">'+esc(x[0])+' <b>'+rmV(x[1])+'</b></span>').join('')+'</div>'
+    +(s.auth_error?'<p class="hint" style="color:var(--err)">The server refused the API key (401).</p>':'')
+    +(s.error&&st!=='up'?'<p class="hint" style="color:var(--err);word-break:break-word">'+esc(s.error)+'</p>':'')
+    +(s.is_sleeping?'<p class="hint">Model is sleeping (unloads on idle; the next request reloads it).</p>':'')
+    +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'
+    +'<button type="button" class="btn xs primary" data-rm-act="bench"'+(st==='up'?'':' disabled')+'>Bench</button>'
+    +'<button type="button" class="btn xs" data-rm-act="chat"'+(h.enabled&&st!=='down'?'':' disabled')+'>Chat</button>'
+    +'<button type="button" class="btn xs" data-rm-act="refresh">Refresh</button>'
+    +(ssh?'<button type="button" class="btn xs acc2" data-rm-act="ssh" data-a="start">Start</button>'
+      +'<button type="button" class="btn xs acc2" data-rm-act="ssh" data-a="restart">Restart</button>'
+      +'<button type="button" class="btn xs danger" data-rm-act="ssh" data-a="stop">Stop</button>'
+      +'<button type="button" class="btn xs" data-rm-act="logs">Logs</button>':'')
+    +'<button type="button" class="btn xs" data-rm-act="edit">Edit</button>'
+    +'<button type="button" class="btn xs danger" data-rm-act="del">Delete</button>'
+    +'</div></div>';
+}
+function renderRemote(){
+  const hs=RM.hosts||[];
+  $('#rm-list').innerHTML=hs.length?hs.map(rmCard).join(''):'<p class="hint">No remote hosts yet. Add one with <b>+ Add host</b>.</p>';
+  const up=hs.filter(h=>(h.status||{}).state==='up').length,bad=hs.filter(h=>['down','degraded'].includes((h.status||{}).state)).length;
+  $('#rm-sum').textContent=hs.length?up+'/'+hs.length+' up':'';
+  const d=$('#nd-remote');if(d)d.className='ndot'+(bad?' warn':up?' ok':'');
+}
+function rmChatSync(){
+  const sel=$('#chatremote'),hs=(RM.hosts||[]).filter(h=>h.enabled);
+  const want=localStorage.getItem('ic.remotechat')||'';
+  const h=want&&rmHost(want);
+  if(want&&(!h||!h.enabled))localStorage.removeItem('ic.remotechat');
+  window.RC_TARGET=(h&&h.enabled)?{alias:(h.status&&h.status.model)||h.name,port:h.name,src:'remote',target:'remote:'+h.id}:null;
+  sel.innerHTML='<option value="">Local engine</option>'+hs.map(x=>'<option value="'+esc(x.id)+'">Remote · '+esc(x.name)+'</option>').join('');
+  sel.value=window.RC_TARGET?h.id:'';
+  sel.classList.toggle('hide',!hs.length);
+  drawChatTarget();
+}
+$('#chatremote').addEventListener('change',e=>{
+  if(e.target.value)localStorage.setItem('ic.remotechat',e.target.value);else localStorage.removeItem('ic.remotechat');
+  rmChatSync();
+});
+async function loadRemoteRpc(){
+  try{
+    const d=await api('/api/remote/rpc/info');
+    const on=!!(d.supported&&d.endpoints);
+    $('#ld-rpc-field').classList.toggle('hide',!on);
+    if(!on)$('#ld-rpc').checked=false;
+    $('#ld-rpc-eps').textContent=d.endpoints||'';
+  }catch(e){}
+}
+function rmOpenDlg(h){
+  RM_EDIT=h||null;
+  $('#rm-dlgtitle').textContent=h?'Edit '+h.name:'Add remote host';
+  $('#rm-name').value=h?h.name:'';$('#rm-url').value=h?h.base_url:'';
+  $('#rm-key').value=h&&h.has_api_key?h.api_key:'';
+  $('#rm-key').placeholder=h&&h.has_api_key?'leave as-is to keep, clear to remove':'--api-key of the remote server';
+  $('#rm-prio').value=h?(h.priority||0):0;$('#rm-enabled').checked=h?!!h.enabled:true;
+  const ss=(h&&h.ssh)||{};$('#rm-sshhost').value=ss.host||'';$('#rm-sshuser').value=ss.user||'';$('#rm-sshunit').value=ss.unit||'';
+  $('#rm-rpc').value=(h&&h.rpc_endpoint)||'';
+  $('#rm-testres').textContent='';
+  $('#rmdlg').showModal();$('#rm-name').focus();
+}
+function rmForm(){
+  const b={name:$('#rm-name').value.trim(),base_url:$('#rm-url').value.trim(),api_key:$('#rm-key').value,
+    priority:Number($('#rm-prio').value)||0,enabled:$('#rm-enabled').checked,rpc_endpoint:$('#rm-rpc').value.trim()};
+  const sh=$('#rm-sshhost').value.trim(),su=$('#rm-sshuser').value.trim(),sn=$('#rm-sshunit').value.trim();
+  if(sh||su||sn)b.ssh={host:sh,user:su,unit:sn||null};else if(RM_EDIT)b.clear_ssh=true;
+  return b;
+}
+$('#rm-add').addEventListener('click',()=>rmOpenDlg(null));
+$('#rm-test').addEventListener('click',async()=>{
+  const b=rmForm(),box=$('#rm-testres'),btn=$('#rm-test');
+  if(!b.base_url){box.textContent='Enter a base URL first.';return}
+  btn.disabled=true;box.textContent='Testing…';
+  try{
+    const r=await post('/api/remote/test',{base_url:b.base_url,api_key:b.api_key,id:RM_EDIT?RM_EDIT.id:null});
+    if(!r.reachable)box.innerHTML='<span style="color:var(--err)">Unreachable: '+esc(r.error||'no answer')+'</span>';
+    else box.innerHTML='<span style="color:var(--'+(r.ok?'success':'err')+')">'+(r.health==='loading'?'Reachable, model still loading':'Reachable')
+      +(r.auth_error?' · API key refused (401)':'')+'</span> · '+esc(r.latency_ms)+' ms'
+      +(r.model?' · <b>'+esc(r.model)+'</b>':'')+(r.ctx?' · ctx '+esc(r.ctx):'')+(r.build?' · '+esc(r.build):'')
+      +(r.metrics_enabled===false?' · /metrics off':'')+(r.slots_enabled===false?' · /slots off':'');
+  }catch(e){box.innerHTML='<span style="color:var(--err)">'+esc(e.message)+'</span>'}
+  btn.disabled=false;
+});
+$('#rm-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const b=rmForm(),btn=$('#rm-save');btn.disabled=true;
+  try{
+    if(RM_EDIT)await api('/api/remote/'+encodeURIComponent(RM_EDIT.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+    else await post('/api/remote',b);
+    $('#rmdlg').close();toast('Saved '+(b.name||b.base_url),'ok');
+    loadRemote();loadRemoteRpc();
+  }catch(err){toast('Save failed: '+err.message,'err')}
+  btn.disabled=false;
+});
+async function rmLogs(id){
+  RM_LOGID=id;const h=rmHost(id);
+  $('#rm-logcard').classList.remove('hide');$('#rm-logtitle').textContent='Remote log · '+(h?h.name:id);
+  $('#rm-log').textContent='Fetching journalctl over ssh…';
+  try{const r=await api('/api/remote/'+encodeURIComponent(id)+'/logs');$('#rm-log').textContent=r.stdout||'(empty)';$('#rm-log').scrollTop=1e9}
+  catch(e){$('#rm-log').textContent='ssh failed: '+e.message}
+}
+$('#rm-logref').addEventListener('click',()=>{if(RM_LOGID)rmLogs(RM_LOGID)});
+$('#rm-logclose').addEventListener('click',()=>{RM_LOGID=null;$('#rm-logcard').classList.add('hide')});
+$('#rm-list').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-rm-act]');if(!b)return;
+  const id=b.closest('[data-rmid]').dataset.rmid,h=rmHost(id);if(!h)return;
+  const act=b.dataset.rmAct,u='/api/remote/'+encodeURIComponent(id);
+  if(act==='edit')return rmOpenDlg(h);
+  if(act==='logs')return rmLogs(id);
+  if(act==='chat'){localStorage.setItem('ic.remotechat',id);rmChatSync();setTab('chat');return}
+  if(act==='del'){
+    if(!await confirmDlg('Delete remote host','Remove <b>'+esc(h.name)+'</b> ('+esc(h.base_url)+') from the console? The remote server is not touched.','Delete',true))return;
+    try{await api(u,{method:'DELETE'});toast('Deleted '+h.name,'ok');loadRemote();loadRemoteRpc()}catch(err){toast('Delete failed: '+err.message,'err')}
+    return;
+  }
+  const old=b.textContent;b.disabled=true;
+  try{
+    if(act==='refresh'){await post(u+'/refresh',{});await loadRemote()}
+    else if(act==='bench'){
+      b.textContent='Benching…';
+      const r=await post(u+'/bench',{runs:1,warmup:true});
+      toast(h.name+': '+r.tok_s+' tok/s gen · '+r.prompt_s+' tok/s prefill · TTFT '+r.ttft_ms+' ms','ok',8000);
+      if(typeof loadBenchmarks==='function')loadBenchmarks();
+    }else if(act==='ssh'){
+      const a=b.dataset.a;
+      if(a!=='start'&&!await confirmDlg(a==='stop'?'Stop remote engine':'Restart remote engine',
+        esc(a)+' <code>'+esc(h.ssh.unit)+'</code> on <b>'+esc(h.ssh.user+'@'+h.ssh.host)+'</b>? Requests in flight there are interrupted.',a==='stop'?'Stop':'Restart',true)){b.disabled=false;return}
+      b.textContent='…';
+      await post(u+'/ssh',{action:a});
+      toast(h.name+': systemctl --user '+a+' '+h.ssh.unit+' ok','ok');
+      setTimeout(loadRemote,1500);
+    }
+  }catch(err){toast(h.name+': '+err.message,'err',12000)}
+  b.disabled=false;b.textContent=old;
+});
+setInterval(()=>{
+  if(document.hidden)return;
+  const every=tab==='remote'?5000:30000;
+  if(Date.now()-RM_AT>=every)poll('remote',loadRemote);
+},1000);
+/* ==== end feature:remote ==== */
+
 /* ============================== boot ============================== */
 setTab(localStorage.getItem('ic.tab')||'models');
 loadModels().then(()=>{pollStatus(true);pollTelemetry();}).catch(e=>toast('Panel load failed: '+e.message,'err'));
@@ -13441,6 +13697,7 @@ loadChatList();
 refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
 rtInit();
 lgInit();
+loadRemote();loadRemoteRpc();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
 rqInit();
 </script>

@@ -61,7 +61,7 @@ from starlette.routing import Route
 DEFAULTS = {
     "enabled": True,
     "port": 8800,
-    "bind": "",              # empty = same as the panel's bind_host
+    "bind": "",              # empty = loopback; set 0.0.0.0 (plus require_key) for LAN/tailnet clients
     "require_key": "",       # empty = clients need no key to use the proxy
     "queue_timeout_s": 120,  # how long a request waits for a loading engine
     "capture_bodies": False, # keep request/response bodies (64KB each, memory only)
