@@ -133,3 +133,148 @@ def test_load_config_creates_defaults_0600(monkeypatch, tmp_path):
     monkeypatch.setattr(panel, "CONFIG_PATH", cfg)
     panel.load_config()
     assert _mode(cfg) == 0o600
+
+
+# ------------------------------------------------------------------ 3. coding-agent writers
+def test_json_merge_plain_json_backs_up(tmp_path):
+    p = tmp_path / "settings.json"
+    p.write_text('{"theme": "dark"}')
+    panel._json_merge(p, lambda c: c.setdefault("env", {}).update(X="1"))
+    assert json.loads(p.read_text()) == {"theme": "dark", "env": {"X": "1"}}
+    assert (tmp_path / "settings.json.bak").read_text() == '{"theme": "dark"}'
+
+
+ZED = """// Zed settings
+{
+  // my font
+  "buffer_font_size": 15,
+  /* models */
+  "language_models": {
+    "openai": {"api_url": "http://old/v1", "available_models": []}
+  },
+  "theme": "One Dark", // trailing note
+}
+"""
+
+
+def test_json_merge_jsonc_keeps_comments_on_targeted_edit(tmp_path):
+    p = tmp_path / "settings.json"
+    p.write_text(ZED)
+    panel._json_merge(p, lambda c: c["language_models"]["openai"].update(api_url="http://new/v1"))
+    out = p.read_text()
+    for frag in ("// Zed settings", "// my font", "/* models */", "// trailing note"):
+        assert frag in out, frag
+    cfg = panel._jsonc_load(out)
+    assert cfg["language_models"]["openai"]["api_url"] == "http://new/v1"
+    assert cfg["buffer_font_size"] == 15 and cfg["theme"] == "One Dark"
+    assert (tmp_path / "settings.json.bak").read_text() == ZED
+
+
+def test_json_merge_jsonc_adds_new_key(tmp_path):
+    p = tmp_path / "opencode.json"
+    p.write_text('{\n  // keep me\n  "model": "x"\n}\n')
+    panel._json_merge(p, lambda c: c.setdefault("provider", {}).update(ic={"a": 1}))
+    out = p.read_text()
+    assert "// keep me" in out
+    assert panel._jsonc_load(out) == {"model": "x", "provider": {"ic": {"a": 1}}}
+
+
+def test_json_merge_jsonc_adds_key_to_empty_object(tmp_path):
+    p = tmp_path / "e.json"
+    p.write_text("// header\n{}\n")
+    panel._json_merge(p, lambda c: c.update(a=1))
+    assert "// header" in p.read_text()
+    assert panel._jsonc_load(p.read_text()) == {"a": 1}
+
+
+def test_json_merge_jsonc_refuses_when_comment_inside_changed_key(tmp_path):
+    p = tmp_path / "settings.json"
+    txt = '{\n  "env": {\n    // do not lose me\n    "A": "1"\n  }\n}\n'
+    p.write_text(txt)
+    with pytest.raises(HTTPException) as ei:
+        panel._json_merge(p, lambda c: c["env"].update(B="2"))
+    assert ei.value.status_code == 409 and "comments" in ei.value.detail
+    assert p.read_text() == txt, "a refused edit must not touch the file"
+
+
+def test_agents_sync_reports_jsonc_refusal(monkeypatch):
+    p = HOME / ".config/zed/settings.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    txt = '{\n  "language_models": {\n    // mine\n    "openai": {}\n  }\n}\n'
+    p.write_text(txt)
+    monkeypatch.setattr(panel, "_current_llm", lambda prefer=None: ("m", 8830, 8192, "", "panel"))
+    monkeypatch.setattr(panel, "_save_agents_state", lambda st: None)
+    r = panel.api_agents_sync(panel.AgentSyncBody(agents=["zed"]))
+    assert r["results"]["zed"]["ok"] is False
+    assert "comments" in r["results"]["zed"]["detail"]
+    assert p.read_text() == txt
+
+
+def test_yaml_merge_preserves_comments(tmp_path):
+    p = tmp_path / ".aider.conf.yml"
+    txt = "# aider config\nmodel: gpt-4o  # old model\n\n# keys\nopenai-api-key: sk-x\ndark-mode: true\n"
+    p.write_text(txt)
+
+    def apply(c):
+        c["openai-api-base"] = "http://127.0.0.1:8830/v1"
+        c["openai-api-key"] = "panel"
+        c["model"] = "openai/m"
+    res = panel._yaml_merge(p, apply)
+    out = p.read_text()
+    assert "warning" not in res
+    for frag in ("# aider config", "# old model", "# keys"):
+        assert frag in out, frag
+    import yaml
+    assert yaml.safe_load(out) == {"model": "openai/m", "openai-api-key": "panel", "dark-mode": True,
+                                   "openai-api-base": "http://127.0.0.1:8830/v1"}
+    assert (tmp_path / ".aider.conf.yml.bak").read_text() == txt
+
+
+def test_yaml_merge_replaces_block_list_keeping_following_comment(tmp_path):
+    p = tmp_path / "config.yaml"
+    txt = "name: mine\nmodels:\n  - name: a\n    provider: x\n\n# context providers below\ncontext:\n  - provider: code\n"
+    p.write_text(txt)
+
+    def apply(c):
+        c["models"] = c["models"] + [{"name": "ic", "provider": "openai"}]
+    panel._yaml_merge(p, apply)
+    out = p.read_text()
+    assert "# context providers below" in out
+    import yaml
+    d = yaml.safe_load(out)
+    assert [m["name"] for m in d["models"]] == ["a", "ic"]
+    assert d["context"] == [{"provider": "code"}]
+
+
+def test_yaml_merge_flow_root_falls_back_with_warning(tmp_path):
+    p = tmp_path / "f.yml"
+    p.write_text("# c\n{a: 1}\n")
+    res = panel._yaml_merge(p, lambda c: c.update(b=2))
+    assert "warning" in res and ".bak" in res
+    import yaml
+    assert yaml.safe_load(p.read_text()) == {"a": 1, "b": 2}
+    assert (tmp_path / "f.yml.bak").exists()
+
+
+def test_yaml_upsert_and_toml_writers_back_up(monkeypatch):
+    h = HOME / ".hermes/config.yaml"
+    h.parent.mkdir(parents=True, exist_ok=True)
+    h.write_text("# hermes\nproviders: {}\n")
+    panel._w_hermes("m", "http://127.0.0.1:8830", 8192, "")
+    assert (h.parent / "config.yaml.bak").read_text() == "# hermes\nproviders: {}\n"
+    c = HOME / ".codex/config.toml"
+    c.parent.mkdir(parents=True, exist_ok=True)
+    c.write_text('model = "o3"\n')
+    panel._w_codex("m", "http://127.0.0.1:8830", 8192)
+    assert (c.parent / "config.toml.bak").read_text() == 'model = "o3"\n'
+    assert "[profiles.inference-console]" in c.read_text()
+
+
+def test_pi_writer_uses_merge_with_default_schema():
+    p = HOME / ".pi/agent/models.json"
+    if p.exists():
+        p.unlink()
+    panel._w_pi("m", "http://127.0.0.1:8830", 8192, "")
+    d = json.loads(p.read_text())
+    assert d["$schema"].startswith("https://pi.dev/")
+    assert "inference-console" in d["providers"]

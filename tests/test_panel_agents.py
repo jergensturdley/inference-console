@@ -38,7 +38,8 @@ class JsoncTests(unittest.TestCase):
         path.write_text('// Zed settings\n{\n  "language_models": {"openai": '
                         '{"available_models": [{"name": "old-model"}]}},\n}\n')
         panel._w_zed(ALIAS, BASE, 65536)
-        cfg = json.loads(path.read_text())
+        self.assertIn("// Zed settings", path.read_text())     # comments survive the edit
+        cfg = panel._jsonc_load(path.read_text())
         names = [m["name"] for m in cfg["language_models"]["openai"]["available_models"]]
         self.assertEqual(names, [ALIAS, "old-model"])          # new first, nothing dropped
         self.assertEqual(cfg["language_models"]["openai"]["api_url"], BASE + "/v1")
@@ -47,7 +48,7 @@ class JsoncTests(unittest.TestCase):
         path = HOME / ".config/zed/settings.json"
         panel._w_zed(ALIAS, BASE, 65536)
         panel._w_zed(ALIAS, BASE, 65536)
-        names = [m["name"] for m in json.loads(path.read_text())["language_models"]["openai"]["available_models"]]
+        names = [m["name"] for m in panel._jsonc_load(path.read_text())["language_models"]["openai"]["available_models"]]
         self.assertEqual(names.count(ALIAS), 1)
 
 

@@ -1102,7 +1102,8 @@ def test_agent_zed_jsonc_comments_and_trailing_commas():
             "}\n"
         )
         panel._w_zed("model-z", "http://127.0.0.1:8830", 32768)
-        data = json.loads(p.read_text())
+        assert "// inline comment after URL" in p.read_text()  # comments survive the edit
+        data = panel._jsonc_load(p.read_text())
         assert data["theme"] == "One Dark"
         assert data["docs_url"] == "https://zed.dev/docs"
         assert data["tab_size"] == 2

@@ -4370,15 +4370,91 @@ def _chat_target():
         return my["port"], MAYA.active_api_key()
     return None
 
+def _yaml_dump_block(val, col):
+    s = yaml.safe_dump(val, sort_keys=False, default_flow_style=False).rstrip("\n")
+    if s.endswith("\n..."):
+        s = s[:-4].rstrip("\n")
+    pad = " " * col
+    return "\n".join(pad + ln if ln.strip() else ln for ln in s.splitlines())
+
+def _yaml_set_top(text, key, value):
+    """Replace (or append) one top-level key of a block-mapping YAML document, leaving
+    every other byte alone. Returns None when the document shape is not one we can edit
+    textually (flow mapping, non-mapping root, duplicate keys)."""
+    try:
+        root = yaml.compose(text) if text.strip() else None
+    except yaml.YAMLError:
+        return None
+    if root is None:
+        return _yaml_dump_block({key: value}, 0) + "\n"
+    if not isinstance(root, yaml.MappingNode) or root.flow_style:
+        return None
+    pairs = [(k, v) for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == key]
+    if len(pairs) > 1:
+        return None
+    if not pairs:
+        return (text.rstrip("\n") + "\n" if text.strip() else "") + _yaml_dump_block({key: value}, 0) + "\n"
+    knode, old = pairs[0]
+    start, end = old.start_mark.index, old.end_mark.index
+    scalar_new = not isinstance(value, (dict, list))
+    if isinstance(old, yaml.ScalarNode) or old.flow_style:
+        if scalar_new or (isinstance(value, (dict, list)) and not value):
+            inline = yaml.safe_dump([value], default_flow_style=True).strip()[1:-1].strip()
+            return text[:start] + inline + text[end:]
+        return text[:start].rstrip(" \t") + "\n" + _yaml_dump_block(value, 2) + text[end:]
+    # Block collection: PyYAML ends it at the next token, which swallows any blank or
+    # comment lines that precede the following key. Give those back to the text.
+    lines = text[start:end].splitlines(keepends=True)
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    end = start + sum(len(ln) for ln in lines)
+    line_start = text.rfind("\n", 0, start) + 1
+    if text[line_start:start].strip() == "":
+        new = _yaml_dump_block(value, start - line_start) if not scalar_new else None
+        if new is None:
+            inline = yaml.safe_dump([value], default_flow_style=True).strip()[1:-1].strip()
+            return text[:line_start].rstrip("\n").rstrip() + " " + inline + "\n" + text[end:]
+        return text[:line_start] + new + "\n" + text[end:]
+    return None
+
 def _yaml_merge(path, apply):
+    """Apply `apply(cfg)` to a YAML file. Changed top-level keys are rewritten textually so
+    the user's comments and layout survive; if that is impossible the file is re-dumped and
+    the result carries a warning naming the .bak copy. The original is always backed up."""
     path = Path(path)
-    cfg = {}
-    if path.exists():
-        cfg = yaml.safe_load(path.read_text()) or {}
-    apply(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(cfg, sort_keys=False))
-    return str(path)
+    text = path.read_text() if path.exists() else ""
+    try:
+        cfg = yaml.safe_load(text) if text.strip() else {}
+    except yaml.YAMLError:
+        raise HTTPException(400, f"{path} is not valid YAML — fix it first")
+    cfg = cfg or {}
+    if not isinstance(cfg, dict):
+        raise HTTPException(400, f"{path} is not a YAML mapping — fix it first")
+    import copy
+    new = copy.deepcopy(cfg)
+    apply(new)
+    out, warn = text, ""
+    if any(k not in new for k in cfg):
+        out = None
+    else:
+        for k, v in new.items():
+            if k in cfg and cfg[k] == v:
+                continue
+            out = _yaml_set_top(out, k, v)
+            if out is None:
+                break
+    if out is not None:
+        try:
+            if (yaml.safe_load(out) or {}) != new:
+                out = None
+        except yaml.YAMLError:
+            out = None
+    if out is None:
+        out = yaml.safe_dump(new, sort_keys=False)
+        if "#" in text:
+            warn = f" (warning: could not edit in place, comments were dropped; original saved as {path.name}.bak)"
+    _atomic_write(path, out if out.endswith("\n") else out + "\n", backup=True)
+    return str(path) + warn
 
 def _jsonc_load(text):
     """json.loads that survives JSONC (// and /* */ comments, trailing commas) — Zed and
@@ -4417,20 +4493,151 @@ def _jsonc_load(text):
         chars.append(ch)
     return json.loads("".join(chars))
 
-def _json_merge(path, apply):
+def _jsonc_skip(text, i):
+    """Index of the next significant char at/after i, skipping whitespace and comments.
+    Returns (index, saw_comment)."""
+    n, saw = len(text), False
+    while i < n:
+        if text[i] in " \t\r\n":
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i, saw = (n if j < 0 else j), True
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i, saw = (n if j < 0 else j + 2), True
+        else:
+            break
+    return i, saw
+
+def _jsonc_string_end(text, i):
+    j = i + 1
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            return j + 1
+        j += 1
+    raise ValueError("unterminated string")
+
+def _jsonc_members(text):
+    """Top-level members of a JSONC object: ({key: (val_start, val_end, has_comment)},
+    open_brace, end_of_last_member_or_its_comma). None if the root is not an object."""
+    i, _ = _jsonc_skip(text, 0)
+    if i >= len(text) or text[i] != "{":
+        return None
+    brace = i
+    i += 1
+    members, after_last = {}, i
+    while True:
+        i, _ = _jsonc_skip(text, i)
+        if i >= len(text):
+            return None
+        if text[i] == "}":
+            return members, brace, after_last
+        if text[i] != '"':
+            return None
+        kend = _jsonc_string_end(text, i)
+        key = json.loads(text[i:kend])
+        i, _ = _jsonc_skip(text, kend)
+        if i >= len(text) or text[i] != ":":
+            return None
+        i, _ = _jsonc_skip(text, i + 1)
+        vstart, depth, last, has_c = i, 0, i, False
+        while i < len(text):
+            c = text[i]
+            if c == '"':
+                i = _jsonc_string_end(text, i)
+                last = i
+                continue
+            if text.startswith("//", i) or text.startswith("/*", i):
+                i, _ = _jsonc_skip(text, i)
+                has_c = True
+                continue
+            if c in "{[":
+                depth += 1
+            elif c in "}]":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                break
+            if c not in " \t\r\n":
+                last = i + 1
+            i += 1
+        if key in members:
+            return None  # duplicate keys: too ambiguous to edit textually
+        members[key] = (vstart, last, has_c)
+        after_last = last
+        if i < len(text) and text[i] == ",":
+            after_last = i + 1
+            i += 1
+
+def _jsonc_edit(text, old, new, path):
+    """Rewrite only the changed top-level members of a JSONC document so comments elsewhere
+    survive. Refuses (HTTP 409) rather than silently dropping a comment."""
+    if any(k not in new for k in old):
+        raise HTTPException(409, f"{path} has comments; refusing to remove keys from it automatically")
+    for k, v in new.items():
+        if k in old and old[k] == v:
+            continue
+        found = _jsonc_members(text)
+        if found is None:
+            raise HTTPException(409, f"{path} has comments and an unusual layout; not rewriting it "
+                                     f"(would drop comments). Add the '{k}' entry by hand.")
+        members, brace, after_last = found
+        if k in members:
+            vs, ve, has_c = members[k]
+            if has_c:
+                raise HTTPException(409, f"{path}: '{k}' contains comments; not rewriting it "
+                                         f"(would drop them). Update '{k}' by hand or remove its comments.")
+            ls = text.rfind("\n", 0, vs) + 1
+            indent = re.match(r"[ \t]*", text[ls:vs]).group(0)
+            val = json.dumps(v, indent=2).replace("\n", "\n" + indent)
+            text = text[:vs] + val + text[ve:]
+        else:
+            m = re.search(r"\n([ \t]+)\S", text[brace:])
+            indent = m.group(1) if m else "  "
+            entry = "\n" + indent + json.dumps(k) + ": " + json.dumps(v, indent=2).replace("\n", "\n" + indent)
+            if members and not text[:after_last].rstrip().endswith(","):
+                entry = "," + entry
+            text = text[:after_last] + entry + text[after_last:]
+            if not members:
+                close = _jsonc_skip(text, after_last + len(entry))[0]
+                if text[after_last + len(entry):close].find("\n") < 0:
+                    text = text[:after_last + len(entry)] + "\n" + text[after_last + len(entry):]
+    try:
+        ok = _jsonc_load(text) == new
+    except ValueError:
+        ok = False
+    if not ok:
+        raise HTTPException(409, f"{path} has comments and could not be edited safely; not rewriting it")
+    return text
+
+def _json_merge(path, apply, default=None):
+    """Apply `apply(cfg)` to a JSON settings file, atomically and with a .bak copy. Plain
+    JSON is re-dumped; JSONC (comments) gets a targeted textual edit so comments survive,
+    or a clear refusal when the change would land on top of a comment."""
+    import copy
     path = Path(path)
-    cfg = {}
+    cfg, text, strict = (copy.deepcopy(default) if default is not None else {}), None, True
     if path.exists():
         text = path.read_text()
         try:
             cfg = json.loads(text)
         except json.JSONDecodeError:
             cfg = _jsonc_load(text)  # raises with a usable message if it really is broken
+            strict = False
         if not isinstance(cfg, dict):
             raise HTTPException(400, f"{path} is not a JSON object")
-    apply(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2))
+    new = copy.deepcopy(cfg)
+    apply(new)
+    if text is None or strict:
+        out = json.dumps(new, indent=2)
+    else:
+        out = _jsonc_edit(text, cfg, new, path)
+    _atomic_write(path, out, backup=True)
     return str(path)
 
 def _yaml_upsert(path, parent, key, value):
@@ -4491,8 +4698,7 @@ def _yaml_upsert(path, parent, key, value):
             raise HTTPException(400, f"{path}: '{parent}' is not a mapping — fix it first")
         sub[key] = value
         text = yaml.safe_dump(cfg, sort_keys=False)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text if text.endswith("\n") else text + "\n")
+    _atomic_write(path, text if text.endswith("\n") else text + "\n", backup=True)
     return str(path)
 
 def _toml_strip_section(text, headers):
@@ -4539,8 +4745,7 @@ def _w_codex(alias, base, ctx, key=""):
     import tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(merged)
+    _atomic_write(path, merged, backup=True)
     return str(path) + " — codex: codex --profile inference-console"
 
 def _w_aider(alias, base, ctx, key=""):
@@ -4593,21 +4798,13 @@ def _w_claude(alias, base, ctx, key):
 
 def _w_pi(alias, base, ctx, key):
     path = HOME / ".pi/agent/models.json"
-    if path.exists():
-        text = path.read_text()
-        try:
-            cfg = json.loads(text)
-        except json.JSONDecodeError:
-            cfg = _jsonc_load(text)
-    else:
-        cfg = {"$schema": "https://pi.dev/schemas/models.schema.json", "providers": {}}
-    cfg.setdefault("providers", {})[PANEL_PROVIDER_ID] = {
-        "baseUrl": base + "/v1", "api": "openai-completions", "apiKey": key or "none",
-        "models": [{"id": alias, "name": alias, "api": "openai-completions",
-                    "provider": PANEL_PROVIDER_ID, "reasoning": False, "input": ["text"],
-                    "contextWindow": max(ctx, 8192), "maxTokens": min(8192, max(ctx, 8192))}]}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2))
+    def apply(cfg):
+        cfg.setdefault("providers", {})[PANEL_PROVIDER_ID] = {
+            "baseUrl": base + "/v1", "api": "openai-completions", "apiKey": key or "none",
+            "models": [{"id": alias, "name": alias, "api": "openai-completions",
+                        "provider": PANEL_PROVIDER_ID, "reasoning": False, "input": ["text"],
+                        "contextWindow": max(ctx, 8192), "maxTokens": min(8192, max(ctx, 8192))}]}
+    _json_merge(path, apply, default={"$schema": "https://pi.dev/schemas/models.schema.json", "providers": {}})
     return str(path) + " — pi: provider inference-console"
 
 def _w_hermes(alias, base, ctx, key):
@@ -4629,8 +4826,7 @@ def _w_kimi(alias, base, ctx, key):
     import tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(merged)
+    _atomic_write(path, merged, backup=True)
     return str(path) + " — kimi: model inference-console/" + alias
 
 AGENTS = {
