@@ -250,3 +250,118 @@ def test_telemetry_reuses_fresh_status(monkeypatch):
     assert len(calls) == 2
     panel.api_status()                 # status itself is never served stale
     assert len(calls) == 3
+
+
+# ----------------------------------------------------------------- item 3: panel unreachable
+def test_unreachable_after_two_failures_static():
+    js = main_script()
+    fn = js_func(js, "panelReachable")
+    assert "PANEL_FAILS>=2" in fn and "panel unreachable · retrying" in fn and "'stale'" in fn
+    ps = js_func(js, "pollStatus")
+    assert "panelReachable(true)" in ps and "()=>panelReachable(false)" in ps
+    assert ".pill.err" in panel.HTML and "body.stale" in panel.HTML
+
+
+@needs_node
+def test_unreachable_counter_js():
+    js = main_script()
+    code = (
+        "const cls=new Set();const el={className:'',textContent:''};"
+        "globalThis.document={body:{classList:{add:c=>cls.add(c),remove:c=>cls.delete(c)}},title:''};"
+        "const $=()=>el;let PANEL_FAILS=0;" + js_func(js, "panelReachable") +
+        ";const out=[];panelReachable(false);out.push([PANEL_FAILS,cls.has('stale')]);"
+        "panelReachable(false);out.push([PANEL_FAILS,cls.has('stale'),el.className,el.textContent]);"
+        "panelReachable(true);out.push([PANEL_FAILS,cls.has('stale')]);console.log(JSON.stringify(out))"
+    )
+    assert run_node(code) == [[1, False], [2, True, "pill err", "panel unreachable · retrying"],
+                              [0, False]]
+
+
+# ----------------------------------------------------------------- item 4: crash-on-load toast
+@needs_node
+def test_crash_toast_only_for_new_exit_after_running():
+    js = main_script()
+    code = (
+        "const toasts=[];function toast(m,k,ms,o){toasts.push([m,k,!!(o&&o.sticky),(o&&o.actions||[]).map(a=>a.label)])}"
+        "function setTab(){};let PREV_SRV=null,LAST_EXIT_TS=null,LAST_EXIT_SEEDED=false,USER_STOP_AT=0;"
+        + js_func(js, "exitHeadline") + js_func(js, "noteLastExit") +
+        ";const old={ts:1,rc:1,model:'/m/old.gguf',tail:['x']};"
+        "noteLastExit({running:false,last_exit:old},null);"            # first poll: seed, no toast
+        "noteLastExit({running:true,ready:false},'stopped');"
+        "const le={ts:2,rc:-6,model:'/M.2 2TB/a b.gguf',tail:['loading','CUDA error: out of memory','bye']};"
+        "noteLastExit({running:false,last_exit:le},'loading');"        # crash while loading: toast
+        "noteLastExit({running:false,last_exit:le},'stopped');"        # same exit again: nothing
+        "noteLastExit({running:false,last_exit:{ts:3,rc:-15,tail:[]}},'ready');"  # our SIGTERM
+        "USER_STOP_AT=Date.now();noteLastExit({running:false,last_exit:{ts:4,rc:1,tail:[]}},'ready');"
+        "console.log(JSON.stringify(toasts))"
+    )
+    res = run_node(code)
+    assert len(res) == 1
+    msg, kind, sticky, actions = res[0]
+    assert kind == "err" and sticky and actions == ["Open log"]
+    assert "rc -6" in msg and "a b.gguf" in msg and "out of memory" in msg
+
+
+def test_last_exit_tail_shown_when_stopped():
+    js = main_script()
+    assert "lastExitHtml(st.last_exit)" in js_func(js, "pollStatus")
+
+
+# ----------------------------------------------------------------- item 6: no repeat toasts
+def test_seen_state_seeded_on_first_poll():
+    js = main_script()
+    dl = js_func(js, "pollDownloads")
+    assert "if(!DL_SEEDED){DL_SEEDED=true;" in dl
+    assert dl.index("DL_SEEDED=true") < dl.index("Download finished")
+    setup = js_func(js, "drawSetup")
+    assert "SETUP._told" not in setup
+    assert "if(SETUP_SEEN===null)SETUP_SEEN=jk;" in setup
+
+
+# ----------------------------------------------------------------- item 10/20: pollers
+def test_single_vitals_timer():
+    js = main_script()
+    timers = re.findall(r"setInterval\((.*?)\},\s*\d+\);", js, re.S)
+    assert sum("refreshVitals" in body for body in timers) == 1
+    assert "tab==='vitals'?2000:5000" in js
+
+
+def test_pollers_guarded_and_pause_when_hidden():
+    js = main_script()
+    tick = js_func(js, "tick")
+    for name in ("'status'", "'telemetry'", "'jobs'"):
+        assert "poll(" + name in tick
+    assert "if(!document.hidden)poll('downloads',pollDownloads)" in js
+    assert "if(!document.hidden)poll('setup',loadSetup)" in js
+    assert "if(document.hidden||INFLIGHT.evalpoll)return;" in js
+
+
+@needs_node
+def test_poll_guard_skips_while_pending():
+    fn = js_func(main_script(), "poll")
+    code = ("const INFLIGHT={};" + fn + ";let n=0,rel;"
+            "const slow=()=>{n++;return new Promise(r=>rel=r)};"
+            "poll('a',slow);poll('a',slow);poll('a',slow);const before=n;rel();"
+            "setTimeout(()=>{poll('a',slow);console.log(JSON.stringify([before,n]))},10)")
+    assert run_node(code) == [1, 2]
+
+
+# ----------------------------------------------------------------- item 18: jobs chip
+def test_jobs_chip():
+    js = main_script()
+    assert 'id="jobs"' in panel.HTML
+    dj = js_func(js, "drawJobs")
+    for bit in ("'tuning '", "'eval '", "' running'", "' download'", "data-jobtab"):
+        assert bit in dj
+    pj = js_func(js, "pollJobs")
+    assert "/api/agent/status" in pj and "/api/eval/status" in pj and "pollDownloads()" in pj
+    # /api/setup/status hits GitHub, so it is only polled while a setup job runs
+    assert "SETUP.job.state==='running'" in pj
+
+
+# ----------------------------------------------------------------- item 12 (toasts)
+def test_error_toasts_alert_copy_sticky_on_mobile():
+    fn = js_func(main_script(), "toast")
+    assert "setAttribute('role','alert')" in fn
+    assert "label:'Copy'" in fn
+    assert "kind==='err'&&MOBILE_MQ.matches" in fn

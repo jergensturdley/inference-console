@@ -6097,6 +6097,12 @@ header.topbar {
   background: var(--warning-container);
 }
 .pill.warn .dot { background: var(--warning); }
+.pill.err { color: var(--error); border-color: color-mix(in oklab, var(--error) 45%, transparent); background: color-mix(in oklab, var(--error) 12%, var(--surface-low)); }
+.pill.err .dot { background: var(--error); }
+.jobs { display: inline-flex; gap: 0.375rem; min-width: 0; }
+.jobs .pill.job { max-width: 14rem; }
+body.stale .tele-strip .tag, body.stale .rail-vitals, body.stale #t-server .grid4, body.stale #vitals,
+body.stale #stratametricscard, body.stale #t-maya .grid { opacity: 0.45; filter: grayscale(0.6); }
 .pill .dot { width: 7px; height: 7px; border-radius: var(--r-full); background: var(--outline); flex-shrink: 0; }
 
 .icon {
@@ -6530,6 +6536,8 @@ dialog::backdrop { background: rgba(4, 5, 8, 0.78); overflow: hidden; overscroll
   .toast { animation: tin var(--dur-enter) var(--ease-enter); }
   .toast.out { animation: tout var(--dur-exit) var(--ease-exit) forwards; }
 }
+.toast .tm { min-width: 0; overflow-wrap: anywhere; }
+.toast .tacts { display: flex; gap: 0.375rem; flex-wrap: wrap; margin-top: 0.5rem; }
 .toast .ti { width: 8px; height: 8px; border-radius: var(--r-full); background: var(--primary); margin-top: 0.375rem; flex-shrink: 0; }
 .toast.ok { border-color: color-mix(in oklab, var(--success) 45%, var(--outline-variant)); }
 .toast.ok .ti { background: var(--success); }
@@ -6699,6 +6707,7 @@ kbd {
     <span class="tag acc hide" id="hdrtps" title="Live generation throughput"></span>
     <span class="tag mut hide" id="hdrkv" title="KV cache fill"></span>
     <span class="tag mut hide" id="hdridle" title="Idle auto-unload timer"></span>
+    <span class="jobs hide" id="jobs" aria-label="Background jobs"></span>
   </div>
   <label class="host-toggle" id="hdrhostwrap" title="Bind model servers to 0.0.0.0 (LAN) instead of 127.0.0.1">
     <input type="checkbox" switch id="hdrhost">
@@ -7939,6 +7948,14 @@ async function api(url,opt){
   return r.json();
 }
 const post=(u,b)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
+// In-flight guard for interval pollers: a slow endpoint must not stack requests.
+const INFLIGHT={};
+function poll(name,fn){
+  if(INFLIGHT[name])return Promise.resolve();
+  INFLIGHT[name]=true;
+  let p;try{p=Promise.resolve(fn())}catch(e){p=Promise.resolve()}
+  return p.catch(()=>{}).finally(()=>{INFLIGHT[name]=false});
+}
 
 async function copy(text,label){
   try{await navigator.clipboard.writeText(text)}
@@ -7952,14 +7969,31 @@ async function copy(text,label){
 }
 
 /* ============================== toasts & sound ============================== */
-function toast(msg,kind,ms){
-  kind=kind||'info';
+const MOBILE_MQ=matchMedia('(max-width: 600px)');
+// opts: {sticky, actions:[{label,run}]}. Errors get role=alert and a Copy button, and on
+// phones they stay until tapped so a message that scrolled past can still be read.
+function toast(msg,kind,ms,opts){
+  kind=kind||'info';opts=opts||{};
   const t=document.createElement('div');t.className='toast '+kind;
-  t.innerHTML='<span class="ti"></span><div>'+esc(msg)+'</div>';
-  $('#toasts').appendChild(t);
+  if(kind==='err')t.setAttribute('role','alert');
+  t.innerHTML='<span class="ti"></span><div class="tm"><div>'+esc(msg)+'</div></div>';
   const kill=()=>{t.classList.add('out');setTimeout(()=>t.remove(),180)};
+  const acts=(opts.actions||[]).slice();
+  if(kind==='err')acts.push({label:'Copy',keep:true,run:()=>copy(String(msg),'Error')});
+  if(acts.length){
+    const bar=document.createElement('div');bar.className='tacts';
+    acts.forEach(a=>{
+      const b=document.createElement('button');b.type='button';b.className='btn xs';b.textContent=a.label;
+      b.addEventListener('click',ev=>{ev.stopPropagation();try{a.run()}catch(_){}if(!a.keep)kill()});
+      bar.appendChild(b);
+    });
+    t.querySelector('.tm').appendChild(bar);
+  }
+  $('#toasts').appendChild(t);
   t.addEventListener('click',kill);
-  setTimeout(kill,ms||(kind==='err'?9000:4000));
+  const sticky=opts.sticky||ms===0||(kind==='err'&&MOBILE_MQ.matches);
+  if(!sticky)setTimeout(kill,ms||(kind==='err'?9000:4000));
+  return t;
 }
 
 function playReadyChime(){
@@ -8492,7 +8526,22 @@ function chatTarget(){
   if(MAYA&&MAYA.running&&MAYA.state==='ready'&&MAYA.port)return{alias:MAYA.alias||MAYA.model_name||'maya',port:MAYA.port,src:'maya'};
   return null;
 }
+let PANEL_FAILS=0;
+function panelReachable(ok){
+  if(ok){
+    if(PANEL_FAILS>=2)document.body.classList.remove('stale');
+    PANEL_FAILS=0;return;
+  }
+  PANEL_FAILS++;
+  if(PANEL_FAILS>=2){
+    document.body.classList.add('stale');
+    $('#hdrstatus').className='pill err';
+    $('#hdrtext').textContent='panel unreachable · retrying';
+    document.title='⚠ Panel unreachable — Inference Console';
+  }
+}
 function drawHeader(){
+  if(PANEL_FAILS>=2)return;   // keep the unreachable state until a status poll succeeds
   const p=$('#hdrstatus'),t=$('#hdrtext');
   const ct=chatTarget();
   if(ct){
@@ -8535,8 +8584,39 @@ function drawHeader(){
     idleChip.classList.add('hide');srvIdle.classList.add('hide');
   }
 }
+let PREV_SRV=null,LAST_EXIT_TS=null,LAST_EXIT_SEEDED=false,USER_STOP_AT=0;
+function exitHeadline(le){
+  const tail=(le.tail||[]).map(String).filter(l=>l.trim());
+  return tail.find(l=>/error|fail|abort|out of memory|oom|invalid|cannot|unable/i.test(l))||tail[0]||'';
+}
+function noteLastExit(st,prevSrv){
+  const le=st.last_exit;
+  const ts=le&&typeof le==='object'?le.ts:null;
+  if(!LAST_EXIT_SEEDED){LAST_EXIT_SEEDED=true;LAST_EXIT_TS=ts;return;}  // old exits are not news
+  if(ts==null||ts===LAST_EXIT_TS)return;
+  LAST_EXIT_TS=ts;
+  if(st.running||!(prevSrv==='loading'||prevSrv==='ready'))return;
+  // A stop we asked for is not a crash: clean exit, SIGTERM from the panel, or a recent Stop click.
+  if(le.rc===0||le.rc===-15||le.rc===143||Date.now()-USER_STOP_AT<20000)return;
+  const name=String(le.model||'').split('/').pop();
+  const line=exitHeadline(le);
+  toast('llama-server '+(prevSrv==='loading'?'crashed while loading':'exited')+' (rc '+le.rc+')'
+    +(name?' · '+name:'')+(line?': '+line.slice(0,220):''),'err',0,
+    {sticky:true,actions:[{label:'Open log',run:()=>setTab('server')}]});
+}
+function lastExitHtml(le){
+  if(!le||typeof le!=='object'||le.ts==null)return '';
+  const tail=(le.tail||[]).map(String);
+  return '<details style="margin-top:8px;width:100%"><summary class="hint">Last exit · rc '+esc(le.rc)
+    +(le.model?' · '+esc(String(le.model).split('/').pop()):'')+' · '+esc(ago(le.ts))+'</summary>'
+    +(tail.length?'<pre class="log" style="max-height:200px">'+tail.map(esc).join('\n')+'</pre>':'')+'</details>';
+}
 function pollStatus(force){
   return api('/api/server/status').then(st=>{
+    panelReachable(true);
+    const prevSrv=PREV_SRV;
+    PREV_SRV=st.running?(st.ready?'ready':'loading'):'stopped';
+    noteLastExit(st,prevSrv);
     const nowLoading=!!(st.running&&!st.ready);
     if(wasLoading&&st.running&&st.ready){
       playReadyChime();
@@ -8565,7 +8645,8 @@ function pollStatus(force){
       else $('#srvcmdwrap').classList.add('hide');
       $('#srvstop').disabled=false;$('#agentsbtn').disabled=false;
     }else{
-      $('#srvdetail').innerHTML='<button class="btn primary" data-goto="models">Pick a model to launch…</button> <span class="hint">or press ⌘K anywhere</span>';
+      $('#srvdetail').innerHTML='<button class="btn primary" data-goto="models">Pick a model to launch…</button> <span class="hint">or press ⌘K anywhere</span>'
+        +lastExitHtml(st.last_exit);
       $('#srvcmdwrap').classList.add('hide');
       $('#srvstop').disabled=true;$('#agentsbtn').disabled=true;
     }
@@ -8573,14 +8654,14 @@ function pollStatus(force){
     const now=ACTIVE?ACTIVE.model:null;
     if(force||now!==lastRunModel){lastRunModel=now;renderModels()}
     drawHeader();drawChatTarget();
-  }).catch(()=>{});
+  },()=>panelReachable(false)).catch(()=>{});
 }
 $('#srvdetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)return copy(b.dataset.copy,'Base URL');
   const g=e.target.closest('[data-goto]');if(g)setTab(g.dataset.goto)});
 $('#srvcopycmd').addEventListener('click',()=>copy($('#srvcmd').textContent,'Launch command'));
 $('#srvstop').addEventListener('click',async()=>{
   if(!await confirmDlg('Stop server','Stop the loaded model? Running requests will be interrupted.','Stop',true))return;
-  $('#srvstop').disabled=true;
+  $('#srvstop').disabled=true;USER_STOP_AT=Date.now();
   try{await post('/api/server/stop');toast('Server stopped','ok')}catch(e){toast('Stop failed: '+e.message,'err')}
   pollStatus(true);$('#srvstop').disabled=false;
 });
@@ -8658,8 +8739,10 @@ $('#benchclear').addEventListener('click',async()=>{
 
 /* ============================== private coding eval ============================== */
 let EVALPOLL=null;
+let EVAL_PROG=null,TUNE_ST=null;
 function paintEvalStatus(p){
   if(!p)return;
+  EVAL_PROG=p;
   const lines=(p.lines||[]).slice(-4);
   const head=p.running?('running <b>'+esc(p.task)+'</b> — '+esc(p.stage||'')+(p.turn?' (turn '+p.turn+')':'')):'idle';
   $('#evalstatus').innerHTML=head+(lines.length?'<br><span style="opacity:.75">'+lines.map(esc).join('<br>')+'</span>':'');
@@ -8700,6 +8783,8 @@ async function loadEval(){
 function startEvalPoll(){
   if(EVALPOLL)return;
   EVALPOLL=setInterval(async()=>{
+    if(document.hidden||INFLIGHT.evalpoll)return;
+    INFLIGHT.evalpoll=true;
     try{
       const p=await api('/api/eval/status');
       paintEvalStatus(p);
@@ -8709,6 +8794,7 @@ function startEvalPoll(){
         if(last)toast(last.passed?'Eval passed: '+last.task:'Eval failed: '+last.task,last.passed?'ok':'err',6000);
       }
     }catch(e){clearInterval(EVALPOLL);EVALPOLL=null}
+    finally{INFLIGHT.evalpoll=false}
   },1500);
 }
 $('#evalrun').addEventListener('click',async()=>{
@@ -9855,13 +9941,15 @@ $('#hfpull').addEventListener('click',async()=>{
   catch(e){toast('Pull failed: '+e.message,'err',10000)}
 });
 function ensureDl(on){
-  if(on&&!DLTIMER)DLTIMER=setInterval(pollDownloads,1200);
+  if(on&&!DLTIMER)DLTIMER=setInterval(()=>{if(!document.hidden)poll('downloads',pollDownloads)},1200);
   if(!on&&DLTIMER){clearInterval(DLTIMER);DLTIMER=null}
 }
-let DL_DONE_IDS=new Set();
+let DL_DONE_IDS=new Set(),DL_SEEDED=false,DL_ACTIVE=0;
 async function pollDownloads(){
   let ds;try{ds=await api('/api/downloads')}catch(e){return}
+  if(!DL_SEEDED){DL_SEEDED=true;ds.forEach(d=>{if(d.status==='done')DL_DONE_IDS.add(d.id)});}  // finished before this page load
   const activeCount=ds.filter(d=>d.status==='downloading'||d.status==='queued').length;
+  DL_ACTIVE=activeCount;drawJobs();
   const nb=$('#nb-dl');
   if(nb){nb.textContent=String(activeCount);nb.classList.toggle('hide',activeCount===0);}
   let newlyDone=false;
@@ -9903,7 +9991,7 @@ $('#downloads').addEventListener('click',e=>{
 
 /* ============================== settings ============================== */
 /* ============================== engine setup ============================== */
-let SETUP=null,SETUPTIMER=null;
+let SETUP=null,SETUPTIMER=null,SETUP_SEEN=null;
 async function loadSetup(){
   try{SETUP=await api('/api/setup/status');drawSetup()}catch(e){}
 }
@@ -9930,10 +10018,18 @@ function drawSetup(){
   const running=J.state==='running';
   $$('#t-settings button[id^="setup-"][id$="-btn"]').forEach(b=>b.disabled=running);
   if(!A.source_exists)$('#setup-avalon-btn').disabled=true;
-  if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{loadSetup();if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
+  if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{if(!document.hidden)poll('setup',loadSetup);if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
   if(!running&&SETUPTIMER){clearInterval(SETUPTIMER);SETUPTIMER=null}
-  if(J.state==='done'&&!SETUP._told){SETUP._told=true;toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
-  if(J.state==='failed'&&!SETUP._toldf){SETUP._toldf=true;toast('Engine setup failed — see log','err',8000)}
+  // SETUP is replaced on every load, so remember which job outcome was already announced;
+  // the first load only records it (a job that finished before this page load is not news).
+  const jk=(J.name||'')+':'+(J.started||0)+':'+(J.state||'');
+  if(SETUP_SEEN===null)SETUP_SEEN=jk;
+  else if(jk!==SETUP_SEEN){
+    SETUP_SEEN=jk;
+    if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
+    if(J.state==='failed')toast('Engine setup failed — see log','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
+  }
+  drawJobs();
 }
 async function setupInstall(engine,variant,msg){
   if(!await confirmDlg('Engine setup',msg,'Install',false))return;
@@ -10312,6 +10408,7 @@ async function loadAgentStatus(){
 }
 
 function renderTuneStatus(t){
+  TUNE_ST=t||null;drawJobs();
   const running=!!(t&&t.running);
   if($('#ag-tune-chip')){$('#ag-tune-chip').textContent=running?'tuning…':(t&&t.session?t.session.state:'idle');$('#ag-tune-chip').className='tag '+(running?'acc':'mut');}
   if(!t||!t.session){$('#ag-tune-card')?.classList.add('hide');return;}
@@ -10828,9 +10925,9 @@ function appendAgentBubble(role,text,actions){
             toast('Queued '+(a.files||[]).length+' file(s) from '+a.repo,'ok');pollDownloads();
           }else if(a.type==='stop_engine'){
             const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
-            await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
+            USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
           }else if(a.type==='killswitch'){
-            const r=await post('/api/agent/thermal/action',{action:'killswitch'});
+            USER_STOP_AT=Date.now();const r=await post('/api/agent/thermal/action',{action:'killswitch'});
             toast(r.detail||'Stopped all engines','ok');pollStatus(true);
           }else if(a.type==='downshift'){
             const r=await post('/api/agent/thermal/action',{action:'downshift'});
@@ -10888,23 +10985,56 @@ $('#ag-sb-in')?.addEventListener('keydown',e=>{
 });
 $$('[data-ag-tpl]').forEach(b=>b.addEventListener('click',()=>openAgentTemplate(b.dataset.agTpl)));
 
+/* ============================== global jobs chip ============================== */
+function drawJobs(){
+  const box=$('#jobs');if(!box)return;
+  const jobs=[];
+  const ts=TUNE_ST&&TUNE_ST.running&&TUNE_ST.session;
+  if(ts)jobs.push({t:'agent',txt:'tuning '+(ts.completed_trials||0)+'/'+(ts.max_trials||'?')});
+  if(EVAL_PROG&&EVAL_PROG.running)jobs.push({t:'server',txt:'eval '+(EVAL_PROG.task||'running')});
+  const J=SETUP&&SETUP.job;
+  if(J&&J.state==='running')jobs.push({t:'settings',txt:(J.name||'setup')+' running'});
+  if(DL_ACTIVE>0)jobs.push({t:'hf',txt:DL_ACTIVE+' download'+(DL_ACTIVE>1?'s':'')});
+  box.innerHTML=jobs.map(j=>'<button type="button" class="pill warn job" data-jobtab="'+j.t+'" title="Open '+esc(TAB_TITLES[j.t]||j.t)+'">'
+    +'<span class="dot"></span>'+esc(j.txt)+'</button>').join('');
+  box.classList.toggle('hide',!jobs.length);
+}
+$('#jobs').addEventListener('click',e=>{const b=e.target.closest('[data-jobtab]');if(b)setTab(b.dataset.jobtab)});
+async function pollJobs(){
+  const tasks=[];
+  if(tab!=='agent')tasks.push(api('/api/agent/status').then(d=>{renderAgentLlmChip(d.llm);renderTuneStatus(d.tune)}).catch(()=>{}));
+  if(!EVALPOLL)tasks.push(api('/api/eval/status').then(p=>{paintEvalStatus(p);if(p&&p.running)startEvalPoll()}).catch(()=>{}));
+  if(!DLTIMER)tasks.push(pollDownloads());
+  if(SETUP&&SETUP.job&&SETUP.job.state==='running'&&!SETUPTIMER)tasks.push(loadSetup());
+  await Promise.all(tasks);
+  drawJobs();
+}
+
 /* ============================== polling & keys ============================== */
+let TICKS=0,VITALS_AT=0;
 function tick(){
   if(document.hidden)return;
-  pollStatus();
-  pollTelemetry();
-  if(tab==='strata'){loadStrata();pollStrataTelemetry();}
-  if(tab==='avalon')loadAvalon();
-  if(tab==='agent')loadAgentStatus();
-  if(tab==='maya')loadMaya();
+  TICKS++;
+  poll('status',()=>pollStatus());
+  poll('telemetry',pollTelemetry);
+  if(tab==='strata'){poll('strata',loadStrata);poll('strataTele',pollStrataTelemetry);}
+  if(tab==='avalon')poll('avalon',()=>loadAvalon());
+  if(tab==='agent')poll('agent',loadAgentStatus);
+  if(tab==='maya')poll('maya',loadMaya);
+  if(TICKS%2===0)poll('jobs',pollJobs);
 }
 setInterval(tick,2500);
-setInterval(()=>{if(!document.hidden)refreshVitals()},5000);
-setInterval(()=>{if(!document.hidden&&tab==='vitals')refreshVitals()},2000);
-setInterval(()=>{if(!document.hidden&&tab==='server')refreshLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='strata')refreshStrataLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='avalon')refreshAvalonLog()},1500);
-setInterval(()=>{if(!document.hidden&&tab==='maya')refreshMayaLog()},1500);
+// One vitals timer: 2 s while the Vitals tab is open, 5 s otherwise (feeds the rail meter).
+setInterval(()=>{
+  if(document.hidden)return;
+  const every=tab==='vitals'?2000:5000;
+  if(Date.now()-VITALS_AT<every-200)return;
+  VITALS_AT=Date.now();poll('vitals',refreshVitals);
+},1000);
+setInterval(()=>{if(!document.hidden&&tab==='server')poll('log',refreshLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='strata')poll('stlog',refreshStrataLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='avalon')poll('avlog',refreshAvalonLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='maya')poll('mayalog',refreshMayaLog)},1500);
 async function refreshAvalonLog(){
   try{const d=await api('/api/avalon/log');AVLOGTEXT=d.log||'';paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn')}catch(e){}
 }
