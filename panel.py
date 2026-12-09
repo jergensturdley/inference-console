@@ -6170,8 +6170,18 @@ def api_eval_run(b: EvalRunBody):
         raise HTTPException(409, "No server ready — load a model or start an engine first")
     cur = _current_llm()
     model = cur[0] if cur else "model"
-    threading.Thread(target=EVAL.run, args=(b.task_id, model, b.max_tokens), daemon=True).start()
+    try:
+        EVAL.start(b.task_id, model, b.max_tokens)    # lock check + thread start are atomic
+    except EvalError as e:
+        raise HTTPException(409, str(e))
     return {"started": True, "task": b.task_id, "model": model}
+
+@app.post("/api/eval/cancel")
+def api_eval_cancel():
+    """Stop the running eval: kills the verifier process group; the run resets its workspace."""
+    if not EVAL.cancel():
+        return {"ok": False, "cancel_requested": False, "detail": "no eval run in progress"}
+    return {"ok": True, "cancel_requested": True}
 
 @app.get("/api/eval/status")
 def api_eval_status():

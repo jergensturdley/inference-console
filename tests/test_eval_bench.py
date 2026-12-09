@@ -105,9 +105,10 @@ class EvalBenchTest(unittest.TestCase):
         task = b.task("calc-add")
         first = b.prepare(task)
         (first / "calc.py").write_text("def add(a, b):\n    return 99\n")
-        second = b.prepare(task)      # .prepared exists, no re-copy of local_path
+        (self.src / "calc.py").write_text("# source changed after provisioning\n")
+        second = b.prepare(task)      # .prepared exists: reset to baseline, no re-copy
         self.assertEqual(first, second)
-        self.assertEqual((second / "calc.py").read_text(), "def add(a, b):\n    return 99\n")
+        self.assertEqual((second / "calc.py").read_text(), "def add(a, b):\n    return a - b\n")
 
     # ---------------------------------------------------------------- the loop
     def test_model_that_fixes_it_passes(self):
@@ -175,8 +176,7 @@ class EvalBenchTest(unittest.TestCase):
                 "<<<END>>>")
         row = self.bench(chat=lambda m, t: edit).run("calc-add")
         self.assertTrue(row["passed"], row)
-        repo = self.tmp / "work" / "calc-add" / "repo"
-        self.assertIn("return a + b", (repo / "calc.py").read_text())
+        self.assertIn("+    return a + b", row["diff"])      # workspace itself is reset after the run
 
     def test_edit_with_an_ambiguous_old_block_is_rejected(self):
         (self.src / "calc.py").write_text(
