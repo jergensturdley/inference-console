@@ -79,11 +79,85 @@ def _migrate_legacy_paths():
     except OSError:
         pass  # a failed migration must not brick the panel; it just starts with defaults
 
+def _atomic_write(path, data, mode=None, backup=False):
+    """Crash-safe replace of `path` with `data` (str or bytes).
+
+    Writes the real target when `path` is a symlink (so dotfile managers keep their link),
+    optionally copies the original to `<name>.bak` first, creates the temp file with the
+    final permissions (`mode`, else the existing file's mode, else 0o644) so a secret file is
+    never briefly world-readable, fsyncs it, renames it over the target and fsyncs the
+    directory best-effort. Returns the path actually written."""
+    real = Path(os.path.realpath(Path(path).expanduser()))
+    real.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cur_mode = os.stat(real).st_mode & 0o7777
+    except FileNotFoundError:
+        cur_mode = None
+    if backup and cur_mode is not None:
+        shutil.copy2(real, real.with_name(real.name + ".bak"))
+    perm = mode if mode is not None else (cur_mode if cur_mode is not None else 0o644)
+    buf = data.encode() if isinstance(data, str) else bytes(data)
+    tmp = real.with_name(f".{real.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_EXCL, perm)
+    try:
+        try:
+            os.fchmod(fd, perm)  # umask may have narrowed the create mode
+        except (AttributeError, OSError):
+            pass
+        view = memoryview(buf)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(real.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+    return real
+
 def load_config():
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2))
-    cfg = json.loads(CONFIG_PATH.read_text())
+        _atomic_write(CONFIG_PATH, json.dumps(DEFAULT_CONFIG, indent=2), mode=0o600)
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+        if not isinstance(cfg, dict):
+            raise ValueError("config root is not a JSON object")
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+        # A torn or hand-broken config must not crash-loop the unit under systemd: park it
+        # next to the original for inspection and start from defaults.
+        bad = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(CONFIG_PATH, bad)
+        except OSError:
+            bad = None
+        print(f"config: {CONFIG_PATH} is unreadable ({e}); moved to {bad}, using defaults",
+              file=sys.stderr, flush=True)
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        try:
+            _atomic_write(CONFIG_PATH, json.dumps(cfg, indent=2), mode=0o600)
+        except OSError:
+            pass
     for k, v in DEFAULT_CONFIG.items():
         cfg.setdefault(k, v)
     return cfg
@@ -130,9 +204,7 @@ def _read_json(path: Path, default):
         return default
 
 def _write_json(path: Path, data):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1))
-    tmp.replace(path)
+    _atomic_write(path, json.dumps(data, indent=1))
 
 # ---------------------------------------------------------------- llama-server capabilities
 _caps_cache: dict = {}
@@ -3542,12 +3614,22 @@ def api_avalon_snapshot_delete(sid: str):
     return {"ok": True}
 
 # ---------------------------------------------------------------- avalon access
+_cfg_lock = threading.RLock()
+
 def _save_config_secure():
-    CONFIG_PATH.write_text(json.dumps(CFG, indent=2))
-    try:
-        os.chmod(CONFIG_PATH, 0o600)
-    except Exception:
-        pass
+    """CFG holds secrets and is mutated from several request threads: serialise a snapshot
+    under the lock and write it atomically at 0600 (the temp file is born 0600 too)."""
+    import copy
+    with _cfg_lock:
+        for attempt in range(3):
+            try:
+                text = json.dumps(copy.deepcopy(CFG), indent=2)
+                break
+            except RuntimeError:  # another thread resized a nested dict mid-copy
+                if attempt == 2:
+                    raise
+                time.sleep(0.01)
+        _atomic_write(CONFIG_PATH, text, mode=0o600)
 
 _lan_ip_cache = {"ts": 0.0, "ip": "127.0.0.1"}
 
