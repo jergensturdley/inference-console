@@ -1048,7 +1048,7 @@ class ProxyService:
                 try:
                     ipaddress.ip_address(b)
                 except ValueError:
-                    raise HTTPException(400, "bind must be an IP address (or empty for the panel's bind_host)")
+                    raise HTTPException(400, "bind must be an IP address (or empty for 127.0.0.1, this machine only)")
             new["bind"] = b
         if patch.get("require_key") is not None:
             k = str(patch["require_key"]).strip()

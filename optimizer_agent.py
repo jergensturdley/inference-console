@@ -3388,9 +3388,9 @@ class OptimizerAgent:
                         pct = f" ({round(100 * d['done'] / d['total'])}%)" if d.get("total") else ""
                         lines.append(f"- `{d.get('file') or d.get('id')}` — **{d.get('status')}**{pct}")
                     reply = "**Hugging Face Downloads**\n" + "\n".join(lines)
-                actions.append({"label": "Open Models & Downloads Tab", "type": "open_tab", "tab": "models"})
+                actions.append({"label": "Open Downloads Tab", "type": "open_tab", "tab": "hf"})
             else:
-                reply = "Download status hook is not available."
+                reply = "Download status is not available in this panel."
 
         elif action_id == "optimize_engine":
             goal = str(p.get("goal") or "balanced")
@@ -3499,7 +3499,7 @@ class OptimizerAgent:
                 gen = res.get("gen_tps") or res.get("tok_s") or res.get("tokens_per_second") or 0
                 pp = res.get("prompt_tps") or res.get("prefill_tps") or 0
                 reply = f"**Benchmark complete (`{pk}`, {mt} tok)**\n- Generation: **{round(float(gen), 2)} tok/s**" + (f"\n- Prefill: **{round(float(pp), 2)} tok/s**" if pp else "")
-                actions.append({"label": "Open Benchmarks Tab", "type": "open_tab", "tab": "bench"})
+                actions.append({"label": "Open llama.cpp Tab (benchmarks)", "type": "open_tab", "tab": "server"})
             except Exception as e:
                 reply = f"Benchmark failed (make sure an engine is running first): {e}"
 
@@ -3539,7 +3539,7 @@ class OptimizerAgent:
                 except Exception as e:
                     reply = f"Strata doctor failed: {e}"
             else:
-                reply = "Strata doctor hook is not wired."
+                reply = "Strata doctor is not available in this panel."
 
         elif action_id == "diagnose_engine":
             diag = self.diagnose_failure(engine=eng, last_config=self._last_known_config(eng), use_llm=True)
@@ -3639,7 +3639,7 @@ class OptimizerAgent:
                 except Exception as e:
                     reply = f"Coding-agent sync failed (is an engine running?): {e}"
             else:
-                reply = "Coding-agent sync hook is not wired."
+                reply = "Coding-agent sync is not available in this panel."
 
         elif action_id == "agent_memory":
             mem = self.store.memory_summary(limit=8)
@@ -5019,7 +5019,7 @@ class OptimizerAgent:
         existing GPU workloads.
         """
         if not self.host.hf_search_fn or not self.host.hf_files_fn:
-            raise RuntimeError("HF search hooks are not wired")
+            raise RuntimeError("Hugging Face search is not available in this panel")
         vit = self.host.vitals(refresh=False)
         gpu = vit.get("gpu") or {}
         mem = vit.get("mem") or {}

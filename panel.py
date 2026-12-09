@@ -8216,7 +8216,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
     <span class="tag mut hide" id="hdridle" title="Idle auto-unload timer"></span>
     <span class="jobs hide" id="jobs" aria-label="Background jobs"></span>
   </div>
-  <label class="host-toggle" id="hdrhostwrap" title="Bind model servers to 0.0.0.0 (LAN) instead of 127.0.0.1">
+  <label class="host-toggle" id="hdrhostwrap" title="Bind llama.cpp, Avalon and Strata to 0.0.0.0 (LAN/tailnet) instead of 127.0.0.1. The panel and the proxy have their own bind settings.">
     <input type="checkbox" switch id="hdrhost">
     <span id="hdrhostlbl">0.0.0.0</span>
   </label>
@@ -8296,11 +8296,11 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       <button class="btn acc2" data-agent-quick="llama:tune">Agent Auto-Tune</button>
       <button class="btn" data-agent-quick="llama:diagnose">Diagnose failure</button>
       <button class="btn" id="agentsbtn">Register in coding agents…</button>
-      <label class="host-toggle" id="srvhostwrap" title="Bind model servers to 0.0.0.0 (all interfaces / LAN)">
+      <label class="host-toggle" id="srvhostwrap" title="Bind llama.cpp, Avalon and Strata to 0.0.0.0 (LAN/tailnet) instead of 127.0.0.1">
         <input type="checkbox" switch id="srvhost">
         <span>Host on 0.0.0.0</span>
       </label>
-      <span class="hint" id="srvhostnote">Binds 127.0.0.1 (local only)</span>
+      <span class="hint" id="srvhostnote">Binds 127.0.0.1 (this machine only)</span>
     </div>
   </div>
 
@@ -8487,7 +8487,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       <button class="btn acc2" data-agent-quick="strata:tune">Agent Auto-Tune</button>
       <button class="btn" data-agent-quick="strata:diagnose">Diagnose</button>
       <button class="btn" id="strataagentsbtn" title="Point omp, opencode, codex, aider, zed, pi, claude-code, hermes, kimi… at the running Strata server">Register in coding agents…</button>
-      <label class="host-toggle" id="stratahostwrap" title="Default Strata launches to --access lan (0.0.0.0)">
+      <label class="host-toggle" id="stratahostwrap" title="Bind llama.cpp, Avalon and Strata to 0.0.0.0 (LAN/tailnet). Strata launches default to --access lan.">
         <input type="checkbox" switch id="stratahost">
         <span>Host on 0.0.0.0</span>
       </label>
@@ -8510,8 +8510,8 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       <div class="field"><label>Drafting mode</label><select id="st-drafting"><option value="">auto</option><option>mtp</option><option>dflash2</option><option>off</option></select></div>
       <div class="field"><label>Tuning</label><select id="st-tune"><option value="">skip (CLI default)</option><option>quick</option><option>thorough</option></select></div>
       <div class="field"><label>Access</label><select id="st-access"><option value="" id="st-access-def">default (127.0.0.1 / local)</option><option>local</option><option>lan</option><option>cloudflare</option><option>tailscale</option></select></div>
-      <div class="field"><label>Port</label><input id="st-port" type="number" min="1024" max="65535" placeholder="8080"></div>
-      <div class="field"><label>GPU cards (--gpu)</label><input id="st-gpu" type="text" placeholder="e.g. 0,1 — default: all"></div>
+      <div class="field"><label>Port</label><input id="st-port" type="number" min="1024" max="65535" placeholder="blank = Strata picks"></div>
+      <div class="field"><label>GPU cards (--gpu)</label><input id="st-gpu" type="text" placeholder="e.g. 0,1 (blank = all)"></div>
       <div class="field"><label>Save as preset</label><input id="st-savepreset" type="text" placeholder="preset name (optional)"></div>
       <div class="field" style="grid-column:1 / -1"><label>Advanced engine settings (--set, space-separated key=value)</label><input id="st-set" type="text" placeholder="e.g. prefill=65536 STRATA_PIN_BY_NEED=1"></div>
       <div class="field" style="grid-column:1 / -1">
@@ -8519,7 +8519,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
           <label class="switch"><input type="checkbox" id="st-restart"><span class="track"></span><span class="hint">restart if busy</span></label>
           <label class="switch"><input type="checkbox" id="st-retune"><span class="track"></span><span class="hint">re-tune</span></label>
           <label class="switch"><input type="checkbox" id="st-newkey"><span class="track"></span><span class="hint">new API key</span></label>
-          <label class="switch"><input type="checkbox" id="st-nokey"><span class="track"></span><span class="hint">no API key</span></label>
+          <label class="switch"><input type="checkbox" id="st-nokey"><span class="track"></span><span class="hint">no API key (open to anyone who can reach it)</span></label>
         </div>
       </div>
     </div>
@@ -8967,7 +8967,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
   <!-- Phase 2: Hardware-Aware HF Model / Quant Recommender -->
   <div class="card">
     <div class="hd"><h2>Hardware-Aware Hugging Face Recommender</h2></div>
-    <p class="hint" style="margin:0 0 10px">Searches HF GGUF repos and scores quants against your real VRAM + RAM with MoE-aware hybrid placement (pairs matching mmproj/draft files automatically).</p>
+    <p class="hint" style="margin:0 0 10px">Searches Hugging Face GGUF repos and scores quants against your real VRAM + RAM with MoE-aware hybrid placement (pairs matching mmproj/draft files automatically).</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <input id="ag-hf-q" type="text" placeholder="e.g. Qwen3-Coder, DeepSeek, Llama-3.3, Gemma-3…" style="flex:1;min-width:220px">
       <select id="ag-hf-goal">
@@ -9112,12 +9112,12 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
     <div class="hd"><h2>Panel &amp; Runtime Settings</h2><span class="tag mut" id="set-caps-badge"></span></div>
     <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
       <div class="field" style="grid-column:1 / -1">
-        <label>Model directories (one absolute path per line; first existing dir receives HF downloads) <span id="set-disks"></span></label>
+        <label>Model directories (one absolute path per line; first existing dir receives Downloads) <span id="set-disks"></span></label>
         <textarea id="set-dirs" rows="3"></textarea>
       </div>
       <div class="field" style="grid-column:1 / -1">
         <label>llama-server binary path <span id="set-bin-ver"></span></label>
-        <input id="set-bin" type="text" placeholder="/usr/local/bin/llama-server">
+        <input id="set-bin" type="text" placeholder="e.g. /usr/local/bin/llama-server">
         <div class="kvs" id="set-bin-flags" style="margin-top:4px"></div>
       </div>
       <div class="field">
@@ -9135,7 +9135,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
             <input type="checkbox" switch id="set-modelhost">
             <span>Host model servers on 0.0.0.0</span>
           </label>
-          <span class="hint" id="set-modelhost-hint">Binds 127.0.0.1 (local only)</span>
+          <span class="hint" id="set-modelhost-hint">Binds 127.0.0.1 (this machine only)</span>
         </div>
       </div>
       <div class="field">
@@ -9152,7 +9152,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       </div>
       <div class="field" style="grid-column:1 / -1">
         <label>Strata CLI path (optional; blank = auto-detect: $STRATA_BIN, PATH, ~/.strata/bin, /usr/local/bin, app bundle) <span id="set-strata-status"></span></label>
-        <input id="set-stratabin" type="text" placeholder="/usr/local/bin/strata">
+        <input id="set-stratabin" type="text" placeholder="blank = auto-detect">
       </div>
       <div class="field">
         <label>Strata model alias (advertised to coding agents)</label>
@@ -9222,7 +9222,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
     <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
       <div class="field"><label>Enabled</label><label class="switch"><input type="checkbox" id="rq-enabled"><span class="track"></span><span class="hint">Listen on the proxy port</span></label></div>
       <div class="field"><label>Port</label><input id="rq-port" type="number" min="1024" max="65535" placeholder="8800"></div>
-      <div class="field"><label>Bind address</label><input id="rq-bind" type="text" placeholder="same as panel"></div>
+      <div class="field"><label>Bind address</label><input id="rq-bind" type="text" placeholder="empty = this machine only (127.0.0.1)" title="Empty = this machine only (127.0.0.1). Set 0.0.0.0 to allow LAN/tailnet clients, and set a Client key."><span class="hint">Empty = this machine only (127.0.0.1). Set 0.0.0.0 to allow LAN/tailnet clients, and set a Client key.</span></div>
       <div class="field"><label>Queue timeout (s)</label><input id="rq-qto" type="number" min="0" max="3600" placeholder="120"></div>
       <div class="field"><label>Client key (optional)</label><input id="rq-key" type="text" autocomplete="off" spellcheck="false" placeholder="none: no key required"></div>
       <div class="field"><label>Body capture</label><label class="switch"><input type="checkbox" id="rq-capture"><span class="track"></span><span class="hint">Keep request/response bodies (64KB each, memory only)</span></label></div>
@@ -9283,8 +9283,8 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
     <form id="rm-form">
       <div class="dlg-bd">
         <div class="form-grid">
-          <div class="field"><label for="rm-name">Name</label><input id="rm-name" type="text" maxlength="64" placeholder="Acer laptop"></div>
-          <div class="field"><label for="rm-url">Base URL</label><input id="rm-url" type="url" required placeholder="http://100.110.19.28:8080"></div>
+          <div class="field"><label for="rm-name">Name</label><input id="rm-name" type="text" maxlength="64" placeholder="e.g. Acer laptop"></div>
+          <div class="field"><label for="rm-url">Base URL</label><input id="rm-url" type="url" required placeholder="e.g. http://192.168.1.50:8080"></div>
           <div class="field"><label for="rm-key">API key (optional)</label><input id="rm-key" type="password" autocomplete="off" placeholder="--api-key of the remote server"></div>
           <div class="field"><label for="rm-prio">Proxy priority</label><input id="rm-prio" type="number" step="1" value="0"><span class="hint">Only used when no local engine is ready; higher wins.</span></div>
           <div class="field" style="grid-column:1 / -1"><label class="switch"><input type="checkbox" id="rm-enabled" checked><span class="track"></span><span class="hint">Enabled (polled, offered to chat and the proxy)</span></label></div>
@@ -9292,14 +9292,14 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
         <details style="margin-top:10px"><summary>SSH control (optional)</summary>
           <p class="hint">Runs <code>ssh -o BatchMode=yes user@host systemctl --user start|stop|restart &lt;unit&gt;</code> and <code>journalctl --user -u &lt;unit&gt;</code>. Needs key-based ssh from the panel host; nothing is installed remotely.</p>
           <div class="form-grid">
-            <div class="field"><label for="rm-sshhost">SSH host</label><input id="rm-sshhost" type="text" placeholder="100.110.19.28"></div>
-            <div class="field"><label for="rm-sshuser">SSH user</label><input id="rm-sshuser" type="text" placeholder="me"></div>
-            <div class="field"><label for="rm-sshunit">systemd --user unit</label><input id="rm-sshunit" type="text" placeholder="llama-server.service"></div>
+            <div class="field"><label for="rm-sshhost">SSH host</label><input id="rm-sshhost" type="text" placeholder="e.g. 192.168.1.50"></div>
+            <div class="field"><label for="rm-sshuser">SSH user</label><input id="rm-sshuser" type="text" placeholder="e.g. jane"></div>
+            <div class="field"><label for="rm-sshunit">systemd --user unit</label><input id="rm-sshunit" type="text" placeholder="e.g. llama-server.service"></div>
           </div>
         </details>
         <details style="margin-top:10px"><summary>RPC offload endpoint (experimental)</summary>
           <p class="hint">A ggml <code>rpc-server</code> on this host (<code>host:port</code>). When set, the llama.cpp launch dialog offers <code>--rpc</code>. Usually slower than local over a LAN; off unless you tick it at launch.</p>
-          <div class="field"><label for="rm-rpc">rpc_endpoint</label><input id="rm-rpc" type="text" placeholder="100.110.19.28:50052"></div>
+          <div class="field"><label for="rm-rpc">RPC endpoint (host:port)</label><input id="rm-rpc" type="text" placeholder="e.g. 192.168.1.50:50052"></div>
         </details>
         <div id="rm-testres" class="hint" style="margin-top:10px"></div>
       </div>
@@ -9337,7 +9337,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
     <div id="ag-menu-acc" class="ag-menu-acc" aria-label="Agent action categories"></div>
   </div>
   <div class="agent-drawer-bd" id="ag-sb-msgs">
-    <div class="agent-msg bot">Pick any workflow from <b>Actions Menu</b> above (quant calculator &amp; HF pull, engine optimization, auto-tune, benchmarks, diagnostics, thermal guard, coding-agent sync) or type freely below.</div>
+    <div class="agent-msg bot">Pick any workflow from <b>Actions Menu</b> above (quant calculator &amp; downloads, engine optimization, auto-tune, benchmarks, diagnostics, thermal guard, coding-agent sync) or type freely below.</div>
   </div>
   <div class="agent-drawer-ft">
     <form id="ag-tpl-form" class="ag-tpl-form" hidden>
@@ -9490,7 +9490,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
       </div>
       <div class="field">
         <label>Tensor split (--tensor-split, per-device)</label>
-        <input id="ld-tsplit" type="text" placeholder="e.g. 1 1 or 0,3 — blank = off">
+        <input id="ld-tsplit" type="text" placeholder="e.g. 1 1 or 0,3 (blank = off)">
       </div>
       <div class="field">
         <label>Batch threads (--threads-batch)</label>
@@ -10275,8 +10275,8 @@ function drawModelHost(){
   const host=MODEL_HOST_STATE.host||'127.0.0.1';
   const ip=MODEL_HOST_STATE.ip||'127.0.0.1';
   const tip=on
-    ?('Model servers bind 0.0.0.0 (LAN: '+ip+') — click to switch back to 127.0.0.1')
-    :'Model servers bind 127.0.0.1 (local only) — click to host on 0.0.0.0';
+    ?('llama.cpp, Avalon and Strata bind 0.0.0.0 (LAN: '+ip+'). Click to go back to 127.0.0.1 (this machine only).')
+    :'llama.cpp, Avalon and Strata bind 127.0.0.1 (this machine only). Click to bind 0.0.0.0 (LAN/tailnet).';
   for(const [id,wrap] of [['#hdrhost','#hdrhostwrap'],['#srvhost','#srvhostwrap'],['#stratahost','#stratahostwrap']]){
     const inp=$(id),w=$(wrap);
     if(inp)inp.checked=on;
@@ -10288,7 +10288,7 @@ function drawModelHost(){
   if(setHint){
     setHint.textContent=on
       ?('Binds 0.0.0.0 · reachable on LAN at '+ip)
-      :'Binds 127.0.0.1 (local only)';
+      :'Binds 127.0.0.1 (this machine only)';
   }
   const stDef=$('#st-access-def');
   if(stDef)stDef.textContent=on?'default (0.0.0.0 / lan)':'default (127.0.0.1 / local)';
@@ -10305,7 +10305,7 @@ function drawModelHost(){
         ?('Binds 0.0.0.0 · LAN http://'+ip+':'+port+'/v1')
         :'Binds 0.0.0.0 (all interfaces)';
     }else{
-      note.textContent='Binds 127.0.0.1 (local only)';
+      note.textContent='Binds 127.0.0.1 (this machine only)';
     }
   }
   if(typeof stPreview==='function'&&$('#st-cmd'))stPreview();
@@ -10355,13 +10355,13 @@ async function toggleModelHost(on){
           +'.<br><br>Restart running <b>'+esc(need.join(' & '))+'</b> now to apply immediately? (Cancel to apply on next launch.)',
         'Restart now',false);
       if(ok){await restartMismatchedServers();}
-      else{toast('Saved ('+r.host+') — restart running server to apply','warn',5000);}
+      else{toast('Saved ('+r.host+'). Restart the running server to apply.','warn',5000);}
     }else if(r.running&&r.running.strata&&r.running.strata.running){
-      toast('Model servers set to '+r.host+' — relaunch Strata to apply','ok',5000);
+      toast('Model servers set to '+r.host+'. Relaunch Strata to apply.','ok',5000);
     }else{
       toast(r.lan
         ?('Model servers set to 0.0.0.0'+(r.ip&&r.ip!=='127.0.0.1'?' (LAN: '+r.ip+')':''))
-        :'Model servers set to 127.0.0.1 (local only)','ok',3500);
+        :'Model servers set to 127.0.0.1 (this machine only)','ok',3500);
     }
   }catch(e){
     toast('Failed to update host: '+e.message,'err',8000);
@@ -11020,7 +11020,7 @@ async function send(){
   const q=ta.value.trim();
   if(!q||BUSY)return;
   const ct=chatTarget();
-  if(!ct)return toast('Start a model first (Models, Strata, or Avalon tab)','warn');
+  if(!ct)return toast('Start a model first (Models, Strata, Avalon or Maya tab), or pick a remote host','warn');
   ta.value='';autosize();saveDraft();
   const th=$('#chat');if(th.querySelector('.empty'))th.innerHTML='';
   const um={role:'user',content:q};HIST.push(um);addMsg(um,HIST.length-1);
@@ -11662,7 +11662,7 @@ async function loadAvalonAccess(){
             +'<span class="hint">send as <code>Authorization: Bearer &lt;key&gt;</code></span>'
           :'<button class="btn sm" id="regen">Add API key</button>'
             +'<span class="hint">no API key required · click to protect LAN access with a bearer token</span>')
-      :'<span class="tag mut">local only · http://127.0.0.1:'+port+'/v1</span>'
+      :'<span class="tag mut">this machine only · http://127.0.0.1:'+port+'/v1</span>'
         +'<span class="hint">Turn on the switch above to expose it on the LAN.</span>';
     const rg=$('#regen');
     if(rg)rg.addEventListener('click',async()=>{
@@ -11675,7 +11675,7 @@ $('#avalonaccess').addEventListener('click',e=>{const b=e.target.closest('[data-
 $('#avalonlan').addEventListener('change',async e=>{
   const on=e.target.checked;e.target.disabled=true;
   try{await post('/api/avalon/access',{lan:on});
-    toast(on?'Avalon exposed on 0.0.0.0 (LAN) with an API key':'Avalon back to local-only (127.0.0.1)','ok')}
+    toast(on?'Avalon exposed on 0.0.0.0 (LAN) with an API key':'Avalon back to this machine only (127.0.0.1)','ok')}
   catch(err){toast('Failed: '+err.message,'err');e.target.checked=!on}
   e.target.disabled=false;loadAvalonAccess();loadAvalon();loadModelHost();
 });
@@ -11972,7 +11972,7 @@ function drawSetup(){
   else if(jk!==SETUP_SEEN){
     SETUP_SEEN=jk;
     if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
-    if(J.state==='failed')toast('Engine setup failed — see log','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
+    if(J.state==='failed')toast('Engine setup failed. See the log in Settings.','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
   }
   drawJobs();
 }
@@ -12004,7 +12004,7 @@ async function loadSettings(){
     $('#sethostwrap').classList.toggle('on',mLan);
     $('#set-modelhost-hint').textContent=mLan
       ?('Binds 0.0.0.0 · reachable on LAN at '+(s.lan_ip||'127.0.0.1'))
-      :'Binds 127.0.0.1 (local only)';
+      :'Binds 127.0.0.1 (this machine only)';
     $('#set-idle').value=s.idle_unload_min||0;
     $('#set-reserve').value=s.vram_reserve_mb!=null?s.vram_reserve_mb:512;
     $('#set-hftok').value='';
@@ -12037,8 +12037,8 @@ $('#set-modelhost').addEventListener('change',e=>{
   const on=e.target.checked;
   $('#sethostwrap').classList.toggle('on',on);
   $('#set-modelhost-hint').textContent=on
-    ?('Will bind 0.0.0.0 (LAN: '+(MODEL_HOST_STATE.ip||'127.0.0.1')+') — click Save settings to apply')
-    :'Will bind 127.0.0.1 (local only) — click Save settings to apply';
+    ?('Will bind 0.0.0.0 (LAN: '+(MODEL_HOST_STATE.ip||'127.0.0.1')+'). Click Save settings to apply.')
+    :'Will bind 127.0.0.1 (this machine only). Click Save settings to apply.';
 });
 $('#set-reload').addEventListener('click',loadSettings);
 $('#set-save').addEventListener('click',async()=>{
@@ -12135,7 +12135,7 @@ function buildPaletteItems(){
   items.push({label:'Engine setup (llama.cpp / Strata / Avalon)',sub:'Settings',run:()=>{setTab('settings');loadSetup()}});
   items.push({label:'Restart the panel process',sub:'Panel',run:()=>{setTab('settings');loadPanelProc();$('#panelrestart').click()}});
   items.push({
-    label:MODEL_HOST_STATE.lan?'Switch model servers to 127.0.0.1 (local only)':'Host model servers on 0.0.0.0 (LAN)',
+    label:MODEL_HOST_STATE.lan?'Switch model servers to 127.0.0.1 (this machine only)':'Host model servers on 0.0.0.0 (LAN)',
     sub:'currently '+(MODEL_HOST_STATE.host||'127.0.0.1'),
     run:()=>toggleModelHost(!MODEL_HOST_STATE.lan)
   });
@@ -12535,7 +12535,7 @@ $('#ag-hf-go')?.addEventListener('click',async()=>{
       +'<button class="btn xs primary" data-hf-rec-pull="'+i+'">Queue Pull</button></div>'
     ).join(''):'<span class="hint">No fitting GGUF quants found for that query.</span>';
     $('#ag-hf-out')._recs=recs;
-  }catch(e){toast('HF recommend failed: '+e.message,'err')}
+  }catch(e){toast('Hugging Face recommendation failed: '+e.message,'err')}
   btn.disabled=false;
 });
 $('#ag-hf-out')?.addEventListener('click',async e=>{
@@ -13372,7 +13372,7 @@ function rtInit(){
     const on=e.target.checked;
     try{
       await post('/api/router/config',{enabled:on});
-      toast(on?'Router mode on: Load and Start router launch llama-server with the library preset'
+      toast(on?'Router mode on: Load and Start router now start one llama-server that serves the whole library'
         :(rtRunning()?'Router mode off: the running router stays up until you stop it':'Router mode off'),'ok',5000);
     }catch(err){e.target.checked=!on;toast('Save failed: '+err.message,'err')}
     rtLoad();
@@ -13700,7 +13700,7 @@ async function rqLoadConfig(){
   try{RQ_CFG=await api('/api/proxy/config')}catch(e){return toast('Proxy config: '+e.message,'err')}
   const c=RQ_CFG;
   $('#rq-enabled').checked=Boolean(c.enabled);$('#rq-port').value=c.port;
-  $('#rq-bind').value=c.bind_raw||'';$('#rq-bind').placeholder='same as panel ('+(c.bind_default||'0.0.0.0')+')';
+  $('#rq-bind').value=c.bind_raw||'';$('#rq-bind').placeholder='empty = this machine only ('+(c.bind_default||'127.0.0.1')+')';
   $('#rq-qto').value=c.queue_timeout_s;$('#rq-key').value=c.require_key||'';$('#rq-capture').checked=Boolean(c.capture_bodies);
 }
 async function rqSave(extra){
