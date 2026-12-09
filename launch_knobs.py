@@ -353,9 +353,13 @@ def extra_args(profile: dict, caps: dict) -> list[str]:
     draft = str(profile.get("draft") or "").strip()
     args: list[str] = []
     # Upstream defaults --spec-type to none, so a draft model alone would not speculate.
-    if draft and caps.get("draft", True) and "spec_type" not in kn and flags.get("spec_type") \
-            and "draft-simple" in (caps.get("spec_types") or SPEC_TYPES):
-        kn = {"spec_type": "draft-simple", **kn}
+    # An MTP head is not a standalone draft model: loading one as draft-simple crashes
+    # llama-server (SIGSEGV during load), so MTP files get draft-mtp like propose() offers.
+    if draft and caps.get("draft", True) and "spec_type" not in kn and flags.get("spec_type"):
+        allowed = caps.get("spec_types") or SPEC_TYPES
+        want = "draft-mtp" if re.search(r"mtp", Path(draft).name, re.I) else "draft-simple"
+        if want in allowed:
+            kn = {"spec_type": want, **kn}
     for key in KNOBS:
         if key == "slot_save_path":
             continue
