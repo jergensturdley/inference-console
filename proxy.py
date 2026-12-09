@@ -151,8 +151,12 @@ def make_local_provider(P):
             m = P.MGR.status() or {}
             if m.get("running") and m.get("port") and m["port"] != avp:
                 mdl = str(m.get("model") or "")
+                # F3 router mode: every model id the router knows routes here (the id is
+                # forwarded untouched, so the router loads/serves the one the client named)
+                rids = [x.get("id") for x in (m.get("models") or []) if isinstance(x, dict)]
                 add("llama", m["port"], "", "ready" if m.get("ready") else "loading",
-                    [m.get("alias"), Path(mdl).name if mdl else ""], 40)
+                    [m.get("alias"), Path(mdl).name if mdl else ""] + rids, 40,
+                    {"query_model": m.get("alias")} if m.get("mode") == "router" else None)
             else:
                 le = m.get("last_exit") or {}
                 add("llama", None, "", "down", [], 40,
@@ -499,7 +503,7 @@ class ProxyService:
                 "models": [str(m) for m in (raw.get("models") or []) if m],
                 "ready": ready, "state": state, "kind": raw.get("kind") or "local",
                 "priority": prio, "hint": raw.get("hint") or "", "port": raw.get("port"),
-                "last_exit": raw.get("last_exit")}
+                "last_exit": raw.get("last_exit"), "query_model": raw.get("query_model") or None}
 
     async def snapshot(self) -> dict:
         snap = self._snap
@@ -844,10 +848,12 @@ class ProxyService:
         async with httpx.AsyncClient(timeout=2.5) as client:
             async def one(b):
                 h = {"authorization": f"Bearer {b['api_key']}"} if b.get("api_key") else {}
+                # a llama-server router answers GET /slots and /metrics only with ?model=
+                q = {"model": b["query_model"]} if b.get("query_model") else None
                 row = {"name": b["name"], "kind": b["kind"], "state": b["state"], "base_url": b["base_url"],
                        "slots": None, "slots_error": None, "metrics": None, "metrics_error": None}
                 try:
-                    r = await client.get(b["base_url"] + "/slots", headers=h)
+                    r = await client.get(b["base_url"] + "/slots", headers=h, params=q)
                     j = r.json() if r.status_code == 200 else None
                     if isinstance(j, list):
                         row["slots"] = [_slot_summary(x) for x in j if isinstance(x, dict)]
@@ -856,7 +862,7 @@ class ProxyService:
                 except Exception as e:
                     row["slots_error"] = type(e).__name__
                 try:
-                    r = await client.get(b["base_url"] + "/metrics", headers=h)
+                    r = await client.get(b["base_url"] + "/metrics", headers=h, params=q)
                     if r.status_code == 200:
                         row["metrics"] = parse_metrics(r.text)
                     else:

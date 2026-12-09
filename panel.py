@@ -1146,6 +1146,9 @@ class ServerManager:
                 return {"ready": False}
             port = st["port"]
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        # F3 router mode: the router proxies /slots and /metrics to one child, named by ?model=
+        rmodel = router_mode.model_for(port)
+        params = {"model": rmodel} if rmodel else None
         out = {
             "ready": True, "port": port,
             "active_slots": 0, "total_slots": 0,
@@ -1158,7 +1161,7 @@ class ServerManager:
             "slots": [],
         }
         try:
-            r = httpx.get(f"http://127.0.0.1:{port}/slots", headers=headers, timeout=1.2)
+            r = httpx.get(f"http://127.0.0.1:{port}/slots", headers=headers, params=params, timeout=1.2)
             if r.status_code == 200 and isinstance(r.json(), list):
                 slots = r.json()
                 out["total_slots"] = len(slots)
@@ -1191,7 +1194,7 @@ class ServerManager:
         except Exception:
             pass
         try:
-            r = httpx.get(f"http://127.0.0.1:{port}/metrics", headers=headers, timeout=1.2)
+            r = httpx.get(f"http://127.0.0.1:{port}/metrics", headers=headers, params=params, timeout=1.2)
             if r.status_code == 200:
                 seen = set()
                 for ln in r.text.splitlines():
@@ -1312,7 +1315,7 @@ class ServerManager:
                    draft: str = "", draft_max: int = 16, draft_min: int = 0,
                    ot: str = "", tensor_split: str = "", tbatch: int | None = None,
                    keep: int | None = None, jinja: str = "on",
-                   port: int | None = None, host: str | None = None, knobs: dict | None = None, rpc: str = ""):
+                   port: int | None = None, host: str | None = None, knobs: dict | None = None, rpc: str | bool = ""):
         mp = Path(model)
         meta = next((m for m in scan_models()["models"] if m["path"] == model), None)
         igpu = preset.startswith("igpu")
@@ -1420,7 +1423,9 @@ class ServerManager:
                                         launch_knobs.knob_caps(binary, caps))
         if extra_args:
             args += extra_args.split()
-        args += remote_engines.rpc_args(rpc, caps)   # EXPERIMENTAL ggml rpc offload (F4)
+        if rpc is True:   # saved profiles / launch_opts keep the checkbox; resolve hosts now
+            rpc = remote_engines.rpc_endpoints()
+        args += remote_engines.rpc_args(rpc if isinstance(rpc, str) else "", caps)   # EXPERIMENTAL (F4)
         if port is not None:
             args += ["--port", str(port)]
         return args, preset, eff_ctx
@@ -1431,6 +1436,9 @@ class ServerManager:
               ncmoe=None, mlock=False, no_mmap=False, draft="", draft_max=16, draft_min=0,
               ot="", tensor_split="", tbatch=None, keep=None, jinja="on", save_profile=True,
               knobs=None, router=False, rpc=""):
+        opt = globals().get("OPT_AGENT")
+        if opt is not None and getattr(opt, "thermal_lockout", False):
+            raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
         if router:   # F3: llama-server --models-preset instead of -m
             return self._start_router(model, save_profile, dict(
                 preset=preset, extra_args=extra_args, ctx=ctx, ngl=ngl, threads=threads, fa=fa,
@@ -1473,7 +1481,7 @@ class ServerManager:
                 "mlock": mlock, "no_mmap": no_mmap, "extra_args": extra_args,
                 "draft": draft, "draft_max": draft_max, "draft_min": draft_min,
                 "ot": ot, "tensor_split": tensor_split, "tbatch": tbatch, "keep": keep,
-                "jinja": jinja, "knobs": knobs or {},
+                "jinja": jinja, "knobs": knobs or {}, "rpc": bool(rpc),
                 "updated_at": time.time(),
             }
             _write_json(LAUNCH_PROFILES_PATH, profs)
@@ -1506,6 +1514,7 @@ class ServerManager:
             "no_mmap": no_mmap, "draft": draft, "draft_max": draft_max,
             "draft_min": draft_min, "ot": ot, "tensor_split": tensor_split,
             "tbatch": tbatch, "keep": keep, "jinja": jinja, "knobs": knobs or {},
+            "rpc": bool(rpc),
         }
         self.info = {"pid": self.proc.pid, "port": port, "alias": mp.stem, "model": model,
                      "preset": resolved_preset, "ctx": eff_ctx, "host": eff_host,
@@ -1587,7 +1596,7 @@ class ServerManager:
             opts = {k: saved[k] for k in (
                 "preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv",
                 "parallel", "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft",
-                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs",
+                "draft_max", "draft_min", "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs", "rpc",
             ) if k in saved}
             if "preset" not in opts and st.get("preset") and st["preset"] != "external":
                 opts["preset"] = st["preset"]
@@ -3900,6 +3909,7 @@ class FitQueryBody(BaseModel):
     jinja: str = "on"
     extra_args: str = ""
     knobs: dict = {}
+    rpc: bool = False
 
 @app.post("/api/models/fit")
 def api_model_fit(b: FitQueryBody):
@@ -3919,6 +3929,7 @@ def api_model_fit(b: FitQueryBody):
             draft=b.draft, draft_max=b.draft_max, draft_min=b.draft_min,
             ot=b.ot, tensor_split=b.tensor_split, tbatch=b.tbatch, keep=b.keep,
             jinja=b.jinja, port=int(CFG.get("port_base", 8830) or 8830), knobs=b.knobs,
+            rpc=b.rpc,
         )
         cmd = _redact_cmd(shlex.join(args))
     except HTTPException as e:

@@ -57,7 +57,7 @@ _OOM_RE = re.compile(r"out of memory|\bOOM\b|failed to allocate|cudaMalloc faile
                      r"ErrorOutOfDeviceMemory|hipErrorOutOfMemory|unable to allocate", re.I)
 LAUNCH_KEYS = ("preset", "extra_args", "ctx", "ngl", "threads", "fa", "ctk", "ctv", "parallel",
                "batch", "ubatch", "ncmoe", "mlock", "no_mmap", "draft", "draft_max", "draft_min",
-               "ot", "tensor_split", "tbatch", "keep", "jinja")
+               "ot", "tensor_split", "tbatch", "keep", "jinja", "knobs", "rpc")
 METRICS = [  # key, label, higher_is_better
     ("decode_tps", "Decode tok/s", True),
     ("prefill_tps", "Prefill tok/s", True),
@@ -358,7 +358,8 @@ def cancel_job() -> dict:
 def _capture_original() -> dict:
     st = P.MGR.status()
     orig = {"running": bool(st.get("running")), "model": st.get("model"),
-            "opts": dict((P.MGR.info or {}).get("launch_opts") or {}), "cp_id": None}
+            "opts": dict((P.MGR.info or {}).get("launch_opts") or {}), "cp_id": None,
+            "router": (P.MGR.info or {}).get("mode") == "router"}
     if orig["running"] and not orig["opts"]:
         profs = P._read_json(P.LAUNCH_PROFILES_PATH, {})
         orig["opts"] = start_kwargs(profs.get(orig["model"]) or {})
@@ -381,11 +382,14 @@ def _restore(orig: dict) -> dict:
         except Exception as e:
             out["checkpoint_error"] = str(e)[:200]
     try:
-        if orig.get("running") and orig.get("model"):
+        if orig.get("running") and (orig.get("model") or orig.get("router")):
             if getattr(P.OPT_AGENT, "thermal_lockout", False):
                 P.MGR.stop()
                 out["relaunched"] = False
                 out["error"] = "thermal lockout: original config not relaunched"
+            elif orig.get("router"):   # F3 router: relaunch it, not a single model
+                P.MGR.start("", router=True)
+                out["relaunched"] = True
             else:
                 P.MGR.start(orig["model"], save_profile=False, **start_kwargs(orig["opts"]))
                 out["relaunched"] = True
