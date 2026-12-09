@@ -5589,11 +5589,13 @@ def api_agents(source: str | None = None):
             "registry": _load_agents_state(),
             "running": [running[0], running[1], running[2], running[4]] if running else None,
             "sources": sources,
-            "targets": targets}
+            "targets": targets,
+            "proxy": PROXY.status()}
 
 class AgentSyncBody(BaseModel):
     agents: list[str]
     source: str | None = None  # auto | panel | avalon | strata | maya
+    proxy: bool = False        # point agents at the stable proxy port instead of the engine
 
 @app.post("/api/agents/sync")
 def api_agents_sync(b: AgentSyncBody):
@@ -5605,6 +5607,12 @@ def api_agents_sync(b: AgentSyncBody):
         raise HTTPException(409, f"the {src} server isn't running — start it on its tab first")
     alias, port, ctx, key, source = cur
     base = f"http://127.0.0.1:{port}"
+    if b.proxy:
+        via = PROXY.agent_target()
+        if not via:
+            raise HTTPException(409, "the stable proxy is not listening — enable it on the Requests tab")
+        base, key = via
+        port = PROXY.settings()["port"]
     st = _load_agents_state()
     out = {}
     for aid in b.agents:
@@ -6145,6 +6153,16 @@ if (CFG.get("thermal_guard") or {}).get("enabled"):
     THERMAL_GUARD.start_loop()
 # never leave the GPU capped / fan in manual mode when the panel exits
 app.router.on_shutdown.append(THERMAL_GUARD.shutdown)
+
+# ---------------------------------------------------------------- stable /v1 proxy (proxy.py)
+import proxy as _proxy                                # noqa: E402  (needs _chat_target, MGR, ...)
+PROXY = _proxy.PROXY.configure(
+    get_cfg=lambda: CFG, save_cfg=_save_config_secure, atomic_write=_atomic_write,
+    data_dir=APP_DIR, panel=sys.modules[__name__],
+    bind_host=lambda: CFG.get("bind_host", "0.0.0.0"), panel_port=PORT)
+app.include_router(_proxy.router)
+app.router.on_startup.append(PROXY.startup)           # background thread: a taken port never blocks boot
+app.router.on_shutdown.append(PROXY.shutdown)
 
 # ---------------------------------------------------------------- private coding eval
 from eval_bench import EvalBench, EvalError      # noqa: E402  (needs _chat_target defined)
