@@ -811,6 +811,7 @@ class OptimizerAgent:
         self._last_llm_error: str = ""
         self._focus_model: str = ""          # llama model the conversation is about ("it")
         self._ui_ctx: dict[str, Any] = {}    # tab and selection the chat was sent from
+        self._commentary_skip_noted: str = ""  # served model the "commentary skipped" footer named
 
     def clear_chat_history(self) -> dict[str, Any]:
         self._chat_history = []
@@ -2827,6 +2828,59 @@ class OptimizerAgent:
                 pass
         return {}
 
+    @staticmethod
+    def _params_billions(label: str) -> float | None:
+        """Parameter count in billions from a GGUF size label: "360M", "7B", "35B-a3B", "8x7B"."""
+        lab = (label or "").strip()
+        m = re.search(r"(?i)(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*([BMK])\b", lab)
+        scale = {"B": 1.0, "M": 1e-3, "K": 1e-6}
+        if m:
+            return float(m.group(1)) * float(m.group(2)) * scale[m.group(3).upper()]
+        m = re.search(r"(?i)(\d+(?:\.\d+)?)\s*([BMK])\b", lab)
+        return float(m.group(1)) * scale[m.group(2).upper()] if m else None
+
+    def _served_model_too_small(self, port: int) -> dict[str, Any] | None:
+        """{model, params_b, size_gb, reason} when the locally served model is below the
+        commentary threshold (agent_llm_local_min_params_b, else agent_llm_local_min_file_gb
+        when the GGUF has no size label). None when it is big enough or cannot be sized."""
+        try:
+            st = self.host.mgr.status() or {}
+        except Exception:
+            return None
+        if not st.get("running") or not st.get("model") or (st.get("port") and int(st["port"]) != int(port)):
+            return None
+        meta = next((m for m in ((self.host.scan_models() or {}).get("models") or [])
+                     if m.get("path") == st.get("model")), None)
+        if not meta:
+            return None
+        min_b = float(self.host.cfg.get("agent_llm_local_min_params_b", 7) or 0)
+        min_gb = float(self.host.cfg.get("agent_llm_local_min_file_gb", 4) or 0)
+        params_b = self._params_billions(str(meta.get("params") or "")) \
+            or self._params_billions(str(meta.get("name") or ""))
+        size_gb = round(float(meta.get("size") or 0) / 1024**3, 2)
+        name = meta.get("name") or Path(str(meta.get("path"))).stem
+        if params_b is not None:
+            if params_b >= min_b:
+                return None
+            reason = f"{params_b:g}B parameters, below the {min_b:g}B minimum set by agent_llm_local_min_params_b"
+        else:
+            if size_gb >= min_gb:
+                return None
+            reason = f"a {size_gb:g} GB file, below the {min_gb:g} GB minimum set by agent_llm_local_min_file_gb"
+        return {"model": name, "path": meta.get("path"), "params_b": params_b, "size_gb": size_gb, "reason": reason}
+
+    def _commentary_skipped_footer(self) -> str:
+        """One plain footer per served model saying why there is no LLM commentary."""
+        skip = (self.llm_status() or {}).get("local_skipped")
+        if not skip or self._commentary_skip_noted == skip.get("path"):
+            return ""
+        self._commentary_skip_noted = str(skip.get("path") or "")
+        return (f"_No LLM commentary: no provider is configured, and the model you are serving "
+                f"(`{skip['model']}`, {skip['reason']}) is too small to give reliable advice, so it was not asked. "
+                "To get commentary, set a Base URL and Model under **Agent → LLM Provider** (any OpenAI-compatible "
+                "server, for example a bigger local llama-server), or pick **Active Local Engine Only** to use the "
+                "served model anyway._")
+
     def llm_status(self) -> dict[str, Any]:
         provider = (self.host.cfg.get("agent_llm_provider") or "").strip() or "custom"
         preset = PROVIDER_PRESETS.get(provider) or PROVIDER_PRESETS["custom"]
@@ -2847,6 +2901,21 @@ class OptimizerAgent:
                 "key_set": bool(key),
             }
         if (fallback or provider == "local_fallback") and local:
+            # The implicit fallback borrows whatever the user is serving. A small model writes
+            # confident nonsense about launch flags, so it is skipped below a size threshold.
+            # Choosing "Active Local Engine Only" as the provider is explicit and always honoured.
+            small = None if provider == "local_fallback" else self._served_model_too_small(local[0])
+            if small:
+                return {
+                    "available": False,
+                    "mode": "deterministic_only",
+                    "provider": provider,
+                    "provider_label": preset["label"],
+                    "url": url,
+                    "model": model,
+                    "key_set": bool(key),
+                    "local_skipped": small,
+                }
             return {
                 "available": True,
                 "mode": "local_fallback",
@@ -3917,6 +3986,12 @@ class OptimizerAgent:
         if st.get("mode") == "external":
             return f"{st.get('provider_label') or st.get('provider')} · {st.get('model')}"
         if st.get("mode") == "local_fallback":
+            try:
+                mst = self.host.mgr.status() or {}
+            except Exception:
+                mst = {}
+            if mst.get("running") and mst.get("model"):
+                return f"the model you are serving locally (`{Path(str(mst['model'])).stem}`)"
             return "the model you are serving locally"
         return "LLM"
 
@@ -4278,6 +4353,10 @@ class OptimizerAgent:
                     reply_parts.append(f"_Commentary from {self._llm_label()}:_\n" + rec["llm_analysis"])
                 elif self.llm_status().get("available") and self._last_llm_error:
                     reply_parts.append(f"_LLM commentary unavailable ({self._last_llm_error[:160]}); the plan above is from the rules engine._")
+                else:
+                    footer = self._commentary_skipped_footer()
+                    if footer:
+                        reply_parts.append(footer)
                 actions.append({
                     "label": f"Apply & Launch ({engine})",
                     "type": "apply",
@@ -4320,6 +4399,9 @@ class OptimizerAgent:
                         "Check **Agent → LLM Provider** (Base URL, API key, Model ID) and click **Test**."
                     )
                 else:
+                    footer = self._commentary_skipped_footer()
+                    if footer:
+                        reply_parts.append(footer)
                     reply_parts.append(
                         "Deterministic mode active (open the **Actions** menu above for every app workflow, or configure an LLM in **Agent → LLM Provider**). Try asking:\n"
                         "- *\"Calculate and pull best quant for Qwen3-32B assuming empty GPU\"*\n"
