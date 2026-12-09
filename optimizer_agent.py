@@ -787,6 +787,9 @@ _AFFIRM_RE = re.compile(
     r"^\s*(yes|yep|yeah|y|ok|okay|sure|confirm(ed)?|do it|go ahead|proceed|apply it|apply that|"
     r"launch it|launch that|run it|fix it|apply the fix|restart it|stop it|go)\b"
 )
+# Non-streaming completions return nothing until generation ends; a local 30B+ MoE with experts
+# on the CPU needs well over 45 s for a full answer, which used to time out every time.
+_LLM_READ_TIMEOUT_S = 150.0
 _PRONOUN_RE = re.compile(r"\b(it|that|this|that one|this one|same one)\b")
 
 
@@ -2796,7 +2799,7 @@ class OptimizerAgent:
                 "max_tokens": max_tokens,
             }
         try:
-            r = httpx.post(endpoint, headers=headers, json=payload, timeout=httpx.Timeout(10.0, read=45.0))
+            r = httpx.post(endpoint, headers=headers, json=payload, timeout=httpx.Timeout(10.0, read=_LLM_READ_TIMEOUT_S))
             if r.status_code == 400 and api_style == "openai":
                 body_low = (r.text or "").lower()
                 if "max_completion_tokens" in body_low or "temperature" in body_low:
@@ -2805,7 +2808,7 @@ class OptimizerAgent:
                         retry_payload["max_completion_tokens"] = retry_payload.pop("max_tokens")
                     if "temperature" in body_low:
                         retry_payload.pop("temperature", None)
-                    r = httpx.post(endpoint, headers=headers, json=retry_payload, timeout=httpx.Timeout(10.0, read=45.0))
+                    r = httpx.post(endpoint, headers=headers, json=retry_payload, timeout=httpx.Timeout(10.0, read=_LLM_READ_TIMEOUT_S))
             if r.status_code >= 400:
                 snippet = (r.text or "").strip().replace("\n", " ")[:220]
                 self._last_llm_error = f"HTTP {r.status_code} from {endpoint}: {snippet or r.reason_phrase}"
@@ -3708,7 +3711,9 @@ class OptimizerAgent:
         restarting = running_model == path
         verb = "Restart" if restarting else "Launch"
         lines = [f"{verb} `{name}` with context {new_ctx:,}"
-                 + (f" (now {int(old_ctx):,})" if old_ctx else "") + f". Everything else stays as in {source}:",
+                 + (f" (now {int(old_ctx):,})" if old_ctx and restarting else
+                    (f" (saved: {int(old_ctx):,})" if old_ctx and source.startswith("its saved") else ""))
+                 + f". Everything else stays as in {source}:",
                  f"- {self._cfg_summary(cfg)}"]
         if native and int(ctx) > native:
             lines.append(f"- {name} was trained for {native:,} tokens, so I capped the request at that.")
@@ -3847,6 +3852,7 @@ class OptimizerAgent:
             res = self._propose_relaunch_ctx(model, req_ctx)
             return _done(res["reply"], res["actions"])
 
+        llm_failed_note = ""
         # 0d. With an LLM available, a plain question goes to it instead of being hijacked by a
         #     keyword ("my models", "status") into a canned list that does not answer it.
         action_kws = ("quant", "pull", "download", "hugging face", "huggingface", "hf ", "gguf", "diagnose",
@@ -3865,6 +3871,8 @@ class OptimizerAgent:
                 self._note_focus_from_text(msg if self._models_named_in(msg) else llm_reply)
                 self._last_context = {"kind": "llm_answer", "last_actions": [], "last_reply": llm_reply}
                 return _done(llm_reply, [])
+            llm_failed_note = (f"_{self._llm_label()} did not answer ({(self._last_llm_error or 'empty reply')[:160]}), "
+                               "so this is the closest rules-based answer:_")
 
         # 1. Hugging Face Quant Calculation & Pull intent (checked BEFORE generic 'recommend' -> advise!)
         hf_quant_kws = ("quant", "quantiz", "pull", "download", "hugging face", "huggingface", "hf ", "gguf")
@@ -4079,6 +4087,8 @@ class OptimizerAgent:
                     actions.append({"label": "Calculate & Pull Best Quant", "type": "open_template", "action_id": "hf_quant_empty_gpu"})
                     actions.append({"label": "Hardware & Engine Status", "type": "send_chat", "message": "Show hardware and engine status"})
 
+        if llm_failed_note:
+            reply_parts.insert(0, llm_failed_note)
         reply = "\n\n".join(p for p in reply_parts if p)
         entry = {"ts": time.time(), "user": msg, "reply": reply, "actions": actions}
         self._chat_history.append(entry)

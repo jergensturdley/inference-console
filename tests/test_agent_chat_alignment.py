@@ -185,3 +185,15 @@ def test_drawer_chat_sends_selection_and_tab():
     m = re.search(r"async function sendAgentChat\(text\)\{.*?\n\}", src, re.S)
     assert m and "model:agentSelectedModel(eng),tab" in m.group(0)
     assert "tab: str = \"\"" in src
+
+
+def test_failed_llm_answer_is_said_plainly_not_swapped_for_a_list(tmp_path):
+    agent, _, _, host = _make_stub_agent(tmp_path)
+    host.cfg.update({"agent_llm_url": "http://127.0.0.1:9/v1", "agent_llm_model": "stub"})
+
+    def timeout(*a, **k):
+        agent._last_llm_error = "ReadTimeout: timed out"
+        return None
+    agent._llm_complete = timeout
+    r = agent.chat("Which of my local models is best for coding?")
+    assert r["reply"].startswith("_Custom OpenAI-Compatible · stub did not answer (ReadTimeout")
