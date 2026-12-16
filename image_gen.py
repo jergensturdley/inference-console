@@ -220,8 +220,19 @@ def probe(base_url: str) -> dict:
             except (httpx.HTTPError, ValueError, AttributeError):
                 pass
     except (httpx.HTTPError, ValueError) as e:
-        out["error"] = _err(e)
+        out["error"] = _err(e) + _url_hint(base_url)
     return out
+
+
+def _url_hint(base_url: str) -> str:
+    """Point at the usual address mistakes: ComfyUI serves plain http on 8188 by default."""
+    p = urlsplit(base_url)
+    tips = []
+    if p.scheme == "https":
+        tips.append("ComfyUI serves plain http unless you put TLS in front of it")
+    if p.port != 8188:
+        tips.append("ComfyUI's default port is 8188")
+    return (" (" + "; ".join(tips) + ")") if tips else ""
 
 
 def object_info(h: dict, refresh: bool = False) -> dict:
