@@ -416,7 +416,9 @@ def test_host_crud_and_probe(env):
     assert c.get("/api/images").json()["hosts"][0]["status"]["disabled"] is True
     fake.down = True
     t = c.post("/api/images/test", json={"base_url": "comfy.test:8188"}).json()
-    assert t["reachable"] is False and "refused" in t["error"]
+    assert t["reachable"] is False and "refused" in t["error"] and "default port" not in t["error"]
+    t = c.post("/api/images/test", json={"base_url": "https://comfy.test:8818"}).json()
+    assert t["reachable"] is False and "plain http" in t["error"] and "default port is 8188" in t["error"]
     assert c.delete(f"/api/images/{hid}").json() == {"ok": True}
     assert c.delete(f"/api/images/{hid}").status_code == 404
     assert c.cfg[IG.CFG_KEY]["hosts"] == []

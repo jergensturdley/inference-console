@@ -4615,7 +4615,10 @@ $('#ig-hform').addEventListener('submit',async e=>{
     const r=IG.edit?await api('/api/images/'+encodeURIComponent(IG.edit.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
       :await post('/api/images',b);
     $('#igdlg').close();toast('Saved '+r.name,'ok');
-    IG.host=r.id;localStorage.setItem('ic.img.host',r.id);IG.wfs=null;IG.form=null;await igLoadHosts();igLoadWorkflows();
+    IG.host=r.id;localStorage.setItem('ic.img.host',r.id);IG.wfs=null;IG.form=null;await igLoadHosts();
+    const st=((IG.hosts||[]).find(x=>x.id===r.id)||{}).status||{};
+    if(r.enabled!==false&&st.reachable===false)toast('Saved, but '+r.name+' is not answering: '+(st.error||'no answer'),'warn',9000);
+    igLoadWorkflows();
   }catch(err){toast('Save failed: '+err.message,'err')}
 });
 $('#ig-hdel').addEventListener('click',async()=>{
