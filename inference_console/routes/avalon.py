@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from ..routing import RouteTable
 from ..config import _save_config_secure, CFG
-from ..procs import _engine_locked, _lan_ip, _redact_cmd
+from ..procs import _engine_locked, _lan_ip, _redact_cmd, unit_log_for_port
 from ..library import SPLIT_RE
 from ..engines.avalon import (_avalon_scan, _avalon_target, _avalon_target_invalidate, AVALON_BIN,
                               AVALON_PORT, AVALON_PROFILES, SMGR)
@@ -84,7 +84,20 @@ def api_avalon_status():
 
 @router.get("/api/avalon/log")
 def api_avalon_log():
-    return {"log": "\n".join(list(SMGR.logbuf)[-200:])}
+    """Panel-launched Avalon logs to logbuf. One started outside the panel (a systemd
+    unit on AVALON_PORT) logs to its unit's journal; read that instead of showing nothing."""
+    buf = list(SMGR.logbuf)[-200:]
+    if not (SMGR.info or {}).get("pid"):
+        src = unit_log_for_port(AVALON_PORT, max_lines=200)
+        if src.get("lines"):
+            text = "\n".join(src["lines"])
+            key = str(CFG.get("avalon_api_key") or "")
+            if key and len(key) >= 6:
+                text = text.replace(key, "***")
+            if buf:
+                text += "\n--- panel events ---\n" + "\n".join(buf)
+            return {"log": text, "source": f"journal: {src['unit']}"}
+    return {"log": "\n".join(buf), "source": "panel" if buf else ""}
 
 class AvalonStartBody(BaseModel):
     profile: str

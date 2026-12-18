@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from ..routing import RouteTable
 from ..config import _save_config_secure, CFG
-from ..procs import _engine_locked, _redact_cmd, ENGINE_LOCK
+from ..procs import _engine_locked, _redact_cmd, ENGINE_LOCK, unit_log_for_port
 from ..hardware import _gpu_busy
 from ..engines.strata import (_parse_ctx_words, _strata_port, _strata_remember, _strata_run,
                               strata_bin, strata_build_args, STRATA_INSTALL_CMD, STRATA_LOG,
@@ -167,4 +167,20 @@ def api_strata_telemetry():
 
 @router.get("/api/strata/log")
 def api_strata_log():
-    return {"log": "\n".join(list(STRATA_LOG)[-120:])}
+    """The server's own output plus the panel's Strata events. A Strata the panel did not
+    launch (the strata-server systemd unit) logs to its unit's journal, so that is read
+    from whichever unit owns the listening port."""
+    events = list(STRATA_LOG)[-120:]
+    src = unit_log_for_port(_strata_port(), max_lines=300)
+    lines = src.get("lines") or []
+    key = str(CFG.get("strata_api_key") or "")
+    text = "\n".join(lines)
+    if key and len(key) >= 6:
+        text = text.replace(key, "***")
+    parts = []
+    if text:
+        parts.append(text)
+    if events:
+        parts.append(("--- panel events ---\n" if text else "") + "\n".join(events))
+    return {"log": "\n".join(parts),
+            "source": f"journal: {src['unit']}" if lines else ("panel" if events else "")}

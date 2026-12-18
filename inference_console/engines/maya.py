@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from ..config import _atomic_write, APP_DIR, CFG, HOME
 from ..procs import (_engine_locked, _identity_ok, _pid_alive, _proc_identity, _reap, _redact_cmd,
-                     _signal_group, _stop_popen, _tail_file_lines)
+                     _signal_group, _stop_popen, _tail_file_lines, unit_log_for_port)
 from ..library import human_size
 from ..engines.avalon import _egpu_warning, AvalonManager
 
@@ -651,6 +651,12 @@ class MayaMgr:
         if not lines and MAYA_LOG_PATH.exists():
             lines = _tail_file_lines(MAYA_LOG_PATH, max_lines=max_lines)
             source_path = str(MAYA_LOG_PATH)
+        if not lines and not self.info.get("pid") and st.get("port"):
+            # Started outside the panel (a systemd unit): its output is in the journal.
+            src = unit_log_for_port(st.get("port"), max_lines=max_lines)
+            if src.get("lines"):
+                lines = src["lines"]
+                source_path = f"journal: {src['unit']}"
         if not lines and self.logbuf:
             lines = list(self.logbuf)[-max_lines:]
         key = self.active_api_key()

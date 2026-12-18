@@ -303,3 +303,102 @@ def _lan_ip(refresh: bool = False):
     _lan_ip_cache["ts"] = now
     _lan_ip_cache["ip"] = ip_out
     return ip_out
+
+
+# ---------------------------------------------------------------- systemd journal fallback
+# An engine the panel did not launch (a systemd unit, typically) never writes to the
+# panel's log files or buffers, so its log tab stayed empty. These helpers find the
+# process listening on the engine's port, the systemd unit that owns it, and read that
+# unit's journal. Linux-only; every step degrades to "nothing found".
+
+_UNIT_RE = re.compile(r"/([A-Za-z0-9@:._\\-]+\.service)(?:/|$)")
+
+def _listener_pid(port: int) -> int | None:
+    """PID of the process listening on TCP `port` (any address), via /proc/net/tcp{,6}
+    inodes matched against /proc/<pid>/fd. Only processes we may inspect are seen, which
+    for user units is every one that matters."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    inodes = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            rows = Path(_PROC_ROOT, "net", name).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            f = row.split()
+            if len(f) > 9 and f[3] == "0A" and int(f[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f[9])
+    if not inodes:
+        return None
+    targets = {f"socket:[{i}]" for i in inodes}
+    try:
+        pids = [d for d in os.listdir(_PROC_ROOT) if d.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        fd_dir = Path(_PROC_ROOT, pid, "fd")
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    if os.readlink(fd_dir / fd) in targets:
+                        return int(pid)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return None
+
+def _systemd_unit_of(pid) -> tuple[str, bool] | None:
+    """(unit, is_user_unit) owning `pid`, from its cgroup path, or None. A user unit
+    lives under .../user@<uid>.service/.../<name>.service."""
+    try:
+        cg = Path(_PROC_ROOT, str(int(pid)), "cgroup").read_text()
+    except (OSError, ValueError, TypeError):
+        return None
+    for line in cg.splitlines():
+        path = line.rsplit(":", 1)[-1]
+        units = _UNIT_RE.findall(path)
+        if not units:
+            continue
+        user = any(u.startswith("user@") for u in units[:-1])
+        unit = units[-1]
+        if unit.startswith("user@"):
+            return None          # the user manager itself, not a service under it
+        return unit, user
+    return None
+
+def _journal_lines(unit: str, user: bool, max_lines: int = 200) -> list[str]:
+    """Last `max_lines` journal lines for `unit`. `--user-unit` reads the unit's lines
+    wherever journald filed them; `--user -u` only reads the per-user journal file, which
+    is empty on hosts that log user units to the system journal."""
+    if not re.fullmatch(r"[A-Za-z0-9@:._\\-]+\.service", unit or ""):
+        return []
+    n = str(max(1, min(int(max_lines), 2000)))
+    base = ["journalctl", "--no-pager", "-o", "short-iso", "-n", n]
+    tries = ([base + ["--user-unit", unit], base + ["--user", "-u", unit]] if user
+             else [base + ["-u", unit]])
+    for argv in tries:
+        try:
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        lines = [ln for ln in r.stdout.splitlines()
+                 if ln.strip() and not ln.startswith("-- ")]
+        if lines:
+            return lines[-int(n):]
+    return []
+
+def unit_log_for_port(port, max_lines: int = 200) -> dict:
+    """{"unit", "user", "lines"} for whatever systemd unit serves `port`, else {}."""
+    pid = _listener_pid(port) if port else None
+    owner = _systemd_unit_of(pid) if pid else None
+    if not owner:
+        return {}
+    unit, user = owner
+    return {"unit": unit, "user": user, "pid": pid,
+            "lines": [_redact_cmd(ln) for ln in _journal_lines(unit, user, max_lines)]}
+
