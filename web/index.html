@@ -361,6 +361,12 @@
     </div>
   </div>
 
+  <div class="card hide" id="strataprofcard" style="margin-top:14px">
+    <div class="hd"><h2>Server profile</h2><span class="tag mut" id="stprofunit">strata-server</span></div>
+    <p class="hint" style="margin:0 0 8px">Run configs in ~/.config/strata the strata-server unit can serve. Switching restarts the server (a few seconds; requests in flight are cut). The default is the unit's own config.</p>
+    <div id="stproflist" style="display:flex;flex-direction:column;gap:6px"></div>
+  </div>
+
   <div class="card hide" id="strataformcard" style="margin-top:14px">
     <div class="hd"><h2>Launch configuration</h2><span class="tag mut">only filled fields are passed, Strata defaults stay in charge</span></div>
     <div class="form-grid">

@@ -221,7 +221,7 @@ function setTab(t){
     if(on)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
   $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
   if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
-  if(t==='strata'){loadStrata();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
+  if(t==='strata'){loadStrata();loadStrataProfiles();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
   if(t==='avalon'){loadAvalon(true);loadAvalonAccess();}
   if(t==='maya'){loadMaya();refreshMayaLog();}
   if(t==='agent'){loadAgentAll();}
@@ -1516,6 +1516,26 @@ $('#ag-apply').addEventListener('click',async()=>{
 
 /* ============================== strata ============================== */
 let STLOGTEXT='',STPRESETS=[];
+async function loadStrataProfiles(){
+  const card=$('#strataprofcard');
+  let d;try{d=await api('/api/strata/profiles')}catch(e){card.classList.add('hide');return}
+  if(!d||!d.unit_found||!(d.profiles||[]).length){card.classList.add('hide');return}
+  card.classList.remove('hide');
+  $('#stprofunit').textContent=d.unit+' · '+(d.state||'?');
+  $('#stproflist').innerHTML=d.profiles.map(p=>`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <button class="btn xs ${p.active?'primary':''}" data-stprof="${esc(p.name)}" ${p.active||!p.valid?'disabled':''} aria-label="Serve ${esc(p.name)}">${p.active?'Serving':'Switch'}</button>
+    <code>${esc(p.name)}</code><span class="tag mut">${esc(p.model||'?')}</span>
+    ${p.context?`<span class="tag mut">${esc(p.context)} ctx</span>`:''}${p.default?'<span class="tag ok">default</span>':''}</div>`).join('');
+}
+document.addEventListener('click',async ev=>{
+  const b=ev.target.closest('[data-stprof]');if(!b)return;
+  const name=b.dataset.stprof;
+  if(!await confirmDlg('Switch server profile','Restart <b>strata-server</b> with <code>'+esc(name)+'</code>? Requests in flight are cut.','Switch',true))return;
+  document.querySelectorAll('[data-stprof]').forEach(x=>x.disabled=true);b.textContent='Switching…';
+  try{await post('/api/strata/profiles/switch',{name});toast(`strata-server now serves ${name}`,'ok')}
+  catch(e){toast('Switch failed: '+(e.message||e),'err')}
+  loadStrataProfiles();setTimeout(loadStrata,4000);
+});
 async function loadStrata(){
   try{
     const s=await api('/api/strata/status');STRATA=s;drawStrata(s);drawHeader();drawChatTarget();

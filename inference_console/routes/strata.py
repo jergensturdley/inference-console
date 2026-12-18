@@ -165,6 +165,28 @@ def api_strata_telemetry():
         out["note"] = f"could not read /metrics: {type(e).__name__}"
     return out
 
+@router.get("/api/strata/profiles")
+def api_strata_profiles():
+    """Run configs the strata-server unit can serve, and which one it serves now."""
+    from .. import strata_profiles
+    return strata_profiles.profiles()
+
+class StrataProfileBody(BaseModel):
+    name: str
+
+@router.post("/api/strata/profiles/switch")
+def api_strata_profile_switch(b: StrataProfileBody):
+    from .. import strata_profiles
+    with ENGINE_LOCK:
+        try:
+            out = strata_profiles.switch(b.name)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            raise HTTPException(502, _redact_cmd(str(e)))
+    strata_log(f"server profile -> {b.name}")
+    return out
+
 @router.get("/api/strata/log")
 def api_strata_log():
     """The server's own output plus the panel's Strata events. A Strata the panel did not
