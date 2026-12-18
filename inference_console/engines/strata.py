@@ -205,6 +205,31 @@ def _parse_ctx_words(v) -> int | None:
     n = float(m.group(1)) * (1024 if m.group(2) == "k" else 1024 * 1024 if m.group(2) == "m" else 1)
     return int(n)
 
+# Ports a Strata started outside the panel (systemd unit, shell) usually listens on.
+# `strata launch --status` only lists servers the launcher itself started, so those are
+# found by asking each candidate's /health who it is.
+_STRATA_DISCOVER_PORTS = (8080, 8000, 8090)
+_STRATA_DISCOVER_TTL = 30.0
+_strata_discovered: dict = {"ts": 0.0, "port": None}
+
+def _strata_identity(port: int, timeout: float = 1.0) -> dict | None:
+    """/health JSON if the server on `port` says it is Strata (`"service": "strata"`), else
+    None. A llama-server or anything else on the same port is never mistaken for Strata."""
+    try:
+        r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=timeout)
+        j = r.json()
+    except Exception:
+        return None
+    return j if isinstance(j, dict) and j.get("service") == "strata" else None
+
+def _strata_discover_port() -> int | None:
+    now = time.time()
+    if now - _strata_discovered["ts"] < _STRATA_DISCOVER_TTL:
+        return _strata_discovered["port"]
+    found = next((p for p in _STRATA_DISCOVER_PORTS if _strata_identity(p, timeout=0.5)), None)
+    _strata_discovered.update(ts=now, port=found)
+    return found
+
 def _strata_port() -> int | None:
     last = CFG.get("strata_last") or {}
     for cand in (last.get("port"), CFG.get("strata_port")):
@@ -214,7 +239,7 @@ def _strata_port() -> int | None:
                 return n
         except (TypeError, ValueError):
             pass
-    return None
+    return _strata_discover_port()
 
 def strata_health(port: int | None = None, timeout: float = 1.5) -> str:
     """Liveness from the HTTP surface, which is documented (OpenAI-compatible), rather than
@@ -301,6 +326,12 @@ def _strata_status_now() -> dict:
             out["running"] = True
     elif out["health"] in ("ready", "loading"):
         out["running"] = True
+    port_now = out.get("port")
+    if out.get("model") in (None, "") and isinstance(port_now, int):
+        # Servers the launcher did not start report no model; Strata's /health names it.
+        ident = _strata_identity(port_now)
+        if ident and ident.get("model"):
+            out["model"] = ident["model"]
     return out
 
 def strata_presets() -> dict:

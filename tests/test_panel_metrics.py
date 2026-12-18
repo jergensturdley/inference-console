@@ -1296,7 +1296,7 @@ def test_strata_status_without_cli_is_not_installed():
         # Stub the resolver itself: pointing CFG at a missing path is not enough on
         # hosts that have a real strata on PATH or in a fallback location.
         panel.strata_bin = lambda: None
-        st = panel.strata_status()
+        st = panel.strata_status(refresh=True)
         assert st["installed"] is False
         assert "install.sh" in st["install_cmd"]
         assert st["running"] is False
