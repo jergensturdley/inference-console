@@ -1391,9 +1391,9 @@ def api_job_prompt(host_id: str, prompt_id: str):
         for k, v in (node.get("inputs") or {}).items():
             if not isinstance(v, str) or not v.strip():
                 continue
-            if not (("TextEncode" in ct and k in ("text", "prompt", "text_g", "text_l"))
-                    or (ct in PRIMITIVE_NODES and ct.startswith("PrimitiveString"))
-                    or k in ("positive_prompt", "negative_prompt")):
+            # any encoder's text input (CLIPTextEncode, Krea2EditGroundedEncode...) or a string primitive
+            if not (k in ("text", "prompt", "text_g", "text_l", "positive_prompt", "negative_prompt")
+                    or (ct in PRIMITIVE_NODES and ct.startswith("PrimitiveString"))):
                 continue
             (neg if nid in negs or k == "negative_prompt" else pos).append(v)
     seen = set()

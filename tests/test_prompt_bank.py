@@ -126,11 +126,18 @@ def test_job_prompt_recall(monkeypatch):
         "8": {"class_type": "KSampler", "inputs": {"positive": ["6", 0], "negative": ["7", 0], "seed": 1}},
         "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x"}},
     }
-    hist = {"pid-1": {"prompt": [0, "pid-1", api, {}, ["9"]], "outputs": {}, "status": {}}}
+    edit = {   # an edit model's encoder: input named prompt, plus a system prompt that is not the prompt
+        "16": {"class_type": "Krea2EditGroundedEncode", "inputs": {"clip": ["3", 0], "prompt": "the woman, on a beach", "system_prompt": "sys"}},
+        "17": {"class_type": "Krea2EditGroundedEncode", "inputs": {"clip": ["3", 0], "prompt": ""}},
+        "19": {"class_type": "KSampler", "inputs": {"positive": ["16", 0], "negative": ["17", 0]}},
+    }
+    hist = {"pid-1": {"prompt": [0, "pid-1", api, {}, ["9"]], "outputs": {}, "status": {}},
+            "pid-3": {"prompt": [0, "pid-3", edit, {}, []], "outputs": {}, "status": {}}}
 
     def comfy(req):
-        if req.url.path == "/history/pid-1":
-            return httpx.Response(200, json=hist)
+        pid = req.url.path.rsplit("/", 1)[-1]
+        if req.url.path.startswith("/history/") and pid in hist:
+            return httpx.Response(200, json={pid: hist[pid]})
         return httpx.Response(200, json={})
     monkeypatch.setattr(IG, "_transport", httpx.MockTransport(comfy))
     h = {"id": "h1", "name": "box", "base_url": "http://comfy.test:8188", "kind": "comfyui"}
@@ -140,6 +147,8 @@ def test_job_prompt_recall(monkeypatch):
     cl = TestClient(app)
     r = cl.get("/api/images/h1/jobs/pid-1/prompt").json()
     assert r["positive"] == "a lighthouse at dusk" and r["negative"] == "blurry, text"
+    r = cl.get("/api/images/h1/jobs/pid-3/prompt").json()
+    assert r["positive"] == "the woman, on a beach" and r["negative"] == ""
     assert cl.get("/api/images/h1/jobs/pid-2/prompt").status_code == 404
     assert cl.get("/api/images/h1/jobs/bad$id/prompt").status_code == 400
 

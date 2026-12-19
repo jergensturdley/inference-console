@@ -4942,8 +4942,10 @@ function pbRender(){
   L.innerHTML=items.length?items.map(pbRowHtml).join(''):'<div class="pb-empty">'+empty+'</div>';
   const n=PB.sel.size;$('#pb-bulk').classList.toggle('hide',!n||PB.tab==='recent');$('#pb-bulkn').textContent=n+' selected';
 }
+function pbResetFilters(){PB.q='';$('#pb-q').value='';PB.tagSel.clear();PB.sel.clear();PB.cur=0}
 async function pbOpen(target){
   if(target)PB.target=target;
+  if(!$('#pbdlg').open)pbResetFilters();
   pbShowList();
   $('#pbdlg').showModal();
   if(!PB.loaded)await pbLoad();else pbLoad();
@@ -4988,7 +4990,10 @@ $('#pb-edit').addEventListener('submit',async ev=>{
   try{
     const x=E.id?await pbApi('/'+E.id,'PUT',b):await pbApi('','POST',b);
     const i=PB.entries.findIndex(y=>y.id===x.id);if(i>=0)PB.entries[i]=x;else PB.entries.push(x);
-    toast((E.id?'Saved ':'Added ')+x.name,'ok');PB.tab=x.kind;pbShowList();pbLoad();pbRender();
+    toast((E.id?'Saved ':'Added ')+x.name,'ok');PB.tab=x.kind;
+    // make sure the entry just saved is visible and selected
+    if(!E.id||!pbItems().some(y=>y.id===x.id))pbResetFilters();
+    pbShowList();pbRender();PB.cur=Math.max(0,(PB.items||[]).findIndex(y=>y.id===x.id));pbRender();pbLoad();
   }catch(err){$('#pb-e-msg').textContent=err.message}
 });
 // --- list interactions
@@ -5088,7 +5093,7 @@ async function pbSaveCurrent(thumb,body,negative){
   const f=pbFields();
   body=body!=null?body:(f.pos&&f.pos.value)||'';negative=negative!=null?negative:(f.neg&&f.neg.value)||'';
   if(!body.trim())return toast('The prompt box is empty','warn');
-  if(!$('#pbdlg').open){pbShowList();$('#pbdlg').showModal();if(!PB.loaded)await pbLoad()}
+  if(!$('#pbdlg').open){pbResetFilters();pbShowList();$('#pbdlg').showModal();if(!PB.loaded)await pbLoad()}
   PB.tab='prompt';pbRender();
   pbEditOpen(null,{kind:'prompt',name:body.split(/[,.\n]/)[0].trim().slice(0,60),body,negative,thumb:thumb||null,tags:[]});
   $('#pb-e-name').select();

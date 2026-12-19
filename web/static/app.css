@@ -1154,7 +1154,7 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
 .pb-list.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: .5rem; padding: .5rem; border: 0; align-content: start; }
 .pb-list.cards .pb-row { grid-template-columns: 22px 1fr auto; grid-template-areas: "chk name star" "th th th" "body body body" "meta meta meta"; border: 1px solid var(--outline-variant, #333); border-radius: 10px; align-items: start; }
 .pb-list.cards .pb-row > :nth-child(1) { grid-area: chk; } .pb-list.cards .pb-row > :nth-child(2) { grid-area: star; justify-self: end; }
-.pb-list.cards .pb-th { grid-area: th; width: 100%; height: 140px; } .pb-list.cards .pb-name { grid-area: name; }
+.pb-list.cards .pb-th { grid-area: th; width: 100%; height: 160px; } .pb-list.cards .pb-th.none { display: none; } .pb-list.cards .pb-name { grid-area: name; }
 .pb-list.cards .pb-body { grid-area: body; white-space: normal; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
 .pb-list.cards .pb-meta { grid-area: meta; justify-content: space-between; flex-wrap: wrap; }
 .pb-list.cards .pb-act { opacity: 1; }
