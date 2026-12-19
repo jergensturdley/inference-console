@@ -51,14 +51,28 @@ def api_strata_preset_delete(b: StrataPresetDeleteBody):
 def api_strata_key(reveal: bool = False):
     """`strata launch --show-key` for the running launch. Masked by default; reveal=1 returns
     the raw key for the operator who is already authenticated against the panel."""
-    if not strata_bin():
-        raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
-    r = _strata_run(["launch", "--show-key"], timeout=15)
-    key = (r["stdout"] or "").strip().splitlines()[-1] if r["ok"] and r["stdout"] else ""
+    key, source = "", "launch"
+    if strata_bin():
+        r = _strata_run(["launch", "--show-key"], timeout=15)
+        key = (r["stdout"] or "").strip().splitlines()[-1] if r["ok"] and r["stdout"] else ""
+    else:
+        r = {"error": "", "stderr": ""}
     if not key:
+        # A server the panel did not launch (the strata-server systemd unit): its key is
+        # on its command line or in its run config, and "none" is a real answer there.
+        from .. import strata_profiles
+        u = strata_profiles.unit_api_key()
+        if u["found"]:
+            key, source = u["key"], "unit"
+            if not key:
+                return {"key_set": False, "open": True, "masked": "", "key": "", "source": source,
+                        "note": "strata-server runs without an API key: any client that can reach the port can use it"}
+    if not key:
+        if not strata_bin():
+            raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
         return {"key_set": False, "masked": "", "note": _redact_cmd(r["error"] or r["stderr"] or "no key reported")}
     masked = (key[:4] + "…" + key[-4:]) if len(key) >= 8 else "(short key)"
-    return {"key_set": True, "masked": masked, "key": key if reveal else ""}
+    return {"key_set": True, "masked": masked, "key": key if reveal else "", "source": source}
 
 @router.get("/api/strata/doctor")
 def api_strata_doctor():

@@ -68,6 +68,28 @@ def _describe(path: Path) -> dict:
             "engine": Path(str(cfg.get("exe") or "")).name}
 
 
+def unit_api_key() -> dict:
+    """API key the strata-server unit serves with: --api-key in its effective ExecStart,
+    else the active run config's "api_key". {"found": unit seen, "key": "" when none}."""
+    base = _base_argv()
+    if not base:
+        return {"found": False, "key": ""}
+    argv = _exec_argv(DROPIN.read_text()) if DROPIN.is_file() else base
+    if "--no-api-key" in argv:
+        return {"found": True, "key": ""}
+    for i, a in enumerate(argv):
+        if a == "--api-key" and i + 1 < len(argv):
+            return {"found": True, "key": argv[i + 1]}
+        if a.startswith("--api-key="):
+            return {"found": True, "key": a.split("=", 1)[1]}
+    try:
+        cfg = json.loads(Path(_config_of(argv)).read_text())
+    except (OSError, ValueError):
+        cfg = {}
+    key = cfg.get("api_key")
+    return {"found": True, "key": key if isinstance(key, str) else ""}
+
+
 def profiles() -> dict:
     base = _base_argv()
     default = _config_of(base)

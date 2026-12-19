@@ -1745,8 +1745,10 @@ $('#strataupdate').addEventListener('click',async()=>{
 });
 $('#stratakeychip').addEventListener('click',async()=>{
   const c=$('#stratakeychip');
-  if(c.dataset.revealed==='1'){c.textContent='key '+(c.dataset.masked||'');c.dataset.revealed='0';return}
-  try{const k=await api('/api/strata/key?reveal=1');if(k.key){c.textContent='key '+k.key;c.dataset.revealed='1'}}
+  if(c.dataset.open==='1')return;
+  if(c.dataset.revealed==='1'){c.textContent='key '+(c.dataset.masked||'')+' (click to reveal)';c.dataset.revealed='0';return}
+  try{const k=await api('/api/strata/key?reveal=1');if(k.key){c.textContent='key '+k.key+' (click to hide)';c.dataset.revealed='1';
+    try{await navigator.clipboard.writeText(k.key);toast('API key copied','ok')}catch(e){}}}
   catch(e){toast('Could not read key: '+e.message,'err')}
 });
 async function loadStrataKey(){
@@ -1754,8 +1756,14 @@ async function loadStrataKey(){
     const k=await api('/api/strata/key');
     const c=$('#stratakeychip');
     if(k.key_set){
-      c.dataset.masked=k.masked;
+      c.dataset.masked=k.masked;c.dataset.open='0';c.style.cursor='pointer';
       if(c.dataset.revealed!=='1')c.textContent='key '+k.masked+' (click to reveal)';
+      c.setAttribute('aria-label','Strata API key, click to reveal and copy');
+      c.classList.remove('hide');
+    }else if(k.open){
+      c.dataset.open='1';c.dataset.revealed='0';c.style.cursor='default';
+      c.textContent='no API key (open)';c.title=k.note||'';
+      c.setAttribute('aria-label','Strata server has no API key');
       c.classList.remove('hide');
     }else c.classList.add('hide');
   }catch(e){}

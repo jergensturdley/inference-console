@@ -69,3 +69,32 @@ def test_switch_rejects_bad_names(env, bad):
     with pytest.raises(ValueError):
         sp.switch(bad)
     assert not env.dropin.exists()
+
+def test_unit_key_none_from_prod_config(env):
+    assert sp.unit_api_key() == {"found": True, "key": ""}
+
+
+def test_unit_key_from_active_config_and_argv(env):
+    cfg = env.cfgdir / "strata-qwen4-rp-compact.json"
+    d = json.loads(cfg.read_text()); d["api_key"] = "sk-local-123456"; cfg.write_text(json.dumps(d))
+    sp.switch("strata-qwen4-rp-compact.json")
+    assert sp.unit_api_key()["key"] == "sk-local-123456"
+    env.dropin.write_text("[Service]\nExecStart=\nExecStart=/py s.py --config " + str(cfg) + " --api-key argvkey99\n")
+    assert sp.unit_api_key()["key"] == "argvkey99"
+
+
+def test_key_route_reports_open_unit(monkeypatch):
+    from inference_console.routes import strata as routes
+    monkeypatch.setattr(routes, "strata_bin", lambda: "")
+    monkeypatch.setattr(sp, "unit_api_key", lambda: {"found": True, "key": ""})
+    d = routes.api_strata_key()
+    assert d["key_set"] is False and d["open"] is True
+
+
+def test_key_route_masks_unit_key_unless_revealed(monkeypatch):
+    from inference_console.routes import strata as routes
+    monkeypatch.setattr(routes, "strata_bin", lambda: "")
+    monkeypatch.setattr(sp, "unit_api_key", lambda: {"found": True, "key": "abcdefghijkl"})
+    d = routes.api_strata_key()
+    assert d["key_set"] and d["key"] == "" and d["masked"] == "abcd…ijkl"
+    assert routes.api_strata_key(reveal=True)["key"] == "abcdefghijkl"
