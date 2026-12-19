@@ -4329,6 +4329,16 @@ const igIsA1=h=>!!h&&h.kind==='a1111';
 const igGiB=b=>b==null?'—':(b/1073741824).toFixed(1)+' GiB';
 const igDev=n=>String(n||'GPU').replace(/^cuda:\d+\s*/,'').replace(/\s*:\s*native$/,'');
 const igViewUrl=o=>igU('/view?filename='+encodeURIComponent(o.filename)+'&subfolder='+encodeURIComponent(o.subfolder||'')+'&type='+encodeURIComponent(o.type||'output'));
+const igViewFor=(host,o,dl)=>'/api/images/'+encodeURIComponent(host)+'/view?filename='+encodeURIComponent(o.filename)+'&subfolder='+encodeURIComponent(o.subfolder||'')+'&type='+encodeURIComponent(o.type||'output')+(dl?'&download=1':'');
+function igShotHtml(host,o,pid,pick){
+  const u=igViewFor(host,o),d=' data-host="'+esc(host)+'" data-fn="'+esc(o.filename)+'" data-sub="'+esc(o.subfolder||'')+'" data-type="'+esc(o.type||'output')+'" data-pid="'+esc(pid||'')+'"';
+  const img='<img src="'+esc(u)+'" alt="'+esc(o.filename)+'" loading="lazy" data-igcheck="1">';
+  if(pick)return '<div class="ig-shot" role="button" tabindex="0" data-igpick="1"'+d+' title="'+esc(o.filename)+'">'+img+'</div>';
+  return '<div class="ig-shot"'+d+' title="'+esc(o.filename)+'"><a href="'+esc(u)+'" target="_blank" rel="noopener">'+img+'</a>'
+    +'<div class="ig-tools"><button type="button" data-igact="save" title="Save as…" aria-label="Save image as">⬇</button>'
+    +'<button type="button" data-igact="ref" title="Use as reference image" aria-label="Use as reference image">↪</button>'
+    +'<button type="button" data-igact="del" title="Delete image" aria-label="Delete image">🗑</button></div></div>';
+}
 const igValsKey=()=>'ic.img.vals.'+IG.host+'.'+($('#ig-wf').value||'');
 async function igLoadHosts(){
   IG.at=Date.now();
@@ -4427,8 +4437,10 @@ function igFieldHtml(f){
     inp='<input type="number"'+attrs+' value="'+esc(v)+'"'+(f.min!=null?' min="'+esc(f.min)+'"':'')+(f.max!=null?' max="'+esc(f.max)+'"':'')+' step="'+esc(f.type==='int'?Math.max(1,Math.round(Number(st))||1):st)+'">';
     if(f.role==='seed')inp='<div style="display:flex;gap:6px">'+inp+'<button type="button" class="btn xs" data-igdice="'+id+'" title="Random seed">🎲</button></div>';
   }
-  else if(f.type==='image')inp='<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><input type="text"'+attrs+' value="'+esc(v==null?'':v)+'" style="flex:1;min-width:10rem">'
-    +'<label class="btn xs" for="'+id+'-file">Upload…</label><input type="file" id="'+id+'-file" data-igup="'+id+'" accept="image/*" class="hide"></div>'
+  else if(f.type==='image')inp='<div class="ig-imgfield" data-igimg="'+id+'"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><input type="text"'+attrs+' value="'+esc(v==null?'':v)+'" style="flex:1;min-width:10rem" placeholder="Paste an image or an image URL here" title="Paste an image (Cmd/Ctrl+V), paste or type an image URL and press Enter, or drop a file">'
+    +'<label class="btn xs" for="'+id+'-file">Upload…</label><input type="file" id="'+id+'-file" data-igup="'+id+'" accept="image/*" class="hide">'
+    +'<button type="button" class="btn xs" data-igrecent="'+id+'" title="Use one of this server\'s recent outputs">Recent…</button></div>'
+    +'<span class="hint">Upload, paste or drop an image, paste a URL, or pick a recent render.</span></div>'
     +'<img class="ig-thumb'+(v?'':' hide')+'" data-igprev="'+id+'" alt=""'+(v?' src="'+esc(igViewUrl({filename:String(v).split('/').pop(),subfolder:String(v).split('/').slice(0,-1).join('/'),type:'input'}))+'"':'')+'>';
   else inp='<input type="text"'+attrs+' value="'+esc(v==null?'':v)+'">';
   return '<div class="field"'+(f.type==='text'||f.type==='image'?' style="grid-column:1 / -1"':'')+'>'+lab+inp+'</div>';
@@ -4481,8 +4493,7 @@ function igProgressHtml(j){
 function igJobCard(j){
   const st=j.st||{},state=st.state||'queued',el=((j.end||Date.now())-j.t0)/1000;
   const tone={done:'ok',error:'err',running:'acc',queued:'mut',unknown:'warn',cancelled:'mut'}[state]||'mut';
-  const imgs=(st.outputs||[]).filter(o=>o.kind==='images').map(o=>{const u='/api/images/'+encodeURIComponent(j.host)+'/view?filename='+encodeURIComponent(o.filename)+'&subfolder='+encodeURIComponent(o.subfolder||'')+'&type='+encodeURIComponent(o.type||'output');
-    return '<a href="'+esc(u)+'" target="_blank" rel="noopener" class="ig-shot"><img src="'+esc(u)+'" alt="'+esc(o.filename)+'" loading="lazy" data-igcheck="1"></a>'}).join('');
+  const imgs=(st.outputs||[]).filter(o=>o.kind==='images').map(o=>igShotHtml(j.host,o,j.id)).join('');
   return '<div class="ig-job" data-igjob="'+esc(j.id)+'"><div class="kvs" style="margin-bottom:6px"><span class="tag '+tone+'">'+esc(state)+(st.position?' #'+st.position:'')+'</span>'
     +'<span class="tag mut">'+esc((st.secs!=null?st.secs:el.toFixed(0)))+' s</span>'
     +(j.seed!=null?'<span class="tag mut" title="Seed">seed '+esc(j.seed)+'</span>':'')
@@ -4538,15 +4549,118 @@ $('#ig-form').addEventListener('click',e=>{
   const d=e.target.closest('[data-igdice]');if(!d)return;
   const el=$('#'+d.dataset.igdice);if(el)el.value=String(Math.floor(Math.random()*2**32));
 });
-$('#ig-form').addEventListener('change',async e=>{
-  const up=e.target.dataset&&e.target.dataset.igup;if(!up||!e.target.files[0])return;
-  const f=e.target.files[0],el=$('#'+up);
+function igSetImage(id,name){
+  const el=$('#'+id);if(!el)return;el.value=name;
+  const pv=$('[data-igprev="'+id+'"]');
+  if(pv){const parts=String(name).split('/');pv.src=igViewUrl({filename:parts.pop(),subfolder:parts.join('/'),type:'input'});pv.classList.remove('hide')}
+  IG.refTarget=id;
+}
+async function igUploadFile(id,f){
+  if(!/^image\//.test(f.type||''))return toast(f.name+' is not an image','err');
+  let name=f.name&&/\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name)?f.name:'pasted-'+Date.now()+'.'+((f.type.split('/')[1]||'png').replace('jpeg','jpg'));
   try{
-    const r=await api(igU('/upload?filename='+encodeURIComponent(f.name)),{method:'POST',headers:{'Content-Type':f.type||'application/octet-stream'},body:f});
-    el.value=r.name;const pv=$('[data-igprev="'+up+'"]');if(pv){pv.src=URL.createObjectURL(f);pv.classList.remove('hide')}
-    toast('Uploaded '+r.name,'ok');
+    const r=await api(igU('/upload?filename='+encodeURIComponent(name)),{method:'POST',headers:{'Content-Type':f.type||'application/octet-stream'},body:f});
+    igSetImage(id,r.name);toast('Reference image set: '+r.name,'ok');
   }catch(err){toast('Upload failed: '+err.message,'err')}
-  e.target.value='';
+}
+async function igRefFrom(id,body,what){
+  const el=$('#'+id);if(el)el.disabled=true;
+  try{const r=await post(igU('/ref'),body);igSetImage(id,r.name);toast('Reference image set'+(what?' from '+what:''),'ok')}
+  catch(err){toast('Could not use that image: '+err.message,'err',10000)}
+  if(el)el.disabled=false;
+}
+const igIsUrl=s=>/^https?:\/\/\S+$/i.test(String(s||'').trim());
+function igImageFieldIds(){return $$('#ig-form [data-igtype="image"]').map(x=>x.id)}
+function igTargetField(from){
+  const box=from&&from.closest&&from.closest('[data-igimg]');if(box)return box.dataset.igimg;
+  const ids=igImageFieldIds();if(IG.refTarget&&ids.includes(IG.refTarget))return IG.refTarget;
+  return ids[0]||null;
+}
+$('#ig-form').addEventListener('change',async e=>{
+  const up=e.target.dataset&&e.target.dataset.igup;
+  if(up&&e.target.files[0]){await igUploadFile(up,e.target.files[0]);e.target.value='';return}
+  if(e.target.dataset&&e.target.dataset.igtype==='image'&&igIsUrl(e.target.value))igRefFrom(e.target.id,{url:e.target.value.trim()},'URL');
+});
+$('#ig-form').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&e.target.dataset&&e.target.dataset.igtype==='image'&&igIsUrl(e.target.value)){e.preventDefault();e.target.blur()}
+});
+$('#ig-form').addEventListener('focusin',e=>{const id=igTargetField(e.target);if(id&&e.target.closest('[data-igimg]'))IG.refTarget=id});
+// Paste an image (or an image URL) anywhere in the form: it goes to the focused image input, else the only/last-used one.
+$('#ig-form').addEventListener('paste',e=>{
+  const id=igTargetField(e.target);if(!id)return;
+  const files=[...(e.clipboardData&&e.clipboardData.files||[])].filter(f=>/^image\//.test(f.type));
+  if(files.length){e.preventDefault();igUploadFile(id,files[0]);return}
+  const t=(e.clipboardData&&e.clipboardData.getData('text'))||'';
+  const inImg=e.target.dataset&&e.target.dataset.igtype==='image';
+  if(igIsUrl(t)&&(inImg||!/^(INPUT|TEXTAREA)$/.test(e.target.tagName))){e.preventDefault();$('#'+id).value=t.trim();igRefFrom(id,{url:t.trim()},'URL')}
+});
+$('#ig-form').addEventListener('dragover',e=>{const b=e.target.closest('[data-igimg]');if(!b)return;e.preventDefault();b.classList.add('drop')});
+$('#ig-form').addEventListener('dragleave',e=>{const b=e.target.closest('[data-igimg]');if(b)b.classList.remove('drop')});
+$('#ig-form').addEventListener('drop',e=>{
+  const b=e.target.closest('[data-igimg]');if(!b)return;e.preventDefault();b.classList.remove('drop');
+  const f=[...(e.dataTransfer.files||[])].find(x=>/^image\//.test(x.type));
+  if(f)return igUploadFile(b.dataset.igimg,f);
+  const u=(e.dataTransfer.getData('text/uri-list')||e.dataTransfer.getData('text/plain')||'').split('\n')[0].trim();
+  // dragged from this panel's own gallery: reuse the output directly instead of fetching the URL
+  const m=u.match(/\/api\/images\/([^/]+)\/view\?(.*)$/);
+  if(m&&decodeURIComponent(m[1])===IG.host){const q=new URLSearchParams(m[2]);return igRefFrom(b.dataset.igimg,{output:{filename:q.get('filename'),subfolder:q.get('subfolder')||'',type:q.get('type')||'output'}},'a recent render')}
+  if(igIsUrl(u))igRefFrom(b.dataset.igimg,{url:u},'URL');
+});
+$('#ig-form').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-igrecent]');if(!b)return;
+  IG.pickFor=b.dataset.igrecent;const g=$('#ig-pickgrid');g.innerHTML='<p class="hint">Loading…</p>';$('#ig-pickdlg').showModal();
+  try{const r=await api(igU('/history?limit=60'));
+    const shots=(r.items||[]).flatMap(it=>it.outputs.map(o=>igShotHtml(IG.host,o,it.prompt_id,true)));
+    g.innerHTML=shots.length?shots.join(''):'<p class="hint">No outputs on this server yet.</p>';
+  }catch(err){g.innerHTML='<p class="hint" style="color:var(--err)">'+esc(err.message)+'</p>'}
+});
+function igPick(s){
+  if(!s||!IG.pickFor)return;$('#ig-pickdlg').close();
+  igRefFrom(IG.pickFor,{output:{filename:s.dataset.fn,subfolder:s.dataset.sub,type:s.dataset.type}},'a recent render');
+}
+$('#ig-pickgrid').addEventListener('click',e=>igPick(e.target.closest('[data-igpick]')));
+$('#ig-pickgrid').addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();igPick(e.target.closest('[data-igpick]'))}});
+// Save as… / use as reference / delete on every rendered image
+async function igSaveAs(s){
+  const o={filename:s.dataset.fn,subfolder:s.dataset.sub,type:s.dataset.type},u=igViewFor(s.dataset.host,o);
+  if(window.showSaveFilePicker){
+    try{
+      const ext=(o.filename.split('.').pop()||'png').toLowerCase(),mime=ext==='jpg'||ext==='jpeg'?'image/jpeg':'image/'+ext;
+      const fh=await window.showSaveFilePicker({suggestedName:o.filename,types:[{description:'Image',accept:{[mime]:['.'+ext]}}]});
+      const blob=await (await fetch(u)).blob();const w=await fh.createWritable();await w.write(blob);await w.close();
+      toast('Saved '+fh.name,'ok');return;
+    }catch(err){if(err&&err.name==='AbortError')return}
+  }
+  // No File System Access API (plain http, Safari, Firefox): a download the browser may ask to place.
+  const a=document.createElement('a');a.href=igViewFor(s.dataset.host,o,true);a.download=o.filename;document.body.appendChild(a);a.click();a.remove();
+}
+async function igDeleteShot(s){
+  const host=s.dataset.host;
+  let caps={delete_files:true};try{caps=await api('/api/images/'+encodeURIComponent(host)+'/outputs/capabilities')}catch(_){}
+  const msg=caps.delete_files?'Delete <code>'+esc(s.dataset.fn)+'</code> from the server\'s output folder? This cannot be undone.'
+    :'This image server runs on another machine and ComfyUI has no delete API, so the file stays in its output folder. Remove this whole run from ComfyUI\'s history instead?';
+  if(!await confirmDlg('Delete image',msg,caps.delete_files?'Delete':'Remove from history',true))return;
+  s.classList.add('deleting');
+  try{
+    const r=await post('/api/images/'+encodeURIComponent(host)+'/outputs/delete',{items:[{filename:s.dataset.fn,subfolder:s.dataset.sub,type:s.dataset.type,prompt_id:s.dataset.pid}]});
+    if(r.deleted.length||r.history_removed.length){
+      IG.jobs.forEach(j=>{if(j.id===s.dataset.pid&&j.st&&j.st.outputs)j.st.outputs=j.st.outputs.filter(o=>o.filename!==s.dataset.fn||(o.subfolder||'')!==s.dataset.sub)});
+      const grid=s.parentElement;s.remove();if(grid&&grid.classList.contains('ig-grid')&&!grid.children.length&&grid.closest('.ig-job'))grid.remove();
+      toast(r.deleted.length?'Deleted '+r.deleted.join(', '):'Removed from history','ok');
+    }else{s.classList.remove('deleting');toast('Nothing deleted: the file was not found','warn')}
+  }catch(err){s.classList.remove('deleting');toast('Delete failed: '+err.message,'err')}
+}
+$('#ig-results').addEventListener('click',e=>{
+  const b=e.target.closest('[data-igact]');if(!b)return;e.preventDefault();e.stopPropagation();
+  const s=b.closest('.ig-shot'),act=b.dataset.igact;
+  if(act==='save')igSaveAs(s);
+  else if(act==='del')igDeleteShot(s);
+  else if(act==='ref'){
+    const id=igTargetField(null);
+    if(!id)return toast('This workflow has no image input. Pick an image-to-image or edit workflow first.','warn',8000);
+    if(s.dataset.host!==IG.host)return toast('That image is on another server','warn');
+    igRefFrom(id,{output:{filename:s.dataset.fn,subfolder:s.dataset.sub,type:s.dataset.type}},'a recent render');
+  }
 });
 $('#ig-go').addEventListener('click',async()=>{
   const wf=$('#ig-wf').value;if(!wf||!IG.form)return;
@@ -4584,7 +4698,7 @@ $('#ig-histref').addEventListener('click',async()=>{
     const r=await api(igU('/history?limit=24'));
     const box=$('#ig-results'),a1=igIsA1(igHost());
     box.innerHTML=(r.items||[]).length?'<p class="hint" style="margin:0 0 8px">'+(a1?'Recent images the panel saved for ':'Recent on ')+esc((igHost()||{}).name||'')+(a1?'':' (includes runs started in ComfyUI)')+'. <a href="#" id="ig-backjobs">Back to this session</a></p><div class="ig-grid">'
-      +r.items.flatMap(it=>it.outputs.map(o=>{const u=igViewUrl(o);return '<a href="'+esc(u)+'" target="_blank" rel="noopener" class="ig-shot" title="'+esc(o.filename)+'"><img src="'+esc(u)+'" alt="'+esc(o.filename)+'" loading="lazy" data-igcheck="1"></a>'})).join('')+'</div>'
+      +r.items.flatMap(it=>it.outputs.map(o=>igShotHtml(IG.host,o,it.prompt_id))).join('')+'</div>'
       :'<p class="hint">No image outputs yet.</p>';
     const back=$('#ig-backjobs');if(back)back.addEventListener('click',ev=>{ev.preventDefault();igRenderJobs()});
   }catch(e){toast('History failed: '+e.message,'err')}

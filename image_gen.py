@@ -19,7 +19,14 @@ ComfyUI endpoints used (server.py):
   GET  /api/userdata?dir=workflows&recurse=true, /api/userdata/<url-encoded path>
   POST /prompt {prompt, client_id} -> {prompt_id, number, node_errors}
   GET  /history/<id>, /history?max_items=N, /view?filename=&subfolder=&type=
-  POST /upload/image (multipart), /interrupt, /queue {delete:[ids]}, /free
+  POST /upload/image (multipart), /interrupt, /queue {delete:[ids]}, /free, /history {delete:[ids]}
+
+Reference images: an image input can be filled from an upload, a paste, a URL (fetched by the
+panel) or a recent output; all of them land in ComfyUI's input/ through /upload/image.
+Deleting outputs: ComfyUI has no delete endpoint, so the panel removes the file itself when
+ComfyUI runs on this machine (its output dir comes from /system_stats argv), and drops the run
+from ComfyUI's history once none of its images are left. A remote ComfyUI only gets the
+history entry removed: the file stays in its output folder.
 
 The panel wires this module up with `setup(...)` and mounts `router`.
 """
@@ -27,8 +34,10 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import random
 import re
+import socket
 import threading
 import time
 import uuid
@@ -1389,13 +1398,15 @@ def api_history(host_id: str, limit: int = 24):
 
 
 @router.get("/{host_id}/view")
-def api_view(host_id: str, filename: str, subfolder: str = "", type: str = "output"):
+def api_view(host_id: str, filename: str, subfolder: str = "", type: str = "output", download: bool = False):
     h = _host_or_404(host_id)
+    disp = f"{'attachment' if download else 'inline'}; filename*=UTF-8''{quote(filename)}"
     if _is_a1(h):
         if type != "local":
             raise HTTPException(400, "invalid file reference")
         data, ctype = image_a1111.view(h, filename)
         return Response(data, media_type=ctype, headers={"Cache-Control": "private, max-age=86400",
+                                                         "Content-Disposition": disp,
                                                          "X-Content-Type-Options": "nosniff"})
     if not FILE_RE.match(filename) or filename in (".", "..") or not SUBFOLDER_RE.match(subfolder) \
             or subfolder.startswith("/") or type not in VIEW_TYPES:
@@ -1408,16 +1419,30 @@ def api_view(host_id: str, filename: str, subfolder: str = "", type: str = "outp
         ctype = "application/octet-stream"
     return Response(r.content, media_type=ctype, headers={
         "Cache-Control": "private, max-age=86400",
-        "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
+        "Content-Disposition": disp,
         "X-Content-Type-Options": "nosniff"})
+
+
+def _upload_input(h: dict, filename: str, data: bytes, ctype: str) -> str:
+    """Store image bytes in ComfyUI's input/ (for LoadImage). Returns the name to put in the input."""
+    r = _req(h, "POST", "/upload/image", files={"image": (filename, data, ctype)}, data={"type": "input"})
+    if r.status_code != 200:
+        raise HTTPException(502, f"{h['name']}: upload HTTP {r.status_code}: {r.text[:200]}")
+    body = r.json()
+    name = body.get("name") or filename
+    return f"{body['subfolder']}/{name}" if body.get("subfolder") else name
+
+
+def _comfy_only(h: dict, what: str):
+    if _is_a1(h):
+        raise HTTPException(400, f"{what} are only supported on ComfyUI hosts")
 
 
 @router.post("/{host_id}/upload")
 async def api_upload(host_id: str, request: Request, filename: str):
     """Raw image body -> ComfyUI input/ (for LoadImage). Returns the stored name."""
     h = _host_or_404(host_id)
-    if _is_a1(h):
-        raise HTTPException(400, "image inputs are only supported on ComfyUI hosts")
+    _comfy_only(h, "image inputs")
     if not FILE_RE.match(filename) or not re.search(r"\.(png|jpe?g|webp|gif|bmp)$", filename, re.I):
         raise HTTPException(400, "filename must be a png/jpg/webp/gif/bmp file name")
     data = await request.body()
@@ -1426,12 +1451,205 @@ async def api_upload(host_id: str, request: Request, filename: str):
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "image too large (32 MB max)")
     ctype = request.headers.get("content-type") or "application/octet-stream"
-    r = _req(h, "POST", "/upload/image", files={"image": (filename, data, ctype)}, data={"type": "input"})
-    if r.status_code != 200:
-        raise HTTPException(502, f"{h['name']}: upload HTTP {r.status_code}: {r.text[:200]}")
-    body = r.json()
-    name = body.get("name") or filename
-    return {"name": f"{body['subfolder']}/{name}" if body.get("subfolder") else name}
+    return {"name": _upload_input(h, filename, data, ctype)}
+
+
+IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "png", "image/png"), (b"\xff\xd8\xff", "jpg", "image/jpeg"),
+               (b"GIF87a", "gif", "image/gif"), (b"GIF89a", "gif", "image/gif"), (b"BM", "bmp", "image/bmp"))
+
+
+def sniff_image(data: bytes) -> tuple[str, str] | None:
+    """(extension, mime) from the file's own bytes; None when it is not an image ComfyUI loads."""
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp", "image/webp"
+    for magic, ext, mime in IMAGE_MAGIC:
+        if data.startswith(magic):
+            return ext, mime
+    return None
+
+
+def _ref_name(stem: str, ext: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._")[:80] or "ref"
+    stem = re.sub(r"\.(png|jpe?g|webp|gif|bmp)$", "", stem, flags=re.I) or "ref"
+    return f"{stem}.{ext}"
+
+
+_url_transport = None      # tests swap in an httpx.MockTransport
+
+
+def fetch_url_image(url: str) -> tuple[bytes, str, str]:
+    """Download an image for use as a reference: http(s) only, size-capped, content sniffed."""
+    u = urlsplit(url.strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise HTTPException(400, "URL must start with http:// or https://")
+    try:
+        with httpx.Client(timeout=API_TIMEOUT, follow_redirects=True, max_redirects=5, transport=_url_transport,
+                          headers={"User-Agent": "inference-console/1 (reference image)"}) as c:
+            with c.stream("GET", url.strip()) as r:
+                if r.status_code != 200:
+                    raise HTTPException(502, f"URL returned HTTP {r.status_code}")
+                if int(r.headers.get("content-length") or 0) > MAX_UPLOAD:
+                    raise HTTPException(413, "image too large (32 MB max)")
+                buf = bytearray()
+                for chunk in r.iter_bytes():
+                    buf += chunk
+                    if len(buf) > MAX_UPLOAD:
+                        raise HTTPException(413, "image too large (32 MB max)")
+                final = str(r.url)
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"could not fetch the URL: {_err(e)}")
+    kind = sniff_image(bytes(buf))
+    if not kind:
+        raise HTTPException(415, "the URL is not a PNG, JPEG, WebP, GIF or BMP image")
+    stem = Path(urlsplit(final).path).name or "ref"
+    return bytes(buf), _ref_name(stem, kind[0]), kind[1]
+
+
+class RefBody(BaseModel):
+    url: str | None = None
+    output: dict | None = None        # {filename, subfolder, type} of an image on this host
+
+
+def _check_file_ref(o: dict, types=VIEW_TYPES) -> tuple[str, str, str]:
+    fn, sub, typ = str(o.get("filename") or ""), str(o.get("subfolder") or ""), str(o.get("type") or "output")
+    if not FILE_RE.match(fn) or fn in (".", "..") or not SUBFOLDER_RE.match(sub) or sub.startswith("/") \
+            or typ not in types:
+        raise HTTPException(400, "invalid file reference")
+    return fn, sub, typ
+
+
+@router.post("/{host_id}/ref")
+def api_ref(host_id: str, b: RefBody):
+    """Make a reference image available to LoadImage from a URL or from one of this host's outputs."""
+    h = _host_or_404(host_id)
+    _comfy_only(h, "image inputs")
+    if bool(b.url) == bool(b.output):
+        raise HTTPException(400, "pass either url or output")
+    if b.url:
+        data, name, ctype = fetch_url_image(b.url)
+    else:
+        fn, sub, typ = _check_file_ref(b.output)
+        if typ == "input":                        # already loadable as is
+            return {"name": f"{sub}/{fn}" if sub else fn}
+        r = _req(h, "GET", "/view", params={"filename": fn, "subfolder": sub, "type": typ}, timeout=60.0)
+        if r.status_code != 200:
+            raise HTTPException(404 if r.status_code == 404 else 502, f"{h['name']}: /view HTTP {r.status_code}")
+        data = r.content
+        kind = sniff_image(data)
+        if not kind:
+            raise HTTPException(415, "that output is not an image")
+        name, ctype = _ref_name(Path(fn).stem, kind[0]), kind[1]
+    return {"name": _upload_input(h, name, data, ctype)}
+
+
+# ---------------------------------------------------------------- deleting outputs
+_OUTDIR_CACHE: dict[str, tuple[float, Path | None]] = {}
+OUTDIR_TTL = 300.0
+
+
+def _is_local_address(host: str) -> bool:
+    try:
+        addrs = {ai[4][0] for ai in socket.getaddrinfo(host, None)}
+    except OSError:
+        return False
+    for a in addrs:
+        if a.startswith("127.") or a == "::1":
+            return True
+        fam = socket.AF_INET6 if ":" in a else socket.AF_INET
+        try:
+            with socket.socket(fam, socket.SOCK_DGRAM) as s:
+                s.bind((a, 0))                    # only binds when the address is on this machine
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _output_dir_from_argv(argv: list) -> Path | None:
+    argv = [str(a) for a in argv or []]
+    for flag in ("--output-directory", "--base-directory"):
+        for i, a in enumerate(argv):
+            val = argv[i + 1] if a == flag and i + 1 < len(argv) else a.split("=", 1)[1] if a.startswith(flag + "=") else None
+            if val:
+                return Path(val) / ("output" if flag == "--base-directory" else "")
+    main = next((a for a in argv if a.endswith("main.py")), None)
+    return Path(main).resolve().parent / "output" if main else None
+
+
+def local_output_dir(h: dict) -> Path | None:
+    """ComfyUI's output folder when that ComfyUI runs on this machine, else None."""
+    if _is_a1(h):
+        return image_a1111._out_dir(h)
+    hit = _OUTDIR_CACHE.get(h["id"])
+    if hit and time.time() - hit[0] < OUTDIR_TTL:
+        return hit[1]
+    d = None
+    try:
+        if _is_local_address(urlsplit(h["base_url"]).hostname or ""):
+            stats = _json(h, "GET", "/system_stats")
+            cand = _output_dir_from_argv(((stats or {}).get("system") or {}).get("argv"))
+            if cand and cand.is_dir() and os.access(cand, os.W_OK):
+                d = cand.resolve()
+    except HTTPException:
+        d = None
+    _OUTDIR_CACHE[h["id"]] = (time.time(), d)
+    return d
+
+
+class DeleteBody(BaseModel):
+    items: list[dict]                 # [{filename, subfolder, type, prompt_id?}]
+
+
+def _inside(base: Path, p: Path) -> bool:
+    try:
+        p.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+@router.get("/{host_id}/outputs/capabilities")
+def api_output_caps(host_id: str):
+    h = _host_or_404(host_id)
+    return {"delete_files": local_output_dir(h) is not None}
+
+
+@router.post("/{host_id}/outputs/delete")
+def api_delete_outputs(host_id: str, b: DeleteBody):
+    """Delete output images (wonky renders). Returns what was removed and what could not be."""
+    h = _host_or_404(host_id)
+    if not b.items or len(b.items) > 200:
+        raise HTTPException(400, "pass 1-200 items")
+    base = local_output_dir(h)
+    deleted, kept, pids = [], [], set()
+    for it in b.items:
+        fn, sub, typ = _check_file_ref(it, ("local",) if _is_a1(h) else ("output", "temp"))
+        pid = str(it.get("prompt_id") or "")
+        if pid and re.match(r"^[A-Za-z0-9-]{1,64}$", pid):
+            pids.add(pid)
+        if base is None or typ == "temp":
+            kept.append(fn)
+            continue
+        p = (base / sub / fn).resolve()
+        if not _inside(base, p) or not p.is_file():
+            kept.append(fn)
+            continue
+        p.unlink()
+        deleted.append(fn)
+    hidden = []
+    if not _is_a1(h) and pids:
+        for pid in pids:
+            try:
+                e = (_json(h, "GET", f"/history/{pid}") or {}).get(pid)
+            except HTTPException:
+                continue
+            left = [o for o in _outputs(e or {}) if o["kind"] == "images" and o["type"] == "output"
+                    and (base is None or (base / o.get("subfolder", "") / o["filename"]).is_file())]
+            if base is None or not left:          # remote: hiding the run is all ComfyUI allows
+                if _req(h, "POST", "/history", json={"delete": [pid]}).status_code < 400:
+                    hidden.append(pid)
+    return {"deleted": deleted, "not_deleted": kept, "history_removed": hidden,
+            "files_deletable": base is not None}
 
 
 @router.post("/{host_id}/interrupt")

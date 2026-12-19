@@ -177,6 +177,10 @@ class FakeComfy:
         if p.startswith("/history/"):
             pid = p.split("/")[-1]
             return httpx.Response(200, json={pid: self.history[pid]} if pid in self.history else {})
+        if p == "/history" and m == "POST":
+            for pid in json.loads(req.content).get("delete", []):
+                self.history.pop(pid, None)
+            return httpx.Response(200)
         if p == "/history":
             return httpx.Response(200, json=self.history)
         if p == "/templates/index.json":
@@ -784,3 +788,107 @@ def test_a1111_progress_preview_and_cancel(env, monkeypatch):
     st = _wait(lambda: (lambda s: s if s["state"] in ("done", "cancelled", "error") else None)(
         c.get(f"/api/images/{hid}/jobs/{first}").json()))
     assert st["state"] == "cancelled" and fake.a1_interrupts == 1 and len(fake.a1_payloads) == 1
+
+
+# ----------------------------------------------------------------- reference images, save, delete
+def test_sniff_image_and_ref_name():
+    assert IG.sniff_image(PNG) == ("png", "image/png")
+    assert IG.sniff_image(b"\xff\xd8\xff\xe0rest") == ("jpg", "image/jpeg")
+    assert IG.sniff_image(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == ("webp", "image/webp")
+    assert IG.sniff_image(b"<html>nope</html>") is None
+    assert IG._ref_name("photo.JPG", "png") == "photo.png"
+    assert IG._ref_name("../../etc/passwd", "png") == "etc_passwd.png"
+    assert IG._ref_name("", "webp") == "ref.webp"
+
+
+def test_ref_from_output_and_url(env, monkeypatch):
+    c, fake = env
+    hid = _add(c)
+    r = c.post(f"/api/images/{hid}/ref", json={"output": {"filename": "draft_00001_.png", "subfolder": "", "type": "output"}})
+    assert r.status_code == 200 and r.json() == {"name": "cat.png"} and PNG in fake.uploads[-1]
+    # an input image is already loadable: no copy
+    n = len(fake.uploads)
+    assert c.post(f"/api/images/{hid}/ref", json={"output": {"filename": "a.png", "subfolder": "refs", "type": "input"}}).json() == {"name": "refs/a.png"}
+    assert len(fake.uploads) == n
+    for bad in ({"output": {"filename": "../x.png"}}, {"output": {"filename": "x.png", "type": "secret"}}, {},
+                {"url": "http://x/a.png", "output": {"filename": "a.png"}}):
+        assert c.post(f"/api/images/{hid}/ref", json=bad).status_code == 400, bad
+    assert c.post(f"/api/images/{hid}/ref", json={"url": "file:///etc/passwd"}).status_code == 400
+
+    served = {"https://img.test/pics/cat%20photo.webp": (b"RIFF\x00\x00\x00\x00WEBPVP8 data", "image/webp"),
+              "https://img.test/page.html": (b"<html></html>", "text/html")}
+
+    def web(req):
+        body = served.get(str(req.url))
+        return httpx.Response(200, content=body[0], headers={"content-type": body[1]}) if body else httpx.Response(404)
+    monkeypatch.setattr(IG, "_url_transport", httpx.MockTransport(web))
+    r = c.post(f"/api/images/{hid}/ref", json={"url": "https://img.test/pics/cat%20photo.webp"})
+    assert r.status_code == 200, r.text
+    assert c.post(f"/api/images/{hid}/ref", json={"url": "https://img.test/page.html"}).status_code == 415
+    assert c.post(f"/api/images/{hid}/ref", json={"url": "https://img.test/missing.png"}).status_code == 502
+
+
+def test_view_download_sets_attachment(env):
+    c, fake = env
+    hid = _add(c)
+    v = c.get(f"/api/images/{hid}/view", params={"filename": "a b.png", "download": "1"})
+    assert v.status_code == 200 and v.headers["content-disposition"] == "attachment; filename*=UTF-8''a%20b.png"
+    assert c.get(f"/api/images/{hid}/view", params={"filename": "a.png"}).headers["content-disposition"].startswith("inline")
+
+
+def test_output_dir_from_argv(tmp_path):
+    assert IG._output_dir_from_argv(["/opt/ComfyUI/main.py", "--listen", "0.0.0.0"]) == Path("/opt/ComfyUI/output").resolve()
+    assert IG._output_dir_from_argv(["main.py", "--output-directory", "/data/out"]) == Path("/data/out")
+    assert IG._output_dir_from_argv(["main.py", "--base-directory=/srv/comfy"]) == Path("/srv/comfy/output")
+    assert IG._output_dir_from_argv([]) is None
+    assert IG._is_local_address("127.0.0.1") and not IG._is_local_address("192.0.2.123")
+
+
+def test_delete_outputs_local_and_remote(env, monkeypatch, tmp_path):
+    c, fake = env
+    hid = _add(c)
+    pid = c.post(f"/api/images/{hid}/generate", json={"api": EXPECTED_API}).json()["jobs"][0]["prompt_id"]
+    fake.finish(pid)
+    fn = fake.history[pid]["outputs"]["10"]["images"][0]["filename"]
+    out = tmp_path / "comfy-output"
+    out.mkdir()
+    (out / fn).write_bytes(PNG)
+    (tmp_path / "secret.png").write_bytes(PNG)
+    IG._OUTDIR_CACHE.clear()
+    monkeypatch.setattr(IG, "local_output_dir", lambda h: out)
+    assert c.get(f"/api/images/{hid}/outputs/capabilities").json() == {"delete_files": True}
+    for bad in ({"filename": "../secret.png"}, {"filename": "x.png", "subfolder": "../.."}, {"filename": "x.png", "type": "input"}):
+        assert c.post(f"/api/images/{hid}/outputs/delete", json={"items": [bad]}).status_code == 400, bad
+    assert c.post(f"/api/images/{hid}/outputs/delete", json={"items": []}).status_code == 400
+    r = c.post(f"/api/images/{hid}/outputs/delete", json={"items": [{"filename": fn, "type": "output", "prompt_id": pid}]}).json()
+    assert r["deleted"] == [fn] and r["history_removed"] == [pid] and not (out / fn).exists()
+    assert pid not in fake.history and (tmp_path / "secret.png").exists()
+    # remote ComfyUI: the file cannot be removed, only the run's history entry
+    pid2 = c.post(f"/api/images/{hid}/generate", json={"api": EXPECTED_API}).json()["jobs"][0]["prompt_id"]
+    fake.finish(pid2)
+    monkeypatch.setattr(IG, "local_output_dir", lambda h: None)
+    fn2 = fake.history[pid2]["outputs"]["10"]["images"][0]["filename"]
+    r = c.post(f"/api/images/{hid}/outputs/delete", json={"items": [{"filename": fn2, "prompt_id": pid2}]}).json()
+    assert r == {"deleted": [], "not_deleted": [fn2], "history_removed": [pid2], "files_deletable": False}
+
+
+def test_delete_outputs_a1111(env, tmp_path):
+    c, fake = env
+    r = c.post("/api/images", json={"name": "forge", "base_url": "http://forge.test:7860", "kind": "a1111"})
+    hid = r.json()["id"]
+    d = A1._out_dir({"id": hid})
+    (d / "a1-x_0.png").write_bytes(PNG)
+    r = c.post(f"/api/images/{hid}/outputs/delete", json={"items": [{"filename": "a1-x_0.png", "type": "local"}]}).json()
+    assert r["deleted"] == ["a1-x_0.png"] and not (d / "a1-x_0.png").exists()
+    assert c.post(f"/api/images/{hid}/outputs/delete", json={"items": [{"filename": "a.png", "type": "output"}]}).status_code == 400
+    assert c.post(f"/api/images/{hid}/ref", json={"url": "https://x/a.png"}).status_code == 400
+
+
+def test_images_ui_has_ref_save_delete():
+    js = (REPO / "web" / "static" / "app.js").read_text()
+    html = (REPO / "web" / "index.html").read_text()
+    for frag in ("data-igact=\"save\"", "data-igact=\"del\"", "data-igact=\"ref\"", "showSaveFilePicker",
+                 "'/outputs/delete'", "igU('/ref')", "addEventListener('paste'", "addEventListener('drop'",
+                 "data-igrecent", "confirmDlg('Delete image'"):
+        assert frag in js, frag
+    assert 'id="ig-pickdlg"' in html and 'id="ig-pickgrid"' in html

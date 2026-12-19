@@ -1575,6 +1575,15 @@
   </div>
 </dialog>
 
+<dialog id="ig-pickdlg" closedby="any" style="max-width:min(860px,96vw);width:860px">
+  <div class="dlg-hd">
+    <h2>Pick a reference image</h2>
+    <button class="icon" data-close="ig-pickdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+  <div class="dlg-bd"><p class="hint" style="margin:0 0 8px">Recent outputs on this server. Click one to use it as the reference image.</p><div id="ig-pickgrid" class="ig-grid ig-pick"></div></div>
+  <div class="dlg-ft"><button type="button" class="btn" data-close="ig-pickdlg">Close</button></div>
+</dialog>
+
 <dialog id="agentsdlg" closedby="any" style="max-width:min(600px,94vw)">
   <div class="dlg-hd">
     <h2>Register into coding agents</h2>
