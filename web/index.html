@@ -1206,6 +1206,7 @@
     <div class="card ig-formcard" style="margin:0">
       <div class="hd"><h2>Workflow</h2>
         <div class="meta">
+          <button class="btn xs" id="ig-pbopen" title="Saved prompts, wildcards and recently generated prompts (Ctrl/Cmd+K in a prompt box)">Prompt bank</button>
           <button class="btn xs" id="ig-wfref" title="Reload the workflow list and node info from ComfyUI">Reload</button>
           <label class="btn xs" for="ig-import" id="ig-importlbl" title="Import a ComfyUI workflow file (normal save or Export (API))">Import…</label>
           <input type="file" id="ig-import" accept=".json,application/json" class="hide">
@@ -1229,6 +1230,69 @@
       <div id="ig-results" class="ig-gal"><p class="hint">Generated images show up here.</p></div>
     </div>
   </div>
+
+  <dialog id="pbdlg" closedby="any" class="pb-dlg" aria-labelledby="pb-title">
+    <div class="dlg-hd">
+      <h2 id="pb-title">Prompt bank</h2>
+      <div class="pb-hdtools">
+        <button type="button" class="btn xs primary" id="pb-new" title="New prompt (N)">+ New</button>
+        <label class="btn xs" for="pb-importf" title="Merge a JSON file into the bank. Nothing is deleted; duplicates are kept once with tags combined.">Import…</label>
+        <input type="file" id="pb-importf" accept=".json,application/json" class="hide">
+        <a class="btn xs" id="pb-export" href="/api/prompts/export" download title="Download the whole bank as JSON">Export</a>
+      </div>
+      <button class="icon" data-close="pbdlg" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+    <div class="dlg-bd pb-bd">
+      <div class="pb-bar">
+        <div class="pb-tabs" role="tablist">
+          <button type="button" role="tab" data-pbtab="prompt" aria-selected="true">Prompts <span class="pb-n" id="pb-n-prompt"></span></button>
+          <button type="button" role="tab" data-pbtab="wildcard" aria-selected="false" title="Lists used as __name__ in a prompt: each run picks one line at random">Wildcards <span class="pb-n" id="pb-n-wildcard"></span></button>
+          <button type="button" role="tab" data-pbtab="recent" aria-selected="false" title="Prompts you generated with, newest first">Recent <span class="pb-n" id="pb-n-recent"></span></button>
+        </div>
+        <input type="search" id="pb-q" placeholder="Search name, text, tags, notes  ( / )" aria-label="Search the prompt bank" autocomplete="off">
+        <select id="pb-sort" aria-label="Sort">
+          <option value="smart">Starred, then recently used</option>
+          <option value="uses">Most used</option>
+          <option value="new">Newest</option>
+          <option value="name">Name</option>
+        </select>
+        <button type="button" class="btn xs" id="pb-view" title="Compact list / cards">▦</button>
+      </div>
+      <div class="pb-tags" id="pb-tags"></div>
+      <div class="pb-bulk hide" id="pb-bulk">
+        <span id="pb-bulkn"></span>
+        <button type="button" class="btn xs" data-pbbulk="star">★ Star</button>
+        <button type="button" class="btn xs" data-pbbulk="unstar">☆ Unstar</button>
+        <button type="button" class="btn xs" data-pbbulk="tag">+ Tag</button>
+        <button type="button" class="btn xs" data-pbbulk="untag">− Tag</button>
+        <button type="button" class="btn xs danger" data-pbbulk="delete">Delete</button>
+        <button type="button" class="btn xs" data-pbbulk="none">Clear selection</button>
+      </div>
+      <div class="pb-list" id="pb-list" tabindex="-1"></div>
+      <form class="pb-edit hide" id="pb-edit" autocomplete="off">
+        <div class="form-grid">
+          <div class="field"><label for="pb-e-name">Name</label><input id="pb-e-name" required maxlength="120"></div>
+          <div class="field"><label for="pb-e-tags">Tags</label><input id="pb-e-tags" placeholder="portrait, night, film" list="pb-taglist"><datalist id="pb-taglist"></datalist></div>
+          <div class="field" style="grid-column:1 / -1"><label for="pb-e-body" id="pb-e-bodylbl">Prompt</label><textarea id="pb-e-body" rows="6"></textarea>
+            <span class="hint" id="pb-e-bodyhint"></span></div>
+          <div class="field pb-e-neg" style="grid-column:1 / -1"><label for="pb-e-neg">Negative prompt</label><textarea id="pb-e-neg" rows="2"></textarea></div>
+          <div class="field" style="grid-column:1 / -1"><label for="pb-e-notes">Notes</label><textarea id="pb-e-notes" rows="2" placeholder="What it's good for, which model, settings…"></textarea></div>
+          <div class="field pb-e-thumbf" style="grid-column:1 / -1"><label>Thumbnail</label><div class="pb-e-thumb" id="pb-e-thumb"></div></div>
+        </div>
+        <div class="pb-e-ft">
+          <label class="switch"><input type="checkbox" id="pb-e-star"><span class="track"></span><span class="hint">Starred</span></label>
+          <button type="button" class="btn xs" id="pb-e-try" title="Show one random expansion of the wildcards and {a|b} choices">Preview expansion</button>
+          <span class="hint" id="pb-e-msg"></span>
+          <span style="flex:1"></span>
+          <button type="button" class="btn" id="pb-e-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="pb-e-save">Save</button>
+        </div>
+      </form>
+    </div>
+    <div class="dlg-ft pb-ft"><span class="hint" id="pb-foot">Click a prompt to insert it · Shift+click appends · ↑↓ Enter · Type <kbd>/</kbd> in a prompt box for quick insert · <code>__name__</code> and <code>{a|b|c}</code> pick at random per run</span></div>
+  </dialog>
+  <div class="pb-pop hide" id="pb-pop" role="listbox" aria-label="Prompt quick insert"></div>
+  <div class="pb-tip hide" id="pb-tip" role="tooltip"></div>
 
   <dialog id="igdlg" closedby="closerequest" style="max-width:min(520px,95vw)">
     <div class="dlg-hd">

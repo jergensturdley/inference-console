@@ -4337,6 +4337,8 @@ function igShotHtml(host,o,pid,pick){
   return '<div class="ig-shot"'+d+' title="'+esc(o.filename)+'"><a href="'+esc(u)+'" target="_blank" rel="noopener">'+img+'</a>'
     +'<div class="ig-tools"><button type="button" data-igact="save" title="Save as…" aria-label="Save image as">⬇</button>'
     +'<button type="button" data-igact="ref" title="Use as reference image" aria-label="Use as reference image">↪</button>'
+    +(pid?'<button type="button" data-igact="recall" title="Reuse this image\'s prompt" aria-label="Reuse this image\'s prompt">📝</button>'
+      +'<button type="button" data-igact="pbsave" title="Save this image\'s prompt to the prompt bank, with the image as thumbnail" aria-label="Save prompt to bank">★</button>':'')
     +'<button type="button" data-igact="del" title="Delete image" aria-label="Delete image">🗑</button></div></div>';
 }
 const igValsKey=()=>'ic.img.vals.'+IG.host+'.'+($('#ig-wf').value||'');
@@ -4448,7 +4450,8 @@ function igFieldHtml(f){
   const lab='<label for="'+id+'" title="'+esc(f.class_type+' #'+f.node+' · '+f.input+(f.subgraph?' · in '+f.subgraph:''))+'">'+esc(f.label)+'</label>';
   const attrs=' id="'+id+'" data-igkey="'+esc(f.key)+'" data-igtype="'+f.type+'"';
   let inp;
-  if(f.type==='text')inp='<textarea'+attrs+' rows="'+(f.role==='negative'?2:f.group==='prompt'?4:2)+'" style="resize:vertical">'+esc(v==null?'':v)+'</textarea>';
+  if(f.type==='text')inp='<textarea'+attrs+' rows="'+(f.role==='negative'?2:f.group==='prompt'?4:2)+'" style="resize:vertical">'+esc(v==null?'':v)+'</textarea>'
+    +(f.group==='prompt'?pbFieldTools(id):'');
   else if(f.type==='combo'){
     const ch=(f.choices||[]).map(String);let cur=String(v);
     let note='';
@@ -4683,6 +4686,8 @@ $('#ig-results').addEventListener('click',e=>{
   const b=e.target.closest('[data-igact]');if(!b)return;e.preventDefault();e.stopPropagation();
   const s=b.closest('.ig-shot'),act=b.dataset.igact;
   if(act==='save')igSaveAs(s);
+  else if(act==='recall')pbRecall(s,false);
+  else if(act==='pbsave')pbRecall(s,true);
   else if(act==='del')igDeleteShot(s);
   else if(act==='ref'){
     const id=igTargetField(null);
@@ -4695,12 +4700,24 @@ $('#ig-go').addEventListener('click',async()=>{
   const wf=$('#ig-wf').value;if(!wf||!IG.form)return;
   const b=$('#ig-go');b.disabled=true;$('#ig-status').textContent='Queueing…';
   const vals=igValues(),runs=Math.max(1,Math.min(8,parseInt($('#ig-runs').value,10)||1));
-  const pf=(IG.form.fields||[]).find(f=>f.role==='positive');
+  const pf=(IG.form.fields||[]).find(f=>f.role==='positive'),nf=(IG.form.fields||[]).find(f=>f.role==='negative');
   const label=(pf&&vals[pf.key]?String(vals[pf.key]):$('#ig-wf').selectedOptions[0].textContent).slice(0,140);
+  // __wildcards__ / {a|b}: expand in the browser, a fresh pick for every run
+  const textKeys=(IG.form.fields||[]).filter(f=>f.type==='text'||f.type==='string').map(f=>f.key).filter(k=>pbHasTokens(vals[k]));
+  if(textKeys.length&&!PB.loaded)await pbLoad();
+  const wild=pbWild(),missing=new Set();
+  const expand=()=>{const v=Object.assign({},vals);textKeys.forEach(k=>{const x=pbExpand(v[k],wild);x.missing.forEach(m=>missing.add(m));v[k]=x.text});return v};
   try{
-    const r=await post(igU('/generate'),{workflow:wf,values:vals,runs:runs,randomize_seed:$('#ig-rand').checked});
+    let r;
+    if(textKeys.length){
+      r={jobs:[]};
+      for(let i=0;i<runs;i++){const v=expand(),x=await post(igU('/generate'),{workflow:wf,values:v,runs:1,randomize_seed:$('#ig-rand').checked});
+        x.jobs.forEach(j=>{j.label=(pf&&v[pf.key]?String(v[pf.key]):label).slice(0,140)});r.jobs.push(...x.jobs)}
+      if(missing.size)toast('Unknown wildcard'+(missing.size>1?'s':'')+' left as text: '+[...missing].map(n=>'__'+n+'__').join(', '),'warn',8000);
+    }else r=await post(igU('/generate'),{workflow:wf,values:vals,runs:runs,randomize_seed:$('#ig-rand').checked});
+    if(pf)pbRecord(String(vals[pf.key]||''),nf?String(vals[nf.key]||''):'');
     const now=Date.now();
-    r.jobs.forEach(j=>IG.jobs.unshift({id:j.prompt_id,host:IG.host,t0:now,label:label,seed:Object.values(j.seeds||{})[0],st:{state:'queued',outputs:[]}}));
+    r.jobs.forEach(j=>IG.jobs.unshift({id:j.prompt_id,host:IG.host,t0:now,label:j.label||label,seed:Object.values(j.seeds||{})[0],st:{state:'queued',outputs:[]}}));
     IG.jobs=IG.jobs.slice(0,40);
     // show the seed that was used, so a good image can be reproduced with the toggle off
     const sf=(IG.form.fields||[]).filter(f=>f.role==='seed'),last=r.jobs[r.jobs.length-1];
@@ -4829,3 +4846,338 @@ lgInit();
 loadRemote();loadRemoteRpc();
 $('#footnote').textContent='live telemetry active · polling pauses when tab is hidden';
 rqInit();
+
+// ==================== prompt bank (Images) ====================
+// Saved prompts, __wildcards__ and {a|b} choices, a recent-prompt log, slash quick insert,
+// hover previews, tags, bulk edit, import/export. Data lives panel-side (/api/prompts).
+const PB={entries:[],recent:[],tags:[],tab:'prompt',q:'',tagSel:new Set(),sort:localStorage.getItem('ic.pb.sort')||'smart',
+  view:localStorage.getItem('ic.pb.view')||'list',sel:new Set(),cur:-1,edit:null,target:null,loaded:false,pop:null,used:null};
+const pbApi=(u,m,b)=>api('/api/prompts'+u,{method:m,headers:{'Content-Type':'application/json'},body:b==null?undefined:JSON.stringify(b)});
+async function pbLoad(){
+  try{const r=await api('/api/prompts');PB.entries=r.entries||[];PB.recent=r.recent||[];PB.tags=r.tags||[];PB.loaded=true}
+  catch(e){toast('Prompt bank: '+e.message,'err');return}
+  if($('#pbdlg').open)pbRender();
+}
+const pbWild=()=>{const m={};PB.entries.forEach(e=>{if(e.kind==='wildcard')m[e.name.toLowerCase()]=e.body.split('\n').map(s=>s.trim()).filter(s=>s&&!s.startsWith('#'))});return m};
+const PB_TOKEN_RE=/__([A-Za-z0-9_.-]+)__|\{[^{}]*\|[^{}]*\}/;
+function pbExpand(text,wild){
+  // wildcards may contain wildcards and choices: expand until stable (bounded)
+  let s=String(text||''),missing=new Set();wild=wild||pbWild();
+  for(let i=0;i<12&&PB_TOKEN_RE.test(s);i++){
+    s=s.replace(/__([A-Za-z0-9_.-]+)__/g,(m,n)=>{const o=wild[n.toLowerCase()];if(!o||!o.length){missing.add(n);return '\u0000'+n+'\u0000'}return o[Math.floor(Math.random()*o.length)]});
+    s=s.replace(/\{([^{}]*\|[^{}]*)\}/g,(m,inner)=>{const o=inner.split('|');return o[Math.floor(Math.random()*o.length)]});
+  }
+  return {text:s.replace(/\u0000([^\u0000]*)\u0000/g,'__$1__'),missing:[...missing]};
+}
+const pbHasTokens=t=>PB_TOKEN_RE.test(String(t||''));
+const pbAgo=ts=>{if(!ts)return '';const s=(Date.now()-ts)/1000;return s<60?'now':s<3600?Math.floor(s/60)+'m':s<86400?Math.floor(s/3600)+'h':Math.floor(s/86400)+'d'};
+const pbThumbUrl=t=>t&&t.host&&t.filename?igViewFor(t.host,t):'';
+// --- the form's prompt fields
+function pbFields(){
+  const fs=(IG.form&&IG.form.fields)||[];
+  const el=f=>f&&$('[data-igkey="'+f.key+'"]');
+  return {pos:el(fs.find(f=>f.role==='positive')),neg:el(fs.find(f=>f.role==='negative'))};
+}
+function pbTargetEl(){
+  const t=PB.target&&document.getElementById(PB.target);
+  return t&&t.isConnected?t:pbFields().pos;
+}
+function pbApply(e,mode){
+  // mode: replace | append ; e: {body, negative, id?}
+  const f=pbFields(),t=pbTargetEl();
+  if(!t)return toast('Pick a workflow with a prompt box first','warn');
+  if(mode==='append'&&t.value.trim())t.value=t.value.replace(/[\s,]*$/,'')+', '+e.body;else t.value=e.body;
+  if(e.negative&&f.neg&&t!==f.neg&&(mode!=='append'||!f.neg.value.trim()))f.neg.value=e.negative;
+  t.dispatchEvent(new Event('input',{bubbles:true}));
+  if(e.id){PB.used=e.id;pbApi('/'+e.id+'/use','POST',{workflow:$('#ig-wf').value||''}).then(x=>{const i=PB.entries.findIndex(y=>y.id===x.id);if(i>=0)PB.entries[i]=x}).catch(()=>{})}
+  igValues();t.focus();
+}
+// --- list
+function pbItems(){
+  const q=PB.q.trim().toLowerCase(),terms=q?q.split(/\s+/):[];
+  if(PB.tab==='recent'){
+    return PB.recent.map((r,i)=>Object.assign({rid:i,kind:'recent',name:r.body.split(/[,.\n]/)[0].slice(0,60)},r))
+      .filter(r=>terms.every(t=>(r.body+' '+(r.negative||'')+' '+(r.workflow||'')).toLowerCase().includes(t)));
+  }
+  let xs=PB.entries.filter(e=>e.kind===PB.tab);
+  if(PB.tagSel.size)xs=xs.filter(e=>[...PB.tagSel].every(t=>(e.tags||[]).includes(t)));
+  if(terms.length)xs=xs.filter(e=>{const h=(e.name+' '+e.body+' '+(e.negative||'')+' '+(e.notes||'')+' '+(e.tags||[]).map(t=>'#'+t).join(' ')).toLowerCase();return terms.every(t=>h.includes(t))});
+  const by={smart:(a,b)=>(b.starred-a.starred)||((b.last_used||b.updated||0)-(a.last_used||a.updated||0)),
+    uses:(a,b)=>(b.uses||0)-(a.uses||0)||a.name.localeCompare(b.name),new:(a,b)=>(b.created||0)-(a.created||0),name:(a,b)=>a.name.localeCompare(b.name)};
+  // name matches first when searching
+  return xs.sort((a,b)=>(terms.length?(+b.name.toLowerCase().includes(terms[0]))-(+a.name.toLowerCase().includes(terms[0])):0)||by[PB.sort](a,b));
+}
+function pbRowHtml(e,i){
+  const rec=e.kind==='recent',id=rec?'r'+e.rid:e.id,th=pbThumbUrl(e.thumb);
+  const tags=(e.tags||[]).slice(0,4).map(t=>'<span class="pb-chip">#'+esc(t)+'</span>').join('');
+  const wc=e.kind==='wildcard'?e.body.split('\n').filter(s=>s.trim()&&!s.trim().startsWith('#')).length+' options':'';
+  const act=rec?'<button type="button" data-pba="ins" title="Insert (Enter)">↵</button><button type="button" data-pba="add" title="Append to the prompt (Shift+click)">＋</button><button type="button" data-pba="save" title="Save to the bank">★</button>'
+    :e.kind==='wildcard'?'<button type="button" data-pba="token" title="Insert __'+esc(e.name)+'__ at the cursor">↵</button><button type="button" data-pba="edit" title="Edit">✎</button><button type="button" data-pba="dup" title="Duplicate">⧉</button><button type="button" class="pb-del" data-pba="del" title="Delete">🗑</button>'
+    :'<button type="button" data-pba="ins" title="Insert, replacing the prompt (Enter)">↵</button><button type="button" data-pba="add" title="Append to the prompt (Shift+click)">＋</button><button type="button" data-pba="edit" title="Edit">✎</button><button type="button" data-pba="dup" title="Duplicate">⧉</button><button type="button" class="pb-del" data-pba="del" title="Delete">🗑</button>';
+  return '<div class="pb-row'+(i===PB.cur?' sel':'')+'" role="option" data-pbid="'+esc(id)+'" data-pbi="'+i+'">'
+    +(rec?'<span></span><span></span>':'<input type="checkbox" data-pbchk aria-label="Select"'+(PB.sel.has(id)?' checked':'')+'><button type="button" class="pb-star'+(e.starred?' on':'')+'" data-pba="star" title="Star">'+(e.starred?'★':'☆')+'</button>')
+    +(th?'<img class="pb-th" src="'+esc(th)+'" alt="" loading="lazy">':'<span class="pb-th none">'+(e.kind==='wildcard'?'__':rec?'⟲':'¶')+'</span>')
+    +'<span class="pb-name">'+esc(e.kind==='wildcard'?'__'+e.name+'__':e.name)+'</span>'
+    +'<span class="pb-body">'+esc(e.kind==='wildcard'?e.body.split('\n').filter(s=>s.trim()).join(' · '):e.body)+'</span>'
+    +'<span class="pb-meta">'+tags+(wc?'<span class="pb-chip">'+wc+'</span>':'')+'<span class="pb-uses" title="'+(rec?'generated':'times used')+'">'+(rec?pbAgo(e.ts):(e.uses?e.uses+'×':''))+'</span><span class="pb-act">'+act+'</span></span></div>';
+}
+function pbRender(){
+  const items=pbItems();PB.items=items;
+  if(PB.cur>=items.length)PB.cur=items.length-1;
+  $$('[data-pbtab]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.pbtab===PB.tab)));
+  $('#pb-n-prompt').textContent=PB.entries.filter(e=>e.kind==='prompt').length||'';
+  $('#pb-n-wildcard').textContent=PB.entries.filter(e=>e.kind==='wildcard').length||'';
+  $('#pb-n-recent').textContent=PB.recent.length||'';
+  $('#pb-sort').value=PB.sort;$('#pb-sort').disabled=PB.tab==='recent';
+  $('#pb-view').textContent=PB.view==='cards'?'≡':'▦';$('#pb-view').title=PB.view==='cards'?'Compact list':'Cards with thumbnails';
+  const tagCounts={};PB.entries.filter(e=>e.kind===PB.tab).forEach(e=>(e.tags||[]).forEach(t=>tagCounts[t]=(tagCounts[t]||0)+1));
+  const tags=Object.entries(tagCounts).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
+  $('#pb-tags').innerHTML=PB.tab==='recent'||!tags.length?'':tags.map(([t,n])=>'<button type="button" class="pb-tag" data-pbtag="'+esc(t)+'" aria-pressed="'+PB.tagSel.has(t)+'">#'+esc(t)+'<i>'+n+'</i></button>').join('')
+    +(PB.tagSel.size?'<button type="button" class="pb-tag" data-pbtag="">clear</button>':'');
+  $('#pb-taglist').innerHTML=PB.tags.map(t=>'<option value="'+esc(t[0])+'">').join('');
+  const L=$('#pb-list');L.classList.toggle('cards',PB.view==='cards'&&PB.tab!=='recent');
+  const empty=PB.tab==='recent'?'Nothing generated yet. Prompts you generate with appear here, so a good one can be starred later.'
+    :PB.tab==='wildcard'?'No wildcards yet. A wildcard is a list (one option per line) used as <code>__name__</code>: every run picks a random line.<br><br><button type="button" class="btn sm" data-pba="new">+ New wildcard</button> <button type="button" class="btn sm" data-pba="starter">Add starter wildcards</button>'
+    :PB.q||PB.tagSel.size?'No match.':'No saved prompts yet. Save the current prompt, star one from Recent, or import a JSON file.<br><br><button type="button" class="btn sm" data-pba="new">+ New prompt</button> <button type="button" class="btn sm" data-pba="savecur">Save the current prompt</button>';
+  L.innerHTML=items.length?items.map(pbRowHtml).join(''):'<div class="pb-empty">'+empty+'</div>';
+  const n=PB.sel.size;$('#pb-bulk').classList.toggle('hide',!n||PB.tab==='recent');$('#pb-bulkn').textContent=n+' selected';
+}
+async function pbOpen(target){
+  if(target)PB.target=target;
+  pbShowList();
+  $('#pbdlg').showModal();
+  if(!PB.loaded)await pbLoad();else pbLoad();
+  pbRender();setTimeout(()=>$('#pb-q').focus(),30);
+}
+function pbShowList(){$('#pb-edit').classList.add('hide');$('#pb-list').classList.remove('hide');PB.edit=null}
+function pbEntryOf(row){
+  const id=row&&row.dataset.pbid;if(!id)return null;
+  return id[0]==='r'&&!PB.entries.some(e=>e.id===id)?Object.assign({kind:'recent'},PB.recent[+id.slice(1)]):PB.entries.find(e=>e.id===id);
+}
+// --- editor
+function pbEditOpen(e,preset){
+  const kind=(e&&e.kind)||(preset&&preset.kind)||(PB.tab==='wildcard'?'wildcard':'prompt');
+  PB.edit={id:e&&e.id||null,kind,thumb:(e&&e.thumb)||(preset&&preset.thumb)||null};
+  const v=Object.assign({},preset||{},e||{});
+  $('#pb-e-name').value=v.name||'';$('#pb-e-tags').value=(v.tags||[]).join(', ');
+  $('#pb-e-body').value=v.body||'';$('#pb-e-neg').value=v.negative||'';$('#pb-e-notes').value=v.notes||'';$('#pb-e-star').checked=!!v.starred;
+  $('#pb-e-bodylbl').textContent=kind==='wildcard'?'Options (one per line; lines starting with # are ignored)':'Prompt';
+  $('#pb-e-bodyhint').innerHTML=kind==='wildcard'?'Use it in a prompt as <code>__'+esc(v.name||'name')+'__</code>. Options may themselves contain <code>__other__</code> or <code>{a|b}</code>.'
+    :'<code>__name__</code> picks a random line of a wildcard and <code>{a|b|c}</code> a random choice, fresh for every run.';
+  $$('.pb-e-neg,.pb-e-thumbf').forEach(x=>x.classList.toggle('hide',kind==='wildcard'));
+  pbEditThumb();$('#pb-e-msg').textContent='';
+  $('#pb-list').classList.add('hide');$('#pb-edit').classList.remove('hide');$('#pb-e-name').focus();
+}
+function pbEditThumb(){
+  const t=PB.edit&&PB.edit.thumb,u=pbThumbUrl(t);
+  $('#pb-e-thumb').innerHTML=u?'<img src="'+esc(u)+'" alt=""><button type="button" class="btn xs" id="pb-e-unthumb">Remove</button>'
+    :'<span class="hint">Use ★ on a generated image to save its prompt with the image as thumbnail.</span>';
+}
+$('#pb-e-thumb').addEventListener('click',e=>{if(e.target.id==='pb-e-unthumb'){PB.edit.thumb=null;PB.edit.clearThumb=true;pbEditThumb()}});
+$('#pb-e-try').addEventListener('click',()=>{
+  const body=$('#pb-e-body').value;
+  if(PB.edit.kind==='wildcard'){const o=body.split('\n').map(s=>s.trim()).filter(s=>s&&!s.startsWith('#'));$('#pb-e-msg').textContent=o.length?'→ '+pbExpand(o[Math.floor(Math.random()*o.length)]).text:'no options';return}
+  const x=pbExpand(body);$('#pb-e-msg').textContent=(pbHasTokens(body)?'→ '+x.text.slice(0,300):'No wildcards or {a|b} choices in this prompt.')+(x.missing.length?'  (unknown: '+x.missing.map(n=>'__'+n+'__').join(', ')+')':'');
+});
+$('#pb-e-cancel').addEventListener('click',()=>{pbShowList();pbRender()});
+$('#pb-edit').addEventListener('submit',async ev=>{
+  ev.preventDefault();
+  const E=PB.edit,b={kind:E.kind,name:$('#pb-e-name').value.trim(),body:$('#pb-e-body').value,negative:$('#pb-e-neg').value,
+    tags:$('#pb-e-tags').value.split(',').map(s=>s.trim()).filter(Boolean),notes:$('#pb-e-notes').value,starred:$('#pb-e-star').checked};
+  if(E.thumb)b.thumb=E.thumb;else if(E.clearThumb)b.clear_thumb=true;
+  try{
+    const x=E.id?await pbApi('/'+E.id,'PUT',b):await pbApi('','POST',b);
+    const i=PB.entries.findIndex(y=>y.id===x.id);if(i>=0)PB.entries[i]=x;else PB.entries.push(x);
+    toast((E.id?'Saved ':'Added ')+x.name,'ok');PB.tab=x.kind;pbShowList();pbLoad();pbRender();
+  }catch(err){$('#pb-e-msg').textContent=err.message}
+});
+// --- list interactions
+$('#pb-list').addEventListener('click',async ev=>{
+  const btn=ev.target.closest('[data-pba]'),row=ev.target.closest('.pb-row');
+  if(ev.target.matches('[data-pbchk]')){const id=row.dataset.pbid;ev.target.checked?PB.sel.add(id):PB.sel.delete(id);pbRender();return}
+  const a=btn?btn.dataset.pba:(row?(ev.shiftKey?'add':'ins'):null);if(!a)return;
+  if(a==='new')return pbEditOpen(null);
+  if(a==='savecur')return pbSaveCurrent();
+  if(a==='starter')return pbStarter();
+  const e=pbEntryOf(row);if(!e)return;
+  if(a==='ins'||a==='add'){if(e.kind==='wildcard')return pbInsertToken('__'+e.name+'__');pbApply(e,a==='ins'?'replace':'append');$('#pbdlg').close();toast('Inserted '+(e.kind==='recent'?'a recent prompt':e.name),'ok');return}
+  if(a==='token'){pbInsertToken('__'+e.name+'__');return}
+  if(a==='edit')return pbEditOpen(e);
+  if(a==='dup')return pbEditOpen(null,Object.assign({},e,{name:e.name+(e.kind==='wildcard'?'_copy':' (copy)'),id:null,starred:false}));
+  if(a==='save')return pbEditOpen(null,{kind:'prompt',name:e.name,body:e.body,negative:e.negative,tags:[]});
+  if(a==='star'){try{const x=await pbApi('/'+e.id,'PUT',{starred:!e.starred});Object.assign(e,x);pbRender()}catch(err){toast(err.message,'err')}return}
+  if(a==='del'){
+    if(!await confirmDlg('Delete '+(e.kind==='wildcard'?'wildcard':'prompt'),'Delete <b>'+esc(e.name)+'</b> from the prompt bank?','Delete',true))return;
+    try{await pbApi('/'+e.id,'DELETE');PB.entries=PB.entries.filter(x=>x.id!==e.id);PB.sel.delete(e.id);pbRender()}catch(err){toast(err.message,'err')}
+  }
+});
+function pbInsertToken(tok){
+  const t=pbTargetEl();if(!t)return toast('Pick a workflow with a prompt box first','warn');
+  const s=t.selectionStart??t.value.length,en=t.selectionEnd??s;
+  const pre=t.value.slice(0,s),sep=pre&&!/[\s,(]$/.test(pre)?', ':'';
+  t.value=pre+sep+tok+t.value.slice(en);t.selectionStart=t.selectionEnd=(pre+sep+tok).length;
+  igValues();$('#pbdlg').open&&$('#pbdlg').close();t.focus();toast('Inserted '+tok+': each run picks a random option','ok');
+}
+$('#pb-tags').addEventListener('click',e=>{const b=e.target.closest('[data-pbtag]');if(!b)return;const t=b.dataset.pbtag;
+  if(!t)PB.tagSel.clear();else PB.tagSel.has(t)?PB.tagSel.delete(t):PB.tagSel.add(t);PB.cur=0;pbRender()});
+$$('[data-pbtab]').forEach(b=>b.addEventListener('click',()=>{PB.tab=b.dataset.pbtab;PB.tagSel.clear();PB.sel.clear();PB.cur=0;pbShowList();pbRender()}));
+$('#pb-q').addEventListener('input',e=>{PB.q=e.target.value;PB.cur=0;pbRender()});
+$('#pb-sort').addEventListener('change',e=>{PB.sort=e.target.value;localStorage.setItem('ic.pb.sort',PB.sort);pbRender()});
+$('#pb-view').addEventListener('click',()=>{PB.view=PB.view==='cards'?'list':'cards';localStorage.setItem('ic.pb.view',PB.view);pbRender()});
+$('#pb-new').addEventListener('click',()=>pbEditOpen(null,PB.tab==='recent'?{kind:'prompt'}:null));
+$('#pb-bulk').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-pbbulk]');if(!b)return;const a=b.dataset.pbbulk,ids=[...PB.sel];
+  if(a==='none'){PB.sel.clear();return pbRender()}
+  let tag='';
+  if(a==='tag'||a==='untag'){tag=await pbAsk(a==='tag'?'Add tag to '+ids.length+' item(s)':'Remove tag from '+ids.length+' item(s)');if(!tag)return}
+  if(a==='delete'&&!await confirmDlg('Delete '+ids.length+' item(s)','Delete the selected prompts and wildcards from the bank?','Delete',true))return;
+  try{const r=await pbApi('/bulk','POST',{ids,action:a,tag});toast(r.count+' updated','ok');if(a==='delete')PB.sel.clear();await pbLoad();pbRender()}catch(err){toast(err.message,'err')}
+});
+function pbAsk(title){
+  // tiny inline text box inside the bulk bar (no native browser dialogs)
+  return new Promise(res=>{
+    const bar=$('#pb-bulk'),f=document.createElement('form');f.style.display='flex';f.style.gap='.3rem';
+    f.innerHTML='<input type="text" list="pb-taglist" placeholder="'+esc(title)+'" style="width:14rem" required><button class="btn xs primary">OK</button><button type="button" class="btn xs">Cancel</button>';
+    bar.appendChild(f);const i=f.querySelector('input');i.focus();
+    const done=v=>{f.remove();res(v)};
+    f.addEventListener('submit',e=>{e.preventDefault();done(i.value.trim())});
+    f.querySelector('button[type=button]').addEventListener('click',()=>done(''));
+    i.addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();e.preventDefault();done('')}});
+  });
+}
+// keyboard: / search, arrows, Enter insert, Shift+Enter append, N new, E edit, S star
+$('#pbdlg').addEventListener('keydown',e=>{
+  if(!$('#pb-edit').classList.contains('hide')){if(e.key==='Escape'){e.preventDefault();pbShowList();pbRender()}return}
+  const inQ=e.target.id==='pb-q',typing=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)&&!inQ;
+  if(typing)return;
+  const n=(PB.items||[]).length;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();PB.cur=Math.max(0,Math.min(n-1,PB.cur+(e.key==='ArrowDown'?1:-1)));pbRender();const r=$('#pb-list .pb-row.sel');r&&r.scrollIntoView({block:'nearest'});return}
+  if(e.key==='Enter'&&PB.cur>=0&&n){e.preventDefault();const r=$('#pb-list .pb-row[data-pbi="'+PB.cur+'"]');r&&r.dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:e.shiftKey}));return}
+  if(inQ)return;
+  if(e.key==='/'){e.preventDefault();$('#pb-q').focus();return}
+  const r=PB.items&&PB.items[PB.cur];
+  if(e.key==='n'){e.preventDefault();pbEditOpen(null)}
+  else if(e.key==='e'&&r&&r.kind!=='recent'){e.preventDefault();pbEditOpen(r)}
+  else if(e.key==='s'&&r&&r.kind!=='recent'){e.preventDefault();const b=$('#pb-list .pb-row[data-pbi="'+PB.cur+'"] [data-pba="star"]');b&&b.click()}
+});
+$('#pb-q').addEventListener('keydown',e=>{if(e.key==='ArrowDown'&&(PB.items||[]).length){e.preventDefault();PB.cur=0;pbRender();$('#pb-list').focus()}});
+// hover preview (~250 ms) with full text, negative, notes and thumbnail
+let pbTipT=null;
+function pbTipShow(row,x,y){
+  const e=pbEntryOf(row);if(!e)return;const tip=$('#pb-tip'),th=pbThumbUrl(e.thumb);
+  tip.innerHTML=(th?'<img src="'+esc(th)+'" alt="">':'')+'<b>'+esc(e.kind==='wildcard'?'__'+e.name+'__':e.name)+'</b>\n'+esc(e.body)
+    +(e.negative?'<div class="neg">Negative: '+esc(e.negative)+'</div>':'')+(e.notes?'<div class="neg">'+esc(e.notes)+'</div>':'')
+    +(e.workflow?'<div class="neg">Workflow: '+esc(e.workflow)+'</div>':'');
+  tip.classList.remove('hide');
+  const w=tip.offsetWidth,h=tip.offsetHeight;
+  tip.style.left=Math.min(window.innerWidth-w-12,x+16)+'px';tip.style.top=Math.max(8,Math.min(window.innerHeight-h-12,y+12))+'px';
+}
+$('#pb-list').addEventListener('mouseover',e=>{const r=e.target.closest('.pb-row');clearTimeout(pbTipT);if(!r||e.target.closest('.pb-act'))return $('#pb-tip').classList.add('hide');
+  const x=e.clientX,y=e.clientY;pbTipT=setTimeout(()=>pbTipShow(r,x,y),250)});
+$('#pb-list').addEventListener('mouseleave',()=>{clearTimeout(pbTipT);$('#pb-tip').classList.add('hide')});
+$('#pbdlg').addEventListener('close',()=>{clearTimeout(pbTipT);$('#pb-tip').classList.add('hide')});
+// import / export
+$('#pb-importf').addEventListener('change',async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  let d;try{d=JSON.parse(await f.text())}catch(_){return toast('Not a JSON file','err')}
+  const entries=Array.isArray(d)?d:(d.entries||d.prompts||d.items||[]);
+  try{const r=await pbApi('/import','POST',{entries,recent:Array.isArray(d)?null:d.recent});toast('Imported: '+r.added+' added, '+r.merged+' merged'+(r.skipped?', '+r.skipped+' skipped':''),'ok',8000);await pbLoad();pbRender()}
+  catch(err){toast('Import failed: '+err.message,'err')}
+});
+async function pbSaveCurrent(thumb,body,negative){
+  const f=pbFields();
+  body=body!=null?body:(f.pos&&f.pos.value)||'';negative=negative!=null?negative:(f.neg&&f.neg.value)||'';
+  if(!body.trim())return toast('The prompt box is empty','warn');
+  if(!$('#pbdlg').open){pbShowList();$('#pbdlg').showModal();if(!PB.loaded)await pbLoad()}
+  PB.tab='prompt';pbRender();
+  pbEditOpen(null,{kind:'prompt',name:body.split(/[,.\n]/)[0].trim().slice(0,60),body,negative,thumb:thumb||null,tags:[]});
+  $('#pb-e-name').select();
+}
+async function pbStarter(){
+  const W={lighting:'golden hour light\nsoft overcast light\nneon-lit night\nharsh midday sun\ncandlelight\nblue hour twilight\nrim lighting\nwindow light',
+    camera:'35mm film photo\nshot on 85mm lens, shallow depth of field\nwide angle, 24mm\nmedium format film\ndisposable camera flash photo\ntelephoto, compressed background',
+    mood:'quiet and contemplative\nplayful\ncinematic tension\nwarm and nostalgic\nmelancholic\nserene',
+    palette:'muted earth tones\nteal and orange\npastel colors\nmonochrome\nvibrant saturated colors\nwarm amber tones',
+    weather:'light rain\nafter the rain, wet streets\nmorning fog\nclear sky\nhumid haze\nfalling snow'};
+  let n=0;for(const [name,body] of Object.entries(W)){if(PB.entries.some(e=>e.kind==='wildcard'&&e.name===name))continue;try{await pbApi('','POST',{kind:'wildcard',name,body,tags:['starter']});n++}catch(_){}}
+  toast(n?'Added '+n+' starter wildcards: '+Object.keys(W).map(k=>'__'+k+'__').join(' '):'Starter wildcards already exist','ok',9000);await pbLoad();PB.tab='wildcard';pbRender();
+}
+$('#ig-pbopen').addEventListener('click',()=>pbOpen());
+// --- prompt-box tools: open bank (Ctrl/Cmd+K), save, slash quick insert, token hint
+function pbFieldTools(id){
+  return '<div class="pb-ftools"><button type="button" class="btn xs" data-pbo="'+id+'" title="Open the prompt bank for this box (Ctrl/Cmd+K)">📚 Bank</button>'
+    +'<button type="button" class="btn xs" data-pbs="'+id+'" title="Save this prompt to the bank">★ Save</button>'
+    +'<span class="hint">Type <kbd>/</kbd> to insert a saved prompt</span><span class="pb-wc" data-pbwc="'+id+'"></span></div>';
+}
+$('#ig-form').addEventListener('click',e=>{
+  const o=e.target.closest('[data-pbo]'),s=e.target.closest('[data-pbs]');
+  if(o){PB.target=o.dataset.pbo;pbOpen(o.dataset.pbo)}
+  if(s){PB.target=s.dataset.pbs;pbSaveCurrent(null,$('#'+s.dataset.pbs).value)}
+});
+function pbWcHint(t){
+  const h=$('[data-pbwc="'+t.id+'"]');if(!h)return;
+  if(!pbHasTokens(t.value)){h.textContent='';return}
+  const x=pbExpand(t.value);h.textContent=x.missing.length?'unknown wildcard: '+x.missing.map(n=>'__'+n+'__').join(', '):'✦ random per run';
+  h.style.color=x.missing.length?'var(--err)':'';
+}
+function pbPopClose(){PB.pop=null;$('#pb-pop').classList.add('hide')}
+function pbPopRender(){
+  const P=PB.pop,box=$('#pb-pop');if(!P)return;
+  box.innerHTML=P.items.length?P.items.map((e,i)=>'<div role="option" data-pbpi="'+i+'" class="'+(i===P.i?'sel':'')+'"><b>'+esc(e.kind==='wildcard'?'__'+e.name+'__':e.name)+'</b><span>'+esc(e.kind==='wildcard'?e.body.split('\n').filter(Boolean).slice(0,4).join(' · '):e.body)+'</span><span class="pb-kind">'+(e.kind==='wildcard'?'wildcard':(e.tags||[]).slice(0,2).map(t=>'#'+t).join(' '))+'</span></div>').join('')
+    +'<div data-pbpi="-1"><b>Open prompt bank…</b><span>Ctrl/Cmd+K</span></div>':'<div data-pbpi="-1"><b>No match</b><span>Open prompt bank…</span></div>';
+  const r=P.el.getBoundingClientRect();box.classList.remove('hide');
+  box.style.left=Math.min(window.innerWidth-box.offsetWidth-8,r.left)+'px';
+  box.style.top=(r.bottom+box.offsetHeight+8>window.innerHeight?Math.max(8,r.top-box.offsetHeight-4):r.bottom+4)+'px';
+}
+function pbPopPick(i){
+  const P=PB.pop;if(!P)return;pbPopClose();
+  const el=P.el;
+  if(i<0){el.value=el.value.slice(0,P.start)+el.value.slice(el.selectionStart);PB.target=el.id;return pbOpen(el.id)}
+  const e=P.items[i];if(!e)return;
+  const before=el.value.slice(0,P.start),after=el.value.slice(el.selectionStart);
+  const ins=e.kind==='wildcard'?'__'+e.name+'__':e.body;
+  el.value=before+ins+after;el.selectionStart=el.selectionEnd=(before+ins).length;
+  const f=pbFields();if(e.kind==='prompt'&&e.negative&&f.neg&&el!==f.neg&&!f.neg.value.trim())f.neg.value=e.negative;
+  if(e.id&&e.kind==='prompt'){PB.used=e.id;pbApi('/'+e.id+'/use','POST',{workflow:$('#ig-wf').value||''}).catch(()=>{})}
+  pbWcHint(el);igValues();
+}
+$('#ig-form').addEventListener('input',async e=>{
+  const t=e.target;if(t.tagName!=='TEXTAREA'||!t.dataset.igkey)return;
+  pbWcHint(t);
+  const pos=t.selectionStart,before=t.value.slice(0,pos);
+  // "/query" at the start or after whitespace/comma, or "__query" for wildcards
+  const m=before.match(/(?:^|[\s,(])(\/|__)([\w .-]{0,40})$/);
+  if(!m){pbPopClose();return}
+  if(!PB.loaded)await pbLoad();
+  const q=m[2].toLowerCase().trim(),wild=m[1]==='__';
+  const items=PB.entries.filter(x=>(wild?x.kind==='wildcard':true)&&(!q||x.name.toLowerCase().includes(q)||(x.tags||[]).some(g=>g.includes(q))))
+    .sort((a,b)=>(+b.name.toLowerCase().startsWith(q))-(+a.name.toLowerCase().startsWith(q))||(b.starred-a.starred)||((b.uses||0)-(a.uses||0))).slice(0,8);
+  if(wild&&!items.length){pbPopClose();return}
+  PB.pop={el:t,start:pos-m[1].length-m[2].length,items,i:0};pbPopRender();
+});
+$('#ig-form').addEventListener('keydown',e=>{
+  const t=e.target;
+  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'&&t.tagName==='TEXTAREA'&&t.dataset.igkey){e.preventDefault();PB.target=t.id;pbOpen(t.id);return}
+  const P=PB.pop;if(!P||P.el!==t)return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();P.i=(P.i+(e.key==='ArrowDown'?1:-1)+P.items.length+1)%(P.items.length+1);if(P.i===P.items.length)P.i=-1;pbPopRender();return}
+  if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();pbPopPick(P.i);return}
+  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();pbPopClose()}
+},true);
+$('#pb-pop').addEventListener('mousedown',e=>{const d=e.target.closest('[data-pbpi]');if(!d)return;e.preventDefault();pbPopPick(+d.dataset.pbpi)});
+document.addEventListener('scroll',()=>PB.pop&&pbPopClose(),true);
+$('#ig-form').addEventListener('focusout',e=>{if(PB.pop&&e.target===PB.pop.el)setTimeout(pbPopClose,120)});
+// --- recall a render's prompt / save it with the image as thumbnail
+async function pbRecall(s,save){
+  try{
+    const r=await api('/api/images/'+encodeURIComponent(s.dataset.host)+'/jobs/'+encodeURIComponent(s.dataset.pid)+'/prompt');
+    if(!r.positive)return toast('No prompt text found in that run','warn');
+    if(save)return pbSaveCurrent({host:s.dataset.host,filename:s.dataset.fn,subfolder:s.dataset.sub,type:s.dataset.type},r.positive,r.negative);
+    pbApply({body:r.positive,negative:r.negative},'replace');toast('Prompt restored from that render','ok');
+  }catch(err){toast('Could not read that run\'s prompt: '+err.message,'err')}
+}
+// recent log: record what was generated (the template, before wildcard expansion)
+function pbRecord(body,negative){
+  if(!body||!body.trim())return;
+  pbApi('/recent','POST',{body,negative:negative||'',workflow:$('#ig-wf').value||'',host:IG.host||''})
+    .then(()=>{PB.recent=[{body,negative,workflow:$('#ig-wf').value,ts:Date.now()}].concat(PB.recent.filter(r=>r.body!==body||(r.negative||'')!==(negative||''))).slice(0,100)}).catch(()=>{});
+}

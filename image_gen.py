@@ -1370,6 +1370,39 @@ def api_job(host_id: str, prompt_id: str):
     return image_a1111.job_status(h, prompt_id) if _is_a1(h) else job_status(h, prompt_id)
 
 
+@router.get("/{host_id}/jobs/{prompt_id}/prompt")
+def api_job_prompt(host_id: str, prompt_id: str):
+    """The prompt text a finished run used (from ComfyUI's history), for the prompt bank."""
+    if not re.match(r"^[A-Za-z0-9-]{1,64}$", prompt_id):
+        raise HTTPException(400, "invalid prompt id")
+    h = _host_or_404(host_id)
+    if _is_a1(h):
+        raise HTTPException(404, "A1111-style servers keep no prompt history")
+    e = (_json(h, "GET", f"/history/{prompt_id}") or {}).get(prompt_id)
+    if not e:
+        raise HTTPException(404, "that run is no longer in ComfyUI's history")
+    api = (e.get("prompt") or [None, None, {}])[2] or {}
+    negs = _neg_sources(api)
+    pos, neg = [], []
+    for nid, node in sorted(api.items(), key=lambda x: (len(x[0]), x[0])):
+        if not isinstance(node, dict):
+            continue
+        ct = node.get("class_type", "")
+        for k, v in (node.get("inputs") or {}).items():
+            if not isinstance(v, str) or not v.strip():
+                continue
+            if not (("TextEncode" in ct and k in ("text", "prompt", "text_g", "text_l"))
+                    or (ct in PRIMITIVE_NODES and ct.startswith("PrimitiveString"))
+                    or k in ("positive_prompt", "negative_prompt")):
+                continue
+            (neg if nid in negs or k == "negative_prompt" else pos).append(v)
+    seen = set()
+    dedup = lambda xs: [x for x in xs if not (x in seen or seen.add(x))]
+    pos, neg = dedup(pos), dedup(neg)
+    return {"positive": pos[0] if pos else "", "negative": neg[0] if neg else "",
+            "all_positive": pos, "all_negative": neg}
+
+
 @router.get("/{host_id}/jobs/{prompt_id}/preview")
 def api_job_preview(host_id: str, prompt_id: str):
     """Newest latent preview of a running job (from the websocket watcher)."""
