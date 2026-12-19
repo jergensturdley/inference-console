@@ -304,6 +304,41 @@ def test_discover_running_adopts_other_build_on_llama_port(tmp_path, monkeypatch
     assert sorted(c["pid"] for c in panel.ServerManager._discover_running()) == [202, 205]
 
 
+def test_discover_running_adopts_gpu_server_run_by_a_unit_on_any_port(tmp_path, monkeypatch):
+    """Another build on a non-llama port is adopted when a systemd service runs it on a GPU
+    (an RP model's own unit); a CPU-only helper unit or an unmanaged process is not."""
+    root = tmp_path / "proc"
+    root.mkdir()
+    (root / "stat").write_text("btime 1700000000\n")
+    conf = tmp_path / "panel/bin/llama-server"
+    other = tmp_path / "llama.cpp-heretic/build-hip/bin/llama-server"
+    for b in (conf, other):
+        b.parent.mkdir(parents=True, exist_ok=True)
+        b.write_bytes(b"ELF")
+    cg = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/{}.service\n"
+
+    def proc(pid, port, extra, unit=None):
+        argv = [str(other), "-m", f"/m/{pid}.gguf", "--port", str(port)] + extra
+        d = _fake_proc(root, pid, cmdline=b"\0".join(a.encode() for a in argv) + b"\0")
+        os.symlink(str(other), d / "exe")
+        (d / "cgroup").write_text(cg.format(unit) if unit else "0::/user.slice/user-1000.slice/session-2.scope\n")
+
+    proc(301, 8090, ["--device", "ROCm0", "-ngl", "99"], unit="llama-rpbizkit")   # adopted
+    proc(302, 8891, ["--device", "none", "-ngl", "0"], unit="vision-llm")          # CPU helper: no
+    proc(303, 8095, ["-ngl", "99"])                                                # shell-started: no
+    monkeypatch.setattr(panel, "_PROC_ROOT", str(root))
+    import inference_console.procs as P
+    monkeypatch.setattr(P, "_PROC_ROOT", str(root))
+    monkeypatch.setitem(panel.CFG, "server_binary", str(conf))
+    monkeypatch.setitem(panel.CFG, "port_base", 8830)
+    monkeypatch.setitem(panel.CFG, "llama_port", 0)
+    found = {c["pid"]: c for c in panel.ServerManager._discover_running()}
+    assert sorted(found) == [301]
+    c = found[301]
+    assert c["external"] is True and c["unit"] == "llama-rpbizkit.service" and c["user_unit"] is True
+    assert c["preset"] == "dense-gpu" and c["alias"] == "301"
+
+
 def test_external_adoption_keeps_identity_and_is_never_idle_stopped(mgr_env, tmp_path, monkeypatch):
     """An adopted other-build server records PID-reuse identity, survives the idle watchdog,
     and a state file whose start time no longer matches is discarded on reload."""

@@ -15,7 +15,7 @@ import router_mode
 from ..config import _atomic_write, _read_json, _write_json, BIN, CFG, STATE_PATH
 from ..procs import (_engine_locked, _exit_tail, _follow_engine_log, _host_from_cmd, _identity_ok,
                      _llama_ports, _normalize_model_host, _open_engine_log, _pid_alive,
-                     _proc_identity, _PROC_ROOT, _reap, _REAPED, _redact_cmd, _stop_popen,
+                     _proc_identity, _PROC_ROOT, _reap, _REAPED, _redact_cmd, _stop_popen, _systemd_unit_of,
                      _tail_file_lines, ENGINE_LOCK, LLAMA_LOG_PATH, model_server_host)
 from ..library import (bin_caps, find_mmproj, human_size, igpu_device, LAUNCH_PROFILES_PATH,
                        MODEL_META_PATH, scan_models)
@@ -188,10 +188,19 @@ class ServerManager:
             a0 = argv[0] if os.path.isabs(argv[0]) else ""
             bins = {os.path.realpath(p) for p in (exe, a0) if p}
             external = False
+            unit = None
             if want_bin not in bins:
-                # Another llama.cpp build: only on a llama port, and never Avalon's build.
-                if port not in llama_ports or avalon_bin in bins:
+                # Another llama.cpp build, never Avalon's: on a llama port, or on any port when a
+                # systemd service runs it on a GPU (e.g. an RP model's own unit). CPU-only
+                # helpers (-ngl 0 / --device none) on other ports stay out of the way.
+                if avalon_bin in bins:
                     continue
+                if port not in llama_ports:
+                    on_gpu = ngl not in ("0",) and (dev or "").lower() != "none"
+                    owner = _systemd_unit_of(int(pdir.name))
+                    if not (on_gpu and owner and owner[0].endswith(".service")):
+                        continue
+                    unit = owner
                 external = True
             if ot:
                 preset = "moe-split"
@@ -213,7 +222,10 @@ class ServerManager:
                 pass
             out.append({"pid": int(pdir.name), "port": port, "model": model,
                         "alias": Path(model).stem, "preset": preset, "host": host,
-                        "started_at": started_at, "external": external})
+                        "started_at": started_at, "external": external,
+                        **({"unit": unit[0], "user_unit": unit[1]} if unit else {})})
+        # the panel's own build first, then servers on llama ports, then unit-run ones
+        out.sort(key=lambda c: (c["external"], "unit" in c, c["port"]))
         return out
 
     def log(self, line):
@@ -374,6 +386,8 @@ class ServerManager:
                     # Started outside the panel from another build: only an explicit Stop
                     # ends it (the idle watchdog leaves it alone).
                     self.info["external"] = True
+                if cand.get("unit"):
+                    self.info["unit"], self.info["user_unit"] = cand["unit"], cand["user_unit"]
                 self.last_active = time.time()
                 self._save_state()
                 self.log("adopted running server pid=%s port=%s model=%s (discovered)"
@@ -744,6 +758,13 @@ class ServerManager:
         self.last_exit = None
         if self.proc is not None and pid == self.proc.pid:
             _stop_popen(self.proc)
+        if i.get("unit") and i.get("user_unit") and pid and _pid_alive(pid):
+            # a systemd user unit's server: stop the unit, so systemd agrees it is stopped
+            try:
+                subprocess.run(["systemctl", "--user", "stop", i["unit"]], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                pass
         if pid and _pid_alive(pid):
             try: os.kill(pid, signal.SIGTERM)
             except ProcessLookupError: pass
