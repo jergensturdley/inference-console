@@ -38,6 +38,7 @@ import os
 import random
 import re
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -1161,6 +1162,10 @@ class FreeBody(BaseModel):
     free_memory: bool = True
 
 
+class RestartBody(BaseModel):
+    force: bool = False               # restart even with jobs queued or running
+
+
 def public_host(h: dict, status: dict | None = None) -> dict:
     out = {k: v for k, v in h.items() if k != "auth"}
     out["has_auth"] = bool(h.get("auth"))
@@ -1663,16 +1668,136 @@ def api_interrupt(host_id: str, prompt_id: str | None = None):
     return {"ok": r.status_code < 400}
 
 
+# ---------------------------------------------------------------- releasing VRAM
+# ComfyUI's POST /free only sets a flag its worker acts on (unload models, reset caches,
+# torch empty_cache). On ROCm with comfy-aimdo loaded, several GB stay allocated outside
+# PyTorch after that and only go back to the driver when the process exits. So Free VRAM
+# measures what /free actually released and, when ComfyUI is a systemd user unit on this
+# machine, offers a restart of that unit as the reliable release.
+FREE_SETTLE_S = 4.0
+_UNIT_CACHE: dict[str, tuple[float, str | None]] = {}
+
+
+def _systemctl(*args, timeout=30):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True,
+                          timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+def _port_of(argv: list[str]) -> int:
+    for i, a in enumerate(argv):
+        if a == "--port" and i + 1 < len(argv) and argv[i + 1].isdigit():
+            return int(argv[i + 1])
+        if a.startswith("--port=") and a[7:].isdigit():
+            return int(a[7:])
+    return 8188
+
+
+def comfy_unit(h: dict) -> str | None:
+    """The systemd user unit running this ComfyUI, when it runs on the panel's machine."""
+    if _is_a1(h):
+        return None
+    hit = _UNIT_CACHE.get(h["id"])
+    if hit and time.time() - hit[0] < OUTDIR_TTL:
+        return hit[1]
+    unit = None
+    u = urlsplit(h["base_url"])
+    try:
+        if _is_local_address(u.hostname or ""):
+            want = u.port or 8188
+            out = _systemctl("list-units", "--type=service", "--state=running", "--plain", "--no-legend").stdout
+            for line in out.splitlines():
+                name = line.split(None, 1)[0] if line.strip() else ""
+                if not name.endswith(".service"):
+                    continue
+                pid = _systemctl("show", name, "-p", "MainPID", "--value").stdout.strip()
+                if not pid.isdigit() or pid == "0":
+                    continue
+                try:
+                    argv = [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0") if a]
+                except OSError:
+                    continue
+                if any(a.endswith("main.py") for a in argv) and _port_of(argv) == want:
+                    unit = name
+                    break
+    except (OSError, subprocess.SubprocessError):
+        unit = None
+    _UNIT_CACHE[h["id"]] = (time.time(), unit)
+    return unit
+
+
+def _vram(h: dict) -> dict:
+    """Free/total VRAM of the first device, in bytes ({} when the server does not say)."""
+    try:
+        d = ((_json(h, "GET", "/system_stats") or {}).get("devices") or [{}])[0]
+        return {"free": int(d["vram_free"]), "total": int(d["vram_total"])}
+    except (HTTPException, KeyError, TypeError, ValueError, IndexError):
+        return {}
+
+
+def _busy(h: dict) -> int:
+    try:
+        q = _json(h, "GET", "/queue") or {}
+        return len(q.get("queue_running") or []) + len(q.get("queue_pending") or [])
+    except HTTPException:
+        return 0
+
+
 @router.post("/{host_id}/free")
 def api_free(host_id: str, b: FreeBody):
     h = _host_or_404(host_id)
     if _is_a1(h):
         image_a1111.free(h)
         return {"ok": True}
+    before = _vram(h)
     r = _req(h, "POST", "/free", json={"unload_models": b.unload_models, "free_memory": b.free_memory})
     if r.status_code >= 400:
         raise HTTPException(502, f"{h['name']}: /free HTTP {r.status_code}")
-    return {"ok": True}
+    after = before
+    if before:
+        deadline = time.time() + FREE_SETTLE_S     # the worker acts on the flag asynchronously
+        while time.time() < deadline:
+            time.sleep(0.5)
+            after = _vram(h) or after
+            if after.get("free", 0) - before["free"] > 256 << 20:
+                time.sleep(0.5)
+                after = _vram(h) or after
+                break
+    out = {"ok": True, "unit": comfy_unit(h), "busy": _busy(h)}
+    if before and after:
+        out.update(freed=max(0, after["free"] - before["free"]), vram_free=after["free"],
+                   vram_total=after["total"], vram_used=after["total"] - after["free"])
+    return out
+
+
+@router.post("/{host_id}/restart")
+def api_restart(host_id: str, b: RestartBody):
+    """Restart the ComfyUI systemd user unit on this machine: the only full VRAM release."""
+    h = _host_or_404(host_id)
+    unit = comfy_unit(h)
+    if not unit:
+        raise HTTPException(409, f"{h['name']} is not a systemd user service on this machine, so the panel cannot restart it")
+    busy = _busy(h)
+    if busy and not b.force:
+        raise HTTPException(409, f"{h['name']} has {busy} job(s) queued or running; restarting would drop them")
+    before = _vram(h)
+    r = _systemctl("restart", unit, timeout=90)
+    if r.returncode != 0:
+        raise HTTPException(502, f"systemctl restart {unit}: {(r.stderr or r.stdout).strip()[:300]}")
+    _info_cache.pop(h["id"], None)
+    after = {}
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        time.sleep(1.0)
+        after = _vram(h)
+        if after:
+            break
+    if not after:
+        raise HTTPException(504, f"{unit} restarted but ComfyUI did not answer within 2 minutes")
+    out = {"ok": True, "unit": unit, "vram_free": after["free"], "vram_total": after["total"],
+           "vram_used": after["total"] - after["free"]}
+    if before:
+        out["freed"] = max(0, after["free"] - before["free"])
+    return out
 
 
 @router.post("/{host_id}/import")

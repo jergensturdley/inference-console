@@ -535,7 +535,8 @@ def test_upload_interrupt_free_models(env):
     fake.history[pid2]["status"]["messages"][-1] = ["execution_interrupted", {"prompt_id": pid2}]
     st = c.get(f"/api/images/{hid}/jobs/{pid2}").json()
     assert st["state"] == "cancelled" and "error" not in st
-    assert c.post(f"/api/images/{hid}/free", json={}).json() == {"ok": True}
+    fr = c.post(f"/api/images/{hid}/free", json={}).json()
+    assert fr["ok"] is True and fr["unit"] is None and fr["vram_used"] == 8 << 30 and fr["freed"] == 0
     m = c.get(f"/api/images/{hid}/models").json()
     assert m["diffusion_models"][0] == "demo-turbo.safetensors" and "custom_nodes" not in m
 
@@ -892,3 +893,43 @@ def test_images_ui_has_ref_save_delete():
                  "data-igrecent", "confirmDlg('Delete image'"):
         assert frag in js, frag
     assert 'id="ig-pickdlg"' in html and 'id="ig-pickgrid"' in html
+
+
+def test_free_reports_stuck_vram_and_restart(env, monkeypatch):
+    c, fake = env
+    hid = _add(c)
+    monkeypatch.setattr(IG, "FREE_SETTLE_S", 0.6)
+    monkeypatch.setattr(IG, "comfy_unit", lambda h: None)
+    assert c.post(f"/api/images/{hid}/restart", json={}).status_code == 409        # not a local unit
+    monkeypatch.setattr(IG, "comfy_unit", lambda h: "comfyui.service")
+    calls = []
+    monkeypatch.setattr(IG, "_systemctl", lambda *a, timeout=30: calls.append(a) or
+                        __import__("types").SimpleNamespace(returncode=0, stdout="", stderr=""))
+    fr = c.post(f"/api/images/{hid}/free", json={}).json()
+    assert fr["unit"] == "comfyui.service" and fr["busy"] == 0
+    fake.pending.append([1, "busy-job", {}, {}, []])
+    r = c.post(f"/api/images/{hid}/restart", json={})
+    assert r.status_code == 409 and "1 job" in r.json()["detail"] and not calls
+    r = c.post(f"/api/images/{hid}/restart", json={"force": True})
+    assert r.status_code == 200, r.text
+    assert calls == [("restart", "comfyui.service")] and r.json()["vram_used"] == 8 << 30
+
+
+def test_comfy_unit_matches_port(monkeypatch, tmp_path):
+    IG._UNIT_CACHE.clear()
+    monkeypatch.setattr(IG, "_is_local_address", lambda host: True)
+    ns = __import__("types").SimpleNamespace
+    def fake_ctl(*a, timeout=30):
+        if a[0] == "list-units":
+            return ns(returncode=0, stdout="other.service loaded active running x\ncomfyui.service loaded active running y\n", stderr="")
+        return ns(returncode=0, stdout={"other.service": "11", "comfyui.service": "22"}[a[1]] + "\n", stderr="")
+    monkeypatch.setattr(IG, "_systemctl", fake_ctl)
+    real = Path.read_bytes
+    cmd = {"/proc/11/cmdline": b"python\0/srv/other/main.py\0--port\08188\0",
+           "/proc/22/cmdline": b"python\0/srv/ComfyUI/main.py\0--listen\0--port\08189\0"}
+    monkeypatch.setattr(Path, "read_bytes", lambda self: cmd[str(self)] if str(self) in cmd else real(self))
+    assert IG.comfy_unit({"id": "a", "base_url": "http://127.0.0.1:8189", "kind": "comfyui"}) == "comfyui.service"
+    IG._UNIT_CACHE.clear()
+    assert IG.comfy_unit({"id": "b", "base_url": "http://127.0.0.1:8188", "kind": "comfyui"}) == "other.service"
+    IG._UNIT_CACHE.clear()
+    assert IG.comfy_unit({"id": "c", "base_url": "http://127.0.0.1:9999", "kind": "comfyui"}) is None

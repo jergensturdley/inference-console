@@ -4686,11 +4686,28 @@ $('#ig-cancel').addEventListener('click',async()=>{
   toast('Cancel sent for '+live.length+' job'+(live.length>1?'s':''),'info');
   poll('imgjobs',igPollJobs);
 });
+const IG_STUCK_VRAM=2*1073741824;      // still in use after /free: ComfyUI is holding it
+async function igRestartComfy(r){
+  const busy=r.busy?'<br><b>'+r.busy+' job(s) are queued or running and will be dropped.</b>':'';
+  if(!await confirmDlg('Restart ComfyUI',
+    'Unloading models left <b>'+igGiB(r.vram_used)+'</b> of VRAM in use. On this ROCm setup ComfyUI keeps that memory until its process exits.'
+    +'<br>Restart <code>'+esc(r.unit)+'</code> to release it? It is back in about 10 seconds; the next render reloads its model.'+busy,'Restart',true))return;
+  toast('Restarting '+r.unit+'…','info');
+  try{const x=await post(igU('/restart'),{force:!!r.busy});toast('ComfyUI restarted: '+igGiB(x.vram_used)+' in use'+(x.freed?', '+igGiB(x.freed)+' released':''),'ok',8000)}
+  catch(e){toast('Restart failed: '+e.message,'err',10000)}
+  setTimeout(igLoadHosts,1000);
+}
 $('#ig-free').addEventListener('click',async()=>{
-  const b=$('#ig-free');b.disabled=true;
-  try{await post(igU('/free'),{unload_models:true,free_memory:true});toast('Models unloaded','ok');setTimeout(igLoadHosts,1500)}
-  catch(e){toast('Free VRAM failed: '+e.message,'err')}
-  b.disabled=false;
+  const b=$('#ig-free');b.disabled=true;b.textContent='Freeing…';
+  try{
+    const r=await post(igU('/free'),{unload_models:true,free_memory:true});
+    if(r.vram_used==null)toast('Models unloaded','ok');
+    else if(r.vram_used>IG_STUCK_VRAM&&r.unit){toast('Unloaded, but '+igGiB(r.vram_used)+' is still held by ComfyUI','warn',8000);await igRestartComfy(r)}
+    else if(r.vram_used>IG_STUCK_VRAM)toast('Unloaded, but '+igGiB(r.vram_used)+' is still in use. ComfyUI only returns it when restarted; restart it on its machine.','warn',12000);
+    else toast('VRAM freed: '+igGiB(r.vram_used)+' in use'+(r.freed?' ('+igGiB(r.freed)+' released)':''),'ok');
+    setTimeout(igLoadHosts,1500);
+  }catch(e){toast('Free VRAM failed: '+e.message,'err')}
+  b.disabled=false;b.textContent='Free VRAM';
 });
 $('#ig-histref').addEventListener('click',async()=>{
   const b=$('#ig-histref');b.disabled=true;
