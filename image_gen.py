@@ -48,6 +48,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 
+import comfy_gpu
 import image_a1111
 import image_progress
 from fastapi.responses import Response
@@ -1719,6 +1720,15 @@ def comfy_unit(h: dict) -> str | None:
                 if any(a.endswith("main.py") for a in argv) and _port_of(argv) == want:
                     unit = name
                     break
+            if unit is None:      # stopped: find it by its unit file
+                for f in sorted(Path(os.path.expanduser("~/.config/systemd/user")).glob("*.service")):
+                    try:
+                        argv = comfy_gpu._exec_argv(f.read_text())
+                    except OSError:
+                        continue
+                    if any(a.endswith("main.py") for a in argv) and _port_of(argv) == want:
+                        unit = f.name
+                        break
     except (OSError, subprocess.SubprocessError):
         unit = None
     _UNIT_CACHE[h["id"]] = (time.time(), unit)
@@ -1798,6 +1808,74 @@ def api_restart(host_id: str, b: RestartBody):
     if before:
         out["freed"] = max(0, after["free"] - before["free"])
     return out
+
+
+# ---------------------------------------------------------------- which GPU ComfyUI runs on
+DGPU_MIN_FREE = 6 << 30          # below this a discrete card is effectively taken
+
+
+class GpuBody(BaseModel):
+    index: int
+    force: bool = False              # move even with jobs queued or the card nearly full
+
+
+def _gpu_unit(h: dict) -> str:
+    unit = comfy_unit(h)
+    if not unit:
+        raise HTTPException(409, f"{h['name']} is not a systemd user service on this machine, so the panel cannot move it")
+    return unit
+
+
+@router.get("/{host_id}/gpus")
+def api_gpus(host_id: str):
+    h = _host_or_404(host_id)
+    unit = _gpu_unit(h)
+    try:
+        pl = comfy_gpu.placement(unit)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    active = _systemctl("is-active", unit).stdout.strip()
+    return {**pl, "active": active, "gpus": comfy_gpu.gpus()}
+
+
+@router.post("/{host_id}/gpu")
+def api_gpu(host_id: str, b: GpuBody):
+    """Move ComfyUI to another GPU (drop-in), then (re)start it there."""
+    h = _host_or_404(host_id)
+    unit = _gpu_unit(h)
+    devs = comfy_gpu.gpus()
+    dev = next((g for g in devs if g["index"] == b.index), None)
+    if dev is None:
+        raise HTTPException(400, f"no GPU with index {b.index}")
+    pl = comfy_gpu.placement(unit)
+    active = _systemctl("is-active", unit).stdout.strip() == "active"
+    if active and not b.force:
+        busy = _busy(h)
+        if busy:
+            raise HTTPException(409, f"{h['name']} has {busy} job(s) queued or running; moving it would drop them")
+    if not dev["integrated"] and not b.force and dev.get("vram_total") and dev.get("vram_used") is not None:
+        # ComfyUI's own usage frees up when it leaves, so only count it if it isn't already there
+        free = dev["vram_total"] - dev["vram_used"]
+        if (pl["current"] != b.index or not active) and free < DGPU_MIN_FREE:
+            raise HTTPException(409, f"{dev['name']} only has {free / 2**30:.1f} GB free; something else (a chat model?) is "
+                                     f"using {dev['vram_used'] / 2**30:.1f} GB. Stop it first, or move anyway.")
+    try:
+        pl = comfy_gpu.move(unit, b.index, devs)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(409, str(e))
+    r = _systemctl("restart", unit, timeout=90)
+    if r.returncode != 0:
+        raise HTTPException(502, f"systemctl restart {unit}: {(r.stderr or r.stdout).strip()[:300]}")
+    _info_cache.pop(h["id"], None)
+    _UNIT_CACHE.pop(h["id"], None)
+    deadline = time.time() + 150
+    while time.time() < deadline:
+        time.sleep(1.0)
+        if _vram(h):
+            break
+    else:
+        raise HTTPException(504, f"{unit} restarted on {dev['name']} but ComfyUI did not answer within 2.5 minutes")
+    return {"ok": True, **pl, "gpu": dev["name"]}
 
 
 @router.post("/{host_id}/import")

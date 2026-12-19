@@ -4375,7 +4375,36 @@ function igRenderHost(){
     if(!a1&&h.previews&&!IG.progress)kv.push(['live progress','install the websockets package']);
   }else if(s.error)kv.push(['error',s.error]);
   $('#ig-info').innerHTML=kv.map(x=>'<span class="tag">'+esc(x[0])+' <b>'+esc(x[1]==null?'—':x[1])+'</b></span>').join('');
+  igLoadGpus();
 }
+// Which GPU a local ComfyUI unit runs on (Images header select). Hidden for remote/A1111 hosts.
+async function igLoadGpus(){
+  const sel=$('#ig-gpu'),h=igHost();
+  if(!h||igIsA1(h)||IG.gpuBusy){if(!IG.gpuBusy)sel.classList.add('hide');return}
+  let r;try{r=await api(igU('/gpus'))}catch(_){sel.classList.add('hide');return}
+  if(!r.gpus||r.gpus.length<2){sel.classList.add('hide');return}
+  IG.gpus=r;
+  sel.innerHTML=r.gpus.map(g=>'<option value="'+g.index+'">GPU: '+esc(g.name)+(g.memory_total?' · '+Math.round(g.memory_total/1073741824)+' GB':'')+'</option>').join('');
+  sel.value=String(r.current);sel.classList.remove('hide');
+}
+$('#ig-gpu').addEventListener('change',async e=>{
+  const sel=e.target,r=IG.gpus,idx=+sel.value,g=r&&r.gpus.find(x=>x.index===idx);
+  if(!r||!g||idx===r.current)return;
+  const from=(r.gpus.find(x=>x.index===r.current)||{}).name||'its current GPU';
+  const note=g.integrated?'<br>Integrated graphics share system RAM: renders take several times longer, but the discrete card stays free for a chat model.':'';
+  if(!await confirmDlg('Move ComfyUI','Restart <code>'+esc(r.unit)+'</code> on <b>'+esc(g.name)+'</b> instead of '+esc(from)+'? Loaded models are dropped; the next render reloads them.'+note,'Move')){sel.value=String(r.current);return}
+  const go=async force=>{
+    IG.gpuBusy=true;sel.disabled=true;toast('Moving ComfyUI to '+g.name+'…','info',8000);
+    try{const x=await post(igU('/gpu'),{index:idx,force});toast('ComfyUI is running on '+x.gpu,'ok')}
+    catch(err){
+      IG.gpuBusy=false;sel.disabled=false;
+      if(!force&&/409|free|job/.test(err.message)&&await confirmDlg('Move anyway?',esc(err.message),'Move anyway',true))return go(true);
+      toast('Move failed: '+err.message,'err',10000);sel.value=String(r.current);return;
+    }
+    IG.gpuBusy=false;sel.disabled=false;igLoadHosts();
+  };
+  go(false);
+});
 async function igOnTab(){
   await poll('imghosts',igLoadHosts);
   if(IG.host&&!IG.wfs)igLoadWorkflows();
