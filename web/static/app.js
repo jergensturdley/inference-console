@@ -282,14 +282,14 @@ function fitLive(need){
 const gbs=mb=>(mb/1024).toFixed(1)+' GB';
 function fitLiveText(l){
   if(!l)return '';
-  if(l.status==='now')return 'Fits now'+(l.replaces.length?' · replaces '+l.replaces.join(', '):'');
+  if(l.status==='now')return 'Fits now'+(l.replaces.length?' · replaces loaded':'');
   if(l.status==='evict')return 'Needs +'+gbs(l.short_mb)+' · releases '+l.release.map(x=>x.label).join(', ');
   return 'Too big · short '+gbs(l.short_mb);
 }
 function fitLiveHtml(l){
   if(!l)return '';
   const tone=l.status==='now'?'ok':l.status==='evict'?'warn':'err';
-  return '<span class="tag '+tone+' fit-livetag" title="'+esc('Needs '+gbs(l.need_mb)+' on '+l.gpu+'; '+gbs(l.avail_mb)+' available now'+(l.status==='evict'?'. Loading releases '+l.release.map(x=>x.label+' ('+gbs(x.mb)+')').join(', ')+' first.':l.status==='no'?'. Lower the context or offload experts in Tune & Launch.':''))+'">'+esc(fitLiveText(l))+'</span>';
+  return '<span class="tag '+tone+' fit-livetag" title="'+esc('Needs '+gbs(l.need_mb)+' on '+l.gpu+'; '+gbs(l.avail_mb)+' available now'+(l.replaces.length?' (replacing '+l.replaces.join(', ')+')':'')+(l.status==='evict'?'. Loading releases '+l.release.map(x=>x.label+' ('+gbs(x.mb)+')').join(', ')+' first.':l.status==='no'?'. Lower the context or offload experts in Tune & Launch.':''))+'">'+esc(fitLiveText(l))+'</span>';
 }
 function fitLiveRefresh(){$$('.fit-live[data-need]').forEach(el=>{const l=fitLive(+el.dataset.need);if(l)el.innerHTML=fitLiveHtml(l)})}
 function fitCellHtml(fit){
@@ -5616,8 +5616,8 @@ function enDraw(fetch){
 function enRowHtml(r,i){
   return '<div class="erow'+(r.on?' on':'')+'" role="row" data-eni="'+i+'"><span class="ndot'+(r.tone&&r.tone!=='off'?' '+r.tone:'')+'" aria-hidden="true"></span>'
       +'<span class="en-name" role="cell"><b>'+esc(r.name)+'</b> <span class="mt">'+esc(r.kind==='panel'?'panel':r.kind)+'</span>'+(r.note?'<br><span class="hint">'+esc(r.note)+'</span>':'')+'</span>'
-      +'<span class="en-model'+(r.model?'':' empty')+'" role="cell" title="'+esc(r.model)+'">'+(r.model?esc(r.model):'<span class="hint">—</span>')+'</span>'
-      +'<span class="num'+(r.ep?'':' empty')+'" role="cell">'+(r.ep?esc(r.ep):'<span class="hint">—</span>')+'</span>'
+      +'<span class="en-model'+(r.model?'':' nil')+'" role="cell" title="'+esc(r.model)+'">'+(r.model?esc(r.model):'<span class="hint">—</span>')+'</span>'
+      +'<span class="num'+(r.ep?'':' nil')+'" role="cell">'+(r.ep?esc(r.ep):'<span class="hint">—</span>')+'</span>'
       +'<span role="cell"><span class="tag '+(EN_TONE[r.tone]||'')+'">'+esc(r.state||'—')+'</span></span>'
       +'<span class="acts" role="cell">'
       +(r.unit?(r.on?'<button class="btn xs" data-enact="stop">Stop</button>':'<button class="btn xs" data-enact="start">Start</button>')

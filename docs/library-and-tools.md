@@ -6,16 +6,22 @@
   imatrix, mmproj
 - Multi-shard packs group into one collapsible entry (sizes summed; deleting a
   pack removes all shards)
-- VRAM/RAM fit meter on every card before you launch
+- One table row per model: name and details, quant, size, VRAM with a live
+  fit verdict ([swap-to-fit](gpu-and-modes.md#swap-to-fit)), last benchmark
+  speed, Load and Tune; preset, path, last-good and delete sit in the row's ⋯
+  menu
 - Pinning and recents
-- Hugging Face downloads: resumable `.part` transfers, pause/resume, disk
+- Hugging Face downloads (**Models › Downloads**): resumable `.part` transfers, pause/resume, disk
   space guard
 
 ## Day to day
 
-- **Workbench UI**: left-rail workbench with a top command bar and command
-  palette (**⌘K / Ctrl+K**), tabbed engine views with per-tab state. Keys
-  **1-9** open tabs in sidebar order, **0** opens Settings
+- **Workbench UI**: a seven-entry rail (Chat, Images, Engines, Models, Proxy,
+  Optimizer, Vitals, plus Settings); engine pages and Downloads sit in a
+  sub-tab strip under their entry. The top bar holds the active server, GPU
+  temperature and thermal guard, the work mode (**M**) and VRAM (**V**) pills,
+  and the command palette (**⌘K / Ctrl+K**). Keys **1-7** open rail entries in
+  order, **0** opens Settings
 - **Telemetry**: live tok/s (generation & prefill), KV-cache fill, active
   parallel slots, idle auto-unload watchdog
 - **Benchmarks**: one-click `standard` / `code` / `short` suites with saved

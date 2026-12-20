@@ -1,6 +1,9 @@
 # Engines
 
-Each engine gets its own tab with status, launch controls, presets, and logs.
+**Engines › Overview** lists every engine on the machine in one table (see
+[GPU memory and work modes](gpu-and-modes.md#engines-overview)). Each engine
+also has its own page under **Engines** with status, launch controls, presets,
+and logs.
 Every stopped tab has a one-click way to start: Strata starts its last-used
 preset, Avalon and Maya start the selected profile or config, and the
 llama.cpp tab links into the model library. Whichever engine is serving
@@ -72,7 +75,7 @@ eval and the proxy route by model name. Settings under `router`: `enabled`,
 
 ## Remote engines
 
-The Remote tab (`remote_engines.py`) watches `llama-server` instances on other
+**Engines › Remote** (`remote_engines.py`) watches `llama-server` instances on other
 hosts (health, props, slots, metrics), with optional SSH unit control. Healthy
 hosts become chat targets, benchmark targets and proxy backends. Hosts live
 under `remote_engines.hosts` in `config.json` (base URL, API key, priority,

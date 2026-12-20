@@ -8,16 +8,21 @@
 them run, chat with them, and generate images, from a browser on any device on
 your network.
 
-![llama.cpp server tab with a running model, its launch command and live telemetry](docs/img/server.png)
+![llama.cpp page with a running model, its launch command and live telemetry](docs/img/server.png)
 
 ## What it does
 
+- **Keeps the GPU in a known state.** A top-bar VRAM stack shows who holds
+  memory and releases what the panel manages in one click. Work modes switch
+  sets of services (chat model, ComfyUI on a given GPU, coding model) in one
+  step, waiting for queued renders and rolling back on failure.
 - **Runs your engines.** llama.cpp, Strata, Avalon and Project Maya, each with
   presets, logs and live tok/s, KV and slot telemetry. Servers started outside
   the panel (a systemd unit, another build) are detected and their launch
   config is read back into a profile.
-- **Fits models to your hardware.** A GGUF library with a VRAM/RAM fit meter on
-  every model, measured VRAM budgets, Hugging Face downloads ranked by fit, and
+- **Fits models to your hardware.** A GGUF library with a live fit verdict on
+  every model (fits now, fits after releasing ComfyUI, too big), measured VRAM
+  budgets, Hugging Face downloads ranked by fit, and
   an optimization agent that tunes launch flags for speed, context or low VRAM.
 - **One endpoint for every client.** A stable OpenAI and Anthropic compatible
   proxy at `:8800/v1` that follows whichever engine is up, with a request
@@ -29,9 +34,11 @@ your network.
 - **Covers the rest.** Chat, benchmarks, a private coding eval on your own
   repos, coding-agent config registration, thermal guard and notifications.
 
-| Model library | Prompt bank |
+| Model library | VRAM stack |
 | --- | --- |
-| ![Model library with fit meters](docs/img/models.png) | ![Images tab prompt bank](docs/img/prompt-bank.png) |
+| ![Model library with live fit verdicts](docs/img/models.png) | ![VRAM stack popover](docs/img/vram.png) |
+| **Engines and work modes** | **Prompt bank** |
+| ![Engines overview](docs/img/engines.png) | ![Images tab prompt bank](docs/img/prompt-bank.png) |
 
 ## Quick start
 
@@ -52,6 +59,7 @@ install the systemd user unit in `deploy/`.
 | | |
 | --- | --- |
 | [Getting started](docs/getting-started.md) | install, sign-in, network access, files |
+| [GPU memory and work modes](docs/gpu-and-modes.md) | VRAM stack, work modes, swap-to-fit, engines overview |
 | [Engines](docs/engines.md) | llama.cpp, Strata, Avalon, Maya, outside servers, router mode, remote hosts |
 | [Proxy and requests](docs/proxy.md) | the `/v1` endpoint, queueing, request inspector |
 | [Image generation](docs/images.md) | ComfyUI, A1111/Forge, reference images, prompt bank |

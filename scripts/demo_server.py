@@ -146,6 +146,54 @@ import image_gen as IG  # noqa: E402
 from test_feat_images import FakeComfy  # noqa: E402
 IG._transport = httpx.MockTransport(FakeComfy())
 
+# VRAM stack, work modes and the engines table: a made-up single-GPU box
+import modes as WMODES  # noqa: E402
+import vram_stack as VS  # noqa: E402
+
+
+def fake_stack(*a, **k):
+    segs = [{"id": "llama", "kind": "engine", "label": "llama.cpp", "detail": "Qwen3-30B-A3B-Instruct-2507-Q4_K_M",
+             "evict": "llama", "pids": [48213], "used_mb": 19180},
+            {"id": "comfy:studio", "kind": "comfy", "label": "ComfyUI", "detail": "studio-pc", "evict": "comfy:studio",
+             "pids": [51022], "used_mb": 640},
+            {"id": "proc:Xorg", "kind": "other", "label": "Xorg", "detail": "", "evict": None, "pids": [1201], "used_mb": 310},
+            {"id": "proc:firefox", "kind": "other", "label": "firefox", "detail": "", "evict": None, "pids": [8812], "used_mb": 190}]
+    used = sum(s["used_mb"] for s in segs)
+    return {"gpus": [{"id": "0000:03:00.0", "name": "Radeon RX 7900 XTX", "vendor": "amd", "total_mb": 24560,
+                      "used_mb": used, "free_mb": 24560 - used, "segments": segs, "reclaimable_mb": 19820}],
+            "ts": time.time(), "reserve_mb": 512}
+
+
+VS.stack = fake_stack
+VS.build = fake_stack
+_SVCS = [
+    {"id": "unit:comfyui.service", "unit": "comfyui.service", "label": "comfyui", "description": "ComfyUI (ROCm)",
+     "kind": "comfy", "port": 8188, "cpu": False, "active": True, "state": "active", "gpu": 0},
+    {"id": "unit:llama-coder.service", "unit": "llama-coder.service", "label": "llama-coder",
+     "description": "Qwen2.5-Coder-14B for coding agents", "kind": "llama", "port": 8090, "cpu": False,
+     "active": False, "state": "inactive"},
+    {"id": "unit:llama-vision-cpu.service", "unit": "llama-vision-cpu.service", "label": "llama-vision-cpu",
+     "description": "Qwen2.5-VL-3B captioner (CPU)", "kind": "llama", "port": 8891, "cpu": True,
+     "active": True, "state": "active"},
+    {"id": "panel:llama", "label": "llama.cpp (panel)", "kind": "panel", "engine": "llama", "active": True,
+     "unit_of": None, "detail": "Qwen3-30B-A3B-Instruct-2507-Q4_K_M"},
+    {"id": "panel:avalon", "label": "Avalon (panel)", "kind": "panel", "engine": "avalon", "active": False, "unit_of": None, "detail": ""},
+]
+WMODES.services = lambda *a, **k: [dict(s) for s in _SVCS]
+WMODES.gpu_choices = lambda: [{"index": 0, "name": "Radeon RX 7900 XTX", "integrated": False},
+                              {"index": 1, "name": "Radeon 780M (integrated)", "integrated": True}]
+WMODES.UNIT_DIR = HOME
+panel.CFG["work_modes"] = [
+    {"id": "chat0001", "name": "Chat", "services": {"unit:llama-coder.service": {"state": "off"},
+                                                    "unit:comfyui.service": {"state": "on", "gpu": 0}}},
+    {"id": "code0001", "name": "Coding", "services": {"panel:llama": {"state": "off"}, "unit:llama-coder.service": {"state": "on"},
+                                                      "unit:comfyui.service": {"state": "on", "gpu": 1}}},
+    {"id": "imgs0001", "name": "Image gen", "services": {"panel:llama": {"state": "off"}, "unit:llama-coder.service": {"state": "off"},
+                                                          "unit:comfyui.service": {"state": "on", "gpu": 0}}},
+    {"id": "idle0001", "name": "GPU free", "services": {"panel:llama": {"state": "off"}, "unit:llama-coder.service": {"state": "off"},
+                                                         "unit:comfyui.service": {"state": "off"}}},
+]
+
 panel._sessions[opt.token] = time.time() + 7 * 86400
 
 

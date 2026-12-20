@@ -1,7 +1,7 @@
 """Regenerate docs/img/*.png from the mock demo panel.
 
     python scripts/demo_server.py &          # mock data, nothing from this machine
-    python scripts/docs_screenshots.py [server|models|bank ...]
+    python scripts/docs_screenshots.py [server|models|vram|engines|proxy|bank ...]
 
 Needs playwright; set CHROME to a Chrome/Chromium binary if playwright's own isn't installed.
 """
@@ -29,8 +29,27 @@ with sync_playwright() as p:
         pg.screenshot(path=OUT + "server.png")
     if not only or "models" in only:
         pg.evaluate("setTab('models')")
-        pg.wait_for_timeout(4000)
+        pg.wait_for_timeout(5000)
         pg.screenshot(path=OUT + "models.png")
+    if not only or "vram" in only:
+        pg.evaluate("setTab('models')")
+        pg.wait_for_timeout(2500)
+        pg.keyboard.press("v")
+        pg.wait_for_timeout(1500)
+        pg.screenshot(path=OUT + "vram.png")
+        pg.keyboard.press("Escape")
+    if not only or "engines" in only:
+        pg.evaluate("setTab('engines')")
+        pg.wait_for_timeout(3500)
+        pg.screenshot(path=OUT + "engines.png")
+        pg.keyboard.press("m")
+        pg.wait_for_timeout(1500)
+        pg.screenshot(path=OUT + "modes.png", clip={"x": 560, "y": 0, "width": 880, "height": 520})
+        pg.keyboard.press("Escape")
+    if not only or "proxy" in only:
+        pg.evaluate("setTab('requests')")
+        pg.wait_for_timeout(3000)
+        pg.screenshot(path=OUT + "proxy.png")
     if not only or "bank" in only:
         pg.evaluate("""async()=>{
           let hs=(await api('/api/images')).hosts;
