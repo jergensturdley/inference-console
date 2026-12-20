@@ -228,7 +228,7 @@ def env(monkeypatch, tmp_path):
         panel._sessions.pop(TOK, None)
 
 
-def _add(c, url=BASE, name="omarchy"):
+def _add(c, url=BASE, name="gpu-box"):
     r = c.post("/api/images", json={"name": name, "base_url": url})
     assert r.status_code == 200, r.text
     return r.json()["id"]

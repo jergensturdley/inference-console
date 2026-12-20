@@ -100,7 +100,7 @@ def test_gpu_routes(monkeypatch, tmp_path):
     devs = [dict(DEVS[0], vram_total=20 << 30, vram_used=18 << 30, memory_total=20 << 30),
             dict(DEVS[1], vram_total=1 << 30, vram_used=0, memory_total=31 << 30)]
     monkeypatch.setattr(CG, "gpus", lambda kfd=None: devs)
-    h = {"id": "h1", "name": "omarchy", "base_url": "http://127.0.0.1:8188", "kind": "comfyui"}
+    h = {"id": "h1", "name": "gpu-box", "base_url": "http://127.0.0.1:8188", "kind": "comfyui"}
     monkeypatch.setattr(IG, "_host_or_404", lambda hid: h)
     monkeypatch.setattr(IG, "comfy_unit", lambda host: "comfyui.service")
     monkeypatch.setattr(IG, "_busy", lambda host: 0)

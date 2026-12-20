@@ -1,5 +1,9 @@
 # Inference Console
 
+[![Release](https://img.shields.io/github/v/release/jergensturdley/inference-console)](https://github.com/jergensturdley/inference-console/releases/latest)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 **A local AI workbench in one web app.** Launch and tune local models, watch
 them run, chat with them, and generate images, from a browser on any device on
 your network.
@@ -31,6 +35,9 @@ your network.
 
 ## Quick start
 
+Download the [latest release](https://github.com/jergensturdley/inference-console/releases/latest)
+or clone the repo, then:
+
 ```bash
 python3 -m venv venv
 venv/bin/pip install -r requirements.txt
@@ -59,3 +66,7 @@ python3 -m pytest tests/
 ```
 
 Host probes are stubbed, so the suite runs on any machine, GPU or not.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
