@@ -292,6 +292,13 @@ ENGINE_GUIDES: dict[str, dict[str, str]] = {
             "Maya speed tuning: keep drafting on (`--drafting auto`), set `reasoning_effort` to `low` "
             "for snappy responses, and keep `ctx` moderate (32k-65k) so more routed experts stay resident in GPU VRAM."
         ),
+        "ablation": (
+            "Maya refusal ablation is NOT drafting. A config with a refusal-direction file loads it with "
+            "`--ablate FILE --ablate-default off`; the per-config default for requests that leave `ablate` out is "
+            "`ablate.default` in the JSON (the Maya page's Ablation switch, applied live without a restart). Each API "
+            "request can send `ablate: true|false`. Context is `--max-context N` in `args` plus top-level `ctx`; "
+            "Maya has no -ngl or --n-cpu-moe (it places experts itself; `--reserve-gb` leaves VRAM free)."
+        ),
         "oom": (
             "Maya OOM recovery: `--drafting off` reclaims draft buffer VRAM, reduce `--ctx` / context length, "
             "and verify no other engine (llama.cpp / Avalon / Strata) is holding GPU VRAM. Never bind port 8080."
@@ -1819,7 +1826,7 @@ class OptimizerAgent:
             "config": cfg,
             "moe": moe_info,
             "notes": notes,
-            "docs_consulted": self.docs.lookup("maya", "moe")["guides"],
+            "docs_consulted": self.docs.lookup("maya", "")["guides"],      # every Maya guide: they are short
         }
 
     def _patch_maya_json_config(self, cfg: dict[str, Any]) -> str:
@@ -1865,16 +1872,21 @@ class OptimizerAgent:
             # Also update --ctx / -c / --context in args if present
             replaced = False
             for i, a in enumerate(args):
-                if str(a) in ("--ctx", "-c", "--context") and i + 1 < len(args):
+                if str(a) in ("--max-context", "--ctx", "-c", "--context") and i + 1 < len(args):
                     args[i + 1] = str(ctx_val)
                     replaced = True
                     break
             if not replaced and any(str(a).startswith("--ctx=") for a in args):
                 args = [f"--ctx={ctx_val}" if str(a).startswith("--ctx=") else a for a in args]
+            elif not replaced and any(str(a).startswith("--max-context=") for a in args):
+                args = [f"--max-context={ctx_val}" if str(a).startswith("--max-context=") else a for a in args]
         if isinstance(updated.get("args"), list) or args:
             updated["args"] = args
         if cfg.get("reasoning_effort"):
             updated["reasoning_effort"] = str(cfg["reasoning_effort"])
+        if isinstance(cfg.get("ablate"), bool):
+            from inference_console.engines.maya import _maya_set_ablate_default
+            updated = _maya_set_ablate_default(updated, cfg["ablate"])
 
         tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
         tmp.write_text(json.dumps(updated, indent=2), encoding="utf-8")
@@ -3200,14 +3212,18 @@ class OptimizerAgent:
             "You are the Inference Console Optimization Agent. Give concise, grounded advice for local LLM "
             "engines (llama.cpp, Avalon, Strata). Never claim an MoE model won't run just because total "
             "weights exceed VRAM — explain attention/KV on GPU vs routed experts in RAM. Only cite flags "
-            "present in the provided docs/config."
+            "present in the provided docs/config, and only for the engine in the plan: llama.cpp flags such as "
+            "-ngl or --n-cpu-moe do not exist in Maya, Avalon or Strata. In Maya, refusal ablation is a separate "
+            "feature from speculative drafting (see the docs)."
         )
         ctx_blob = json.dumps(
             {
                 "engine": rec.get("engine"),
                 "goal": rec.get("goal"),
                 "config": rec.get("config"),
-                "moe": rec.get("moe"),
+                # Maya's moe numbers are a generic estimate in llama.cpp terms (expert layers, --n-cpu-moe), which
+                # led the commentary to recommend llama.cpp flags for Maya; Maya places experts itself.
+                "moe": None if rec.get("engine") == "maya" else rec.get("moe"),
                 "fit": rec.get("fit"),
                 "docs": rec.get("docs_consulted"),
                 "hardware": vit,
@@ -3216,8 +3232,9 @@ class OptimizerAgent:
         )
         return self._llm_complete(
             sys_p,
-            f"User goal: {user_prompt}\n\nComputed plan:\n{ctx_blob}\n\nSummarize trade-offs and any tweaks in <=6 bullet points.",
-            max_tokens=1536,
+            f"User goal: {user_prompt}\n\nComputed plan:\n{ctx_blob}\n\nSummarize trade-offs and any tweaks in at most "
+            "5 short bullet points (two lines each at most).",
+            max_tokens=2560,
         )
 
     def _llm_diagnose_log(
@@ -3888,7 +3905,7 @@ class OptimizerAgent:
         # B. "yes" / "do it" / "fix it" carries out what the previous turn proposed (apply, stop).
         #    A yes that also changes something ("yes, but 16k context") is a new request instead.
         pending = next((a for a in (ctx.get("last_actions") or [])
-                        if a.get("type") in ("apply", "stop_engine", "stop_all")), None)
+                        if a.get("type") in ("apply", "stop_engine", "stop_all", "maya_ablate")), None)
         if pending and _AFFIRM_RE.search(low) and not low.endswith("?") \
                 and self._explicit_ctx(msg) is None and not re.search(r"\b(but|instead|except)\b", low):
             try:
@@ -4097,6 +4114,97 @@ class OptimizerAgent:
         self._remember_proposal("relaunch_ctx", "llama", path, actions, reply)
         return {"reply": reply, "actions": actions}
 
+    def _maya_intent(self, msg: str) -> dict[str, Any] | None:
+        """A direct Maya settings request: ablation on/off and/or a context change ("more context", "64k")."""
+        low = msg.lower()
+        ab = None
+        if re.search(r"ablat|refusal|uncensor", low):
+            off = re.search(r"\b(off|disable|disabled|turn off|switch off|remove|without|no)\b[^.]{0,25}(ablat|refusal|uncensor)"
+                            r"|(ablat\w*|refusal\w*|uncensor\w*)[^.]{0,20}\b(off|disabled?)\b", low)
+            ab = not off
+        ctx = self._explicit_ctx(msg)
+        more = ctx is None and bool(re.search(
+            r"\b(more|bigger|larger|longer|increase|double|raise|extend)\b[^.]{0,20}\b(context|ctx)\b"
+            r"|\b(context|ctx)\b[^.]{0,15}\b(up|bigger|larger|longer)\b", low))
+        less = ctx is None and not more and bool(re.search(
+            r"\b(less|smaller|shorter|reduce|lower|decrease|halve|shrink)\b[^.]{0,20}\b(context|ctx)\b", low))
+        if ab is None and ctx is None and not more and not less:
+            return None
+        return {"ablate": ab, "ctx": ctx, "more": more, "less": less}
+
+    def _propose_maya_change(self, intent: dict[str, Any], model: str = "") -> dict[str, Any]:
+        """Turn a Maya settings request into a concrete proposal. Ablation alone applies live without a restart;
+        a context change rewrites the config and restarts Maya. Nothing runs until the user confirms."""
+        mgr = self.host.maya_mgr
+        if not mgr:
+            return {"reply": "Project Maya is not set up on this machine.", "actions": []}
+        st = mgr.status(refresh=True) or {}
+        configs = [c for c in (mgr.discover_configs() or []) if c.get("available", True)]
+        if not configs:
+            return {"reply": "I found no Maya configs with a built engine.", "actions": []}
+        pick = None
+        if st.get("running"):
+            pick = next((c for c in configs if c["id"] == st.get("config_id") or c["path"] == st.get("config_path")), None)
+        if pick is None and model:
+            ml = model.lower()
+            pick = next((c for c in configs if ml in (c["id"] + " " + c["model_name"]).lower()), None)
+        pick = pick or configs[0]
+        running = bool(st.get("running") and (st.get("config_id") == pick["id"] or st.get("config_path") == pick["path"]))
+        name = f"`{pick['model_name']}` ({pick['id']})"
+        lines, notes = [], []
+        cfg: dict[str, Any] = {"config_id": pick["id"]}
+
+        cur_ctx = int(pick.get("ctx") or 0)
+        new_ctx = intent.get("ctx")
+        if intent.get("more"):
+            new_ctx = min(262144, max(8192, cur_ctx * 2))
+        elif intent.get("less"):
+            new_ctx = max(4096, cur_ctx // 2)
+        if new_ctx and new_ctx != cur_ctx:
+            cfg["ctx"] = int(new_ctx)
+            lines.append(f"- Context: {cur_ctx:,} → **{int(new_ctx):,}** tokens. This rewrites `--max-context` and "
+                         + ("restarts Maya, which takes a few minutes for a model this size." if running
+                            else "applies when Maya starts."))
+            if new_ctx > cur_ctx:
+                notes.append("A longer context needs more KV cache in VRAM, so fewer hot experts stay on the GPU and "
+                             "decoding can get slower. Maya sizes this itself (`--kv auto`); if it fails to start, "
+                             "go back to the old value.")
+        elif new_ctx:
+            lines.append(f"- Context is already {cur_ctx:,} tokens.")
+
+        abl = pick.get("ablate") or {}
+        want = intent.get("ablate")
+        cur_ab = bool((st.get("ablate") or {}).get("default")) if running and st.get("ablate") else bool(abl.get("default"))
+        ab_change = False
+        if want is not None:
+            if want and not abl.get("available"):
+                lines.append("- Refusal ablation: this config has no refusal-direction file, so it cannot be turned on.")
+            elif want == cur_ab:
+                lines.append(f"- Refusal ablation is already **{'on' if want else 'off'}**.")
+            else:
+                ab_change = True
+                lines.append(f"- Refusal ablation: {'off → **on**' if want else 'on → **off**'} as the default for "
+                             "requests (each request can still send `ablate: true|false`)"
+                             + (". Applies right away, no restart." if running and "ctx" not in cfg else "."))
+        acts: list[dict[str, Any]] = []
+        if "ctx" in cfg:
+            if ab_change:
+                cfg["ablate"] = bool(want)
+            label = "Apply & restart Maya" if running else "Save & start Maya"
+            acts.append({"label": label, "type": "apply", "engine": "maya", "goal": "balanced", "config": cfg})
+            if ab_change and running:
+                acts.append({"label": f"Only ablation {'on' if want else 'off'} (no restart)", "type": "maya_ablate",
+                             "config": pick["id"], "on": bool(want)})
+        elif ab_change:
+            acts.append({"label": f"Turn ablation {'on' if want else 'off'}", "type": "maya_ablate",
+                         "config": pick["id"], "on": bool(want)})
+        reply = f"**Maya · {name}**" + (" (running)" if running else "") + "\n" + "\n".join(lines)
+        if notes:
+            reply += "\n\n" + " ".join(notes)
+        reply += ("\n\nNothing has changed yet: reply **yes** or use the button." if acts else "")
+        self._remember_proposal("maya_change", "maya", pick["id"], acts, reply)
+        return {"reply": reply, "actions": acts}
+
     def _propose_stop(self, engine: str | None) -> dict[str, Any]:
         """Stopping drops a loaded model, so free-text stop requests are confirmed first."""
         running = [e for e in self._active_engines_summary() if e.get("running")]
@@ -4134,10 +4242,15 @@ class OptimizerAgent:
                                         goal=act.get("goal") or "balanced")
             cfg = act.get("config") or {}
             what = f" `{Path(str(cfg['model'])).stem}`" if cfg.get("model") else ""
-            reply = (f"Applied & launched **{act['engine']}**{what} with {self._cfg_summary(cfg)}. "
+            summary = self._cfg_summary(cfg) + (f", ablation {'on' if cfg['ablate'] else 'off'}" if isinstance(cfg.get("ablate"), bool) else "")
+            reply = (f"Applied & launched **{act['engine']}**{what} with {summary}. "
                      f"Safety checkpoint `{applied.get('checkpoint_id', '')}` holds the previous settings.")
             acts = [{"label": f"Restore checkpoint ({applied.get('checkpoint_id', '')})", "type": "restore_checkpoint",
                      "checkpoint_id": applied.get("checkpoint_id", "")}] if applied.get("checkpoint_id") else []
+        elif typ == "maya_ablate":
+            out = self.host.maya_mgr.set_ablate(act["config"], bool(act.get("on")))
+            reply = f"Refusal ablation is **{'on' if act.get('on') else 'off'}** for `{act['config']}` ({out.get('note')})."
+            acts = []
         elif typ == "stop_engine":
             res = self.execute_action("stop_engine", {"engine": act["engine"]}, engine=act["engine"])
             reply, acts = res["reply"], res["actions"]
@@ -4183,6 +4296,9 @@ class OptimizerAgent:
             if eng_kw in low:
                 engine = eng_id
                 break
+        else:
+            if re.search(r"ablat|refusal direction", low):      # only Maya has refusal ablation
+                engine = "maya"
 
         # 0. Contextual follow-ups to the previous action menu item or chat turn
         followup = self._try_contextual_followup(msg, engine, model)
@@ -4221,6 +4337,13 @@ class OptimizerAgent:
                 and re.search(r"\b(restart|relaunch|reload|reboot|start|launch|run|switch|change|set|use)\b", low):
             res = self._propose_relaunch_ctx(model, req_ctx)
             return _done(res["reply"], res["actions"])
+
+        # 0c'. Maya settings in plain words ("give maya more context and turn on ablation")
+        if engine == "maya":
+            mi = self._maya_intent(msg)
+            if mi is not None and not low.endswith("?"):
+                res = self._propose_maya_change(mi, model)
+                return _done(res["reply"], res["actions"])
 
         llm_failed_note = ""
         # 0d. With an LLM available, a plain question goes to it instead of being hijacked by a

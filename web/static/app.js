@@ -3443,6 +3443,9 @@ function appendAgentBubble(role,text,actions){
           }else if(a.type==='heal'){
             const r=await post('/api/agent/heal',{engine:a.engine||currentAgentEngine()});
             toast(r.healed?'Engine healed & relaunched':(r.detail||'No fix applied'),r.healed?'ok':'warn');pollStatus(true);
+          }else if(a.type==='maya_ablate'){
+            const r=await post('/api/maya/ablate',{config:a.config,on:!!a.on});
+            toast('Ablation '+(a.on?'on':'off')+' · '+r.note,'ok',r.live?4000:8000);if(typeof loadMaya==='function')loadMaya();
           }else if(a.type==='open_tab'){
             setTab(a.tab||'agent');
           }else if(a.type==='open_template'){
