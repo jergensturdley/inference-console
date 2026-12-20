@@ -77,6 +77,7 @@
   <span class="hgap"></span>
   <div class="tele-strip">
     <button type="button" class="pill" id="hdrstatus" title="Active inference server (click to inspect)"><span class="dot"></span><span id="hdrtext">checking…</span></button>
+    <button type="button" class="pill vram-pill hide" id="hdrvram" title="GPU memory: who holds it, and release it (V)" aria-haspopup="dialog" aria-controls="vrampop" aria-expanded="false"><span class="vram-mini" id="hdrvrambar" aria-hidden="true"></span><span id="hdrvramtxt"></span></button>
     <span class="tag acc hide" id="hdrtps" title="Live generation throughput"></span>
     <span class="tag mut hide" id="hdrkv" title="KV cache fill"></span>
     <span class="tag mut hide" id="hdridle" title="Idle auto-unload timer"></span>
@@ -97,6 +98,10 @@
   <button class="icon" id="theme" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
   <button class="icon" id="logout" title="Sign out" aria-label="Sign out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M15 12H4m0 0l3.5-3.5M4 12l3.5 3.5"/><path d="M9 4h7a2 2 0 012 2v12a2 2 0 01-2 2H9"/></svg></button>
 </header>
+
+<div id="vrampop" popover class="vram-pop" role="dialog" aria-label="GPU memory">
+  <div id="vrampop-body"><p class="hint">Reading GPU memory…</p></div>
+</div>
 
 <main id="main">
 <!-- ==================== MODELS ==================== -->

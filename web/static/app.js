@@ -5252,3 +5252,94 @@ function pbRecord(body,negative){
   pbApi('/recent','POST',{body,negative:negative||'',workflow:$('#ig-wf').value||'',host:IG.host||''})
     .then(()=>{PB.recent=[{body,negative,workflow:$('#ig-wf').value,ts:Date.now()}].concat(PB.recent.filter(r=>r.body!==body||(r.negative||'')!==(negative||''))).slice(0,100)}).catch(()=>{});
 }
+
+// ---------------------------------------------------------------- VRAM stack (top bar)
+// Who holds each GPU's memory, and one-click release of what the panel manages.
+const VS={data:null,busy:false};
+const vsGB=mb=>(mb/1024).toFixed(mb>=10240?0:1)+' GB';
+const VS_KIND={engine:'var(--primary)',comfy:'var(--tertiary, #b87ad9)',other:'var(--outline)',unattributed:'var(--outline-variant)'};
+function vsSegColor(s,i){return s.kind==='engine'||s.kind==='comfy'?VS_KIND[s.kind]:(i%2?'var(--outline)':'color-mix(in oklab, var(--outline) 70%, var(--surface))')}
+function vsBar(g,cls){
+  const t=g.total_mb||1;
+  return '<div class="'+cls+'" role="img" aria-label="'+esc(g.name+': '+vsGB(g.used_mb)+' of '+vsGB(g.total_mb)+' used')+'">'
+    +g.segments.map((s,i)=>'<span style="width:'+(100*s.used_mb/t).toFixed(2)+'%;background:'+vsSegColor(s,i)+'" title="'+esc(s.label+': '+vsGB(s.used_mb))+'"></span>').join('')+'</div>';
+}
+function vsMain(d){return (d&&d.gpus||[])[0]||null}
+function vsDrawPill(){
+  const g=vsMain(VS.data),p=$('#hdrvram');
+  if(!g){p.classList.add('hide');return}
+  p.classList.remove('hide');
+  const pct=g.used_mb/g.total_mb;
+  p.classList.toggle('warn',pct>=0.9);
+  $('#hdrvrambar').innerHTML=vsBar(g,'vram-mini-bar');
+  $('#hdrvramtxt').innerHTML=(g.used_mb/1024).toFixed(1)+'<span class="vram-tot"> / '+Math.round(g.total_mb/1024)+'</span> GB';
+  p.title=g.name+': '+vsGB(g.used_mb)+' used, '+vsGB(g.free_mb)+' free'+(g.reclaimable_mb?', '+vsGB(g.reclaimable_mb)+' the panel can release':'')+' (V)';
+}
+function vsDrawPop(){
+  const b=$('#vrampop-body'),d=VS.data;
+  if(!d||!d.gpus.length){b.innerHTML='<p class="hint">No GPU memory readings on this machine.</p>';return}
+  b.innerHTML=d.gpus.map(g=>'<section class="vram-gpu" data-gpu="'+esc(g.id)+'"><div class="vram-hd"><b>'+esc(g.name)+'</b><span class="hint">'+vsGB(g.used_mb)+' of '+vsGB(g.total_mb)+' · '+vsGB(g.free_mb)+' free</span></div>'
+    +vsBar(g,'vram-bar')
+    +'<ul class="vram-list">'+g.segments.map((s,i)=>'<li><span class="vram-sw" style="background:'+vsSegColor(s,i)+'"></span>'
+      +'<span class="vram-lab"'+(s.kind==='other'&&s.detail?' title="'+esc(s.detail+' · pid '+s.pids.join(', '))+'"':'')+'><b>'+esc(s.label)+'</b>'+(s.detail&&s.kind!=='other'?' <span class="hint">'+esc(s.detail)+'</span>':'')
+      +(s.cached_mb?'<br><span class="hint">'+vsGB(s.cached_mb)+' of it is memory ROCm keeps until the process exits</span>':'')+'</span>'
+      +'<span class="vram-gb">'+vsGB(s.used_mb)+'</span>'
+      +(s.evict?'<button type="button" class="btn xs" data-vsevict="'+esc(s.evict)+'" data-vslabel="'+esc(s.label)+'" data-vskind="'+esc(s.kind)+'" title="Stop it and release its memory">Release</button>':'<span class="vram-na" title="Not managed by the panel">—</span>')
+      +'</li>').join('')
+    +'<li class="vram-free"><span class="vram-sw"></span><span class="vram-lab">Free</span><span class="vram-gb">'+vsGB(g.free_mb)+'</span><span></span></li></ul>'
+    +(new Set(g.segments.filter(s=>s.evict).map(s=>s.evict)).size>1?'<div class="vram-ft"><button type="button" class="btn sm" data-vsreclaim="'+esc(g.id)+'">Release all the panel manages ('+vsGB(g.reclaimable_mb)+')</button></div>':'')
+    +'</section>').join('');
+}
+async function vsLoad(refresh){
+  try{VS.data=await api('/api/vram'+(refresh?'?refresh=1':''))}catch(_){return}
+  vsDrawPill();if($('#vrampop').matches(':popover-open'))vsDrawPop();
+}
+function vsPlace(){
+  const r=$('#hdrvram').getBoundingClientRect(),p=$('#vrampop');
+  p.style.top=Math.round(r.bottom+6)+'px';
+  p.style.left=Math.round(Math.max(8,Math.min(window.innerWidth-p.offsetWidth-8,r.left)))+'px';
+}
+function vsToggle(){
+  const p=$('#vrampop');
+  if(p.matches(':popover-open')){p.hidePopover();return}
+  vsDrawPop();p.showPopover();vsPlace();vsLoad(true);
+}
+$('#hdrvram').addEventListener('click',vsToggle);
+$('#vrampop').addEventListener('toggle',e=>$('#hdrvram').setAttribute('aria-expanded',String(e.newState==='open')));
+function vsWhat(kind,label){
+  return kind==='comfy'?'Restart <b>ComfyUI</b> to release its memory? Queued renders are kept: if any are queued it restarts once they finish. The next render reloads its model.'
+    :'Stop <b>'+esc(label)+'</b>? Anything using it (chat, the proxy, coding agents) loses it until you start it again.';
+}
+$('#vrampop').addEventListener('click',async e=>{
+  const ev=e.target.closest('[data-vsevict]'),rc=e.target.closest('[data-vsreclaim]');
+  if(!ev&&!rc||VS.busy)return;
+  const p=$('#vrampop');
+  if(ev){
+    p.hidePopover();
+    if(!await confirmDlg('Release GPU memory',vsWhat(ev.dataset.vskind,ev.dataset.vslabel),ev.dataset.vskind==='comfy'?'Restart ComfyUI':'Stop',ev.dataset.vskind!=='comfy'))return;
+    VS.busy=true;toast('Releasing '+ev.dataset.vslabel+'…','info');
+    try{const x=await post('/api/vram/evict',{target:ev.dataset.vsevict});
+      toast(x.scheduled?x.note:ev.dataset.vslabel+' stopped'+(x.freed_mb?': '+vsGB(x.freed_mb)+' released':''),'ok',8000)}
+    catch(err){toast('Could not release '+ev.dataset.vslabel+': '+err.message,'err',10000)}
+  }else{
+    const g=(VS.data.gpus||[]).find(x=>x.id===rc.dataset.vsreclaim);if(!g)return;
+    const names=[...new Set(g.segments.filter(s=>s.evict).map(s=>s.label))];
+    p.hidePopover();
+    if(!await confirmDlg('Release all managed GPU memory','Stop or restart <b>'+names.map(esc).join(', ')+'</b> on '+esc(g.name)+'? Queued image renders are kept: ComfyUI waits for its queue to finish.','Release all',true))return;
+    VS.busy=true;toast('Releasing '+names.join(', ')+'…','info');
+    try{const x=await post('/api/vram/reclaim',{gpu:g.id});
+      const later=x.results.filter(r=>r.scheduled),bad=x.results.filter(r=>r.error);
+      toast((x.freed_mb?vsGB(x.freed_mb)+' released':'Released')+(later.length?'; '+later.map(r=>r.note).join('; '):'')+(bad.length?'; failed: '+bad.map(r=>r.target+' ('+r.error+')').join(', '):''),bad.length?'warn':'ok',10000)}
+    catch(err){toast('Release failed: '+err.message,'err',10000)}
+  }
+  VS.busy=false;vsLoad(true);pollStatus&&pollStatus(true);
+});
+document.addEventListener('keydown',e=>{
+  if(e.key!=='v'&&e.key!=='V'||e.metaKey||e.ctrlKey||e.altKey)return;
+  const t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable))return;
+  if($$('dialog[open]').length||$('#hdrvram').classList.contains('hide'))return;
+  e.preventDefault();vsToggle();
+});
+window.addEventListener('resize',()=>{if($('#vrampop').matches(':popover-open'))vsPlace()});
+setInterval(()=>{if(!document.hidden)poll('vram',()=>vsLoad(false))},4000);
+vsLoad(false);
