@@ -234,7 +234,7 @@ function setTab(t){
   if(t==='avalon'){loadAvalon(true);loadAvalonAccess();}
   if(t==='maya'){loadMaya();refreshMayaLog();}
   if(t==='agent'){loadAgentAll();}
-  if(t==='settings'){loadSettings();loadSetup();}
+  if(t==='settings'){loadSettings();loadSetup();tkLoad();}
   if(t==='vitals')refreshVitals();
   if(t==='images')igOnTab();
 }
@@ -5680,3 +5680,31 @@ function rqAgentCards(s){
 }
 $('#rq-agents').addEventListener('click',e=>{const b=e.target.closest('[data-rqcopy]');if(b)copy($('#rq-agents')._cmds[+b.dataset.rqcopy],'Command')});
 $('#rq-syncagents').addEventListener('click',()=>{setTab('agent');setTimeout(()=>{const h=[...$$('#t-agent h2')].find(x=>/Coding-Agent Sync/.test(x.textContent));if(h)h.scrollIntoView({block:'start',behavior:'smooth'})},120)});
+
+// ---------------------------------------------------------------- ops tokens for the `ic` CLI
+async function tkLoad(){
+  let d;try{d=await api('/api/tokens')}catch(e){$('#tk-list').innerHTML='<p class="hint">Could not load tokens: '+esc(e.message)+'</p>';return}
+  const ago=t=>{if(!t)return 'never';const s=Math.max(1,Math.round(Date.now()/1000-t));return s>=172800?Math.round(s/86400)+' days ago':fmtUp(s)+' ago'};
+  $('#tk-list').innerHTML=d.tokens.length?'<div class="etbl">'+d.tokens.map(t=>'<div class="erow tkrow"><span class="ndot'+(t.last_used&&Date.now()/1000-t.last_used<86400*7?' ok':'')+'"></span>'
+    +'<span class="en-name"><b>'+esc(t.name)+'</b></span><span class="hint">made '+ago(t.created)+'</span><span class="hint">used '+ago(t.last_used)+'</span>'
+    +'<span class="acts"><button class="btn xs danger" data-tkdel="'+esc(t.id)+'" data-tkname="'+esc(t.name)+'">Revoke</button></span></div>').join('')+'</div>'
+    :'<p class="hint">No tokens yet.</p>';
+}
+$('#tk-name').addEventListener('keydown',e=>{if(e.key==='Enter')$('#tk-new').click()});
+$('#tk-new').addEventListener('click',async()=>{
+  const name=$('#tk-name').value.trim();
+  if(!name){$('#tk-name').focus();return toast('Name the token after the machine or script that will use it','warn')}
+  try{const r=await post('/api/tokens',{name});
+    const url=location.origin;
+    const box=$('#tk-show');box.classList.remove('hide');
+    box.innerHTML='<b>'+esc(r.name)+'</b>: copy this now, it is not shown again.<br><code>ic setup '+esc(url)+' '+esc(r.token)+'</code> <button class="btn xs" id="tk-copy">Copy</button>';
+    $('#tk-copy').onclick=()=>copy('ic setup '+url+' '+r.token,'Setup command');
+    $('#tk-name').value='';tkLoad()}
+  catch(e){toast('Could not make a token: '+e.message,'err')}
+});
+$('#tk-list').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-tkdel]');if(!b)return;
+  if(!await confirmDlg('Revoke token','Revoke <b>'+esc(b.dataset.tkname)+'</b>? <code>ic</code> on that machine stops working until you give it a new token.','Revoke',true))return;
+  try{await api('/api/tokens/'+encodeURIComponent(b.dataset.tkdel),{method:'DELETE'});toast('Revoked','ok');$('#tk-show').classList.add('hide');tkLoad()}
+  catch(err){toast('Revoke failed: '+err.message,'err')}
+});

@@ -35,6 +35,7 @@ notify.py                         Telegram / ntfy / webhook notifications
 vram_budget.py                    measured per-process VRAM budget
 vram_stack.py                     who holds each GPU's memory, release, swap-to-fit verdict
 modes.py                          work modes: inference unit discovery, planned transitions
+scripts/ic                        command-line client (ops token, standard library only)
 gguf_tensors.py                   GGUF tensor table and MoE weight split
 pam_check.py                      macOS PAM password check
 deploy/inference-console.service  systemd user unit

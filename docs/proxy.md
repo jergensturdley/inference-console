@@ -10,6 +10,8 @@ tab shows the queue and an inspector with TTFT, prefill/decode tok/s, cached
 tokens and draft acceptance per request; bodies are captured only when
 `capture_bodies` is on, and only in memory.
 
+![Proxy page with client setups](img/proxy.png)
+
 **Connect a client** on the Proxy page has copyable setups for Claude Code,
 Codex, Aider and any OpenAI-compatible client, filled in with this proxy's URLs.
 **Write agent configs…** opens the coding-agent registry, which writes them

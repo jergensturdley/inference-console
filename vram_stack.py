@@ -109,6 +109,14 @@ def _gpu_name(pci: str) -> str:
     if pci in _names:
         return _names[pci]
     name = ""
+    try:                                   # comfy_gpu resolves the exact SKU (lspci lists the family)
+        import comfy_gpu
+        name = next((g["name"] for g in comfy_gpu.gpus() if g.get("pci") == pci), "")
+    except Exception:
+        name = ""
+    if name:
+        _names[pci] = name
+        return name
     try:
         out = subprocess.run(["lspci", "-s", pci], capture_output=True, text=True, timeout=2).stdout
         # "03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31
@@ -161,7 +169,7 @@ def amd_proc_vram(proc: Path = PROC, kfd: Path = KFD_PROC, nodes: Path = KFD_NOD
     """({pci: {pid: mb}}, {(pci, pid) with KFD compute contexts}). Per process the larger of
     fdinfo (summed over distinct DRM clients) and KFD, since each misses some allocations."""
     fd: dict[str, dict[int, int]] = {}
-    for d in proc.iterdir():
+    for d in (proc.iterdir() if proc.is_dir() else ()):        # no /proc on macOS
         if not d.name.isdigit():
             continue
         pid = int(d.name)

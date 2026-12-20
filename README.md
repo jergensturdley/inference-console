@@ -15,7 +15,8 @@ your network.
 - **Keeps the GPU in a known state.** A top-bar VRAM stack shows who holds
   memory and releases what the panel manages in one click. Work modes switch
   sets of services (chat model, ComfyUI on a given GPU, coding model) in one
-  step, waiting for queued renders and rolling back on failure.
+  step, waiting for queued renders and rolling back on failure. The same from
+  a terminal: `ic mode coding`, `ic free comfyui`, `ic load qwen3`.
 - **Runs your engines.** llama.cpp, Strata, Avalon and Project Maya, each with
   presets, logs and live tok/s, KV and slot telemetry. Servers started outside
   the panel (a systemd unit, another build) are detected and their launch
@@ -59,7 +60,7 @@ install the systemd user unit in `deploy/`.
 | | |
 | --- | --- |
 | [Getting started](docs/getting-started.md) | install, sign-in, network access, files |
-| [GPU memory and work modes](docs/gpu-and-modes.md) | VRAM stack, work modes, swap-to-fit, engines overview |
+| [GPU memory and work modes](docs/gpu-and-modes.md) | VRAM stack, work modes, swap-to-fit, engines overview, the `ic` CLI |
 | [Engines](docs/engines.md) | llama.cpp, Strata, Avalon, Maya, outside servers, router mode, remote hosts |
 | [Proxy and requests](docs/proxy.md) | the `/v1` endpoint, queueing, request inspector |
 | [Image generation](docs/images.md) | ComfyUI, A1111/Forge, reference images, prompt bank |

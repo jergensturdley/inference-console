@@ -983,6 +983,12 @@
 <!-- ==================== SETTINGS ==================== -->
 <section id="t-settings" class="hide">
   <div class="card" style="margin-bottom:16px">
+    <div class="hd"><h2>Command line (<code>ic</code>)</h2><div class="meta"><input type="text" id="tk-name" maxlength="40" placeholder="token name, e.g. laptop" style="width:13rem" aria-label="New token name"><button class="btn xs" id="tk-new">New token</button></div></div>
+    <p class="hint" style="margin:0 0 10px">The <code>ic</code> command switches work modes, releases VRAM and loads or stops models from a terminal, using a token made here. A token opens only those endpoints: never settings, files or chats. Copy <code>scripts/ic</code> anywhere on your PATH; it needs only Python 3.</p>
+    <div id="tk-list"></div>
+    <div class="cmdbox hide" id="tk-show" style="margin-top:10px"></div>
+  </div>
+  <div class="card" style="margin-bottom:16px">
     <div class="hd"><h2>Engine setup</h2><span class="tag mut" id="setupjobchip">idle</span></div>
     <p class="hint" style="margin:0 0 12px">One-click installs pull official upstream artifacts (llama.cpp GitHub releases, the official Strata installer). Avalon builds from your local source tree. Each action asks for confirmation and streams its log below.</p>
     <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">

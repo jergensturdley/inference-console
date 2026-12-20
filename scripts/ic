@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""ic: Inference Console from a terminal. Switch work modes, release VRAM, load and stop models.
+
+    ic setup URL TOKEN        save the panel address and a token (Settings > Command line)
+    ic                        status: server, mode, GPU memory, temperature
+    ic modes                  list work modes; * marks the active one
+    ic mode NAME [--plan]     switch (name or prefix); waits and prints each step; --plan only shows them
+    ic restore | ic cancel    undo a failed switch | stop a switch after its current step
+    ic vram                   who holds each GPU's memory
+    ic free [WHAT|all]        release a holder (llama, comfyui, ...) or everything the panel manages
+    ic models [FILTER]        models with their fit right now
+    ic load MODEL             load a model, releasing what is in the way first (asks; -y skips)
+    ic stop                   stop the panel's llama.cpp server
+    ic unit start|stop UNIT   start or stop one inference systemd unit
+
+Options: --json (raw API output), -y/--yes (no prompts), --no-wait.
+Env: IC_URL and IC_TOKEN override the saved setup. Python 3.8+, no packages needed.
+"""
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "inference-console", "ic.json")
+TTY = sys.stdout.isatty()
+
+
+def c(code, s):
+    return f"\033[{code}m{s}\033[0m" if TTY and not os.environ.get("NO_COLOR") else s
+
+
+ok, warn, err, dim, bold = (lambda s: c("32", s)), (lambda s: c("33", s)), (lambda s: c("31", s)), \
+    (lambda s: c("2", s)), (lambda s: c("1", s))
+
+
+class Fail(Exception):
+    pass
+
+
+def conf():
+    d = {}
+    try:
+        with open(CONF) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        pass
+    url, tok = os.environ.get("IC_URL") or d.get("url"), os.environ.get("IC_TOKEN") or d.get("token")
+    if not url or not tok:
+        raise Fail("not set up: make a token in the panel (Settings > Command line), then run\n"
+                   "  ic setup http://HOST:8817 ic_...")
+    return url.rstrip("/"), tok
+
+
+def call(method, path, body=None, cfg=None, timeout=30):
+    url, tok = cfg or conf()
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url + path, data=data, method=method,
+                                 headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
+            return json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read()).get("detail")
+        except (ValueError, AttributeError):
+            detail = None
+        if e.code == 401:
+            raise Fail("the panel refused the token (revoked?); make a new one in Settings > Command line")
+        raise Fail(f"{detail or e.reason} (HTTP {e.code})")
+    except urllib.error.URLError as e:
+        raise Fail(f"cannot reach {url}: {e.reason}")
+
+
+def gb(mb):
+    return f"{(mb or 0) / 1024:.1f} GB"
+
+
+def ask(q, yes):
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise Fail(q + " (not a terminal: pass -y to confirm)")
+    return input(q + " [y/N] ").strip().lower() in ("y", "yes")
+
+
+def pick(items, want, key, what):
+    """One item by exact name, else a unique case-insensitive prefix, else a unique substring."""
+    w = want.lower()
+    for test in (lambda n: n == w, lambda n: n.startswith(w), lambda n: w in n):
+        hit = [i for i in items if test(key(i).lower())]
+        if len(hit) == 1:
+            return hit[0]
+        if len(hit) > 1:
+            raise Fail(f"'{want}' matches several {what}: " + ", ".join(key(i) for i in hit[:8]))
+    raise Fail(f"no {what} matches '{want}'")
+
+
+# ---------------------------------------------------------------- commands
+def cmd_setup(args, o):
+    if len(args) != 2:
+        raise Fail("usage: ic setup URL TOKEN")
+    url, tok = args[0].rstrip("/"), args[1]
+    d = call("GET", "/api/modes", cfg=(url, tok))
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"url": url, "token": tok}, f)
+    print(ok("✓") + f" connected to {url} ({len(d.get('modes') or [])} work modes). Saved to {CONF}")
+
+
+def _status(o):
+    srv = call("GET", "/api/server/status")
+    md = call("GET", "/api/modes")
+    vr = call("GET", "/api/vram")
+    try:
+        vit = call("GET", "/api/vitals")
+    except Fail:
+        vit = {}
+    return srv, md, vr, vit
+
+
+def cmd_status(args, o):
+    srv, md, vr, vit = _status(o)
+    if o["json"]:
+        return print(json.dumps({"server": srv, "modes": md, "vram": vr}, indent=1))
+    if srv.get("running"):
+        st = ok("ready") if srv.get("ready") else warn("loading")
+        print(f"{bold('server')}  {srv.get('alias') or srv.get('model')}  :{srv.get('port')}  {st}")
+    else:
+        print(f"{bold('server')}  {dim('no llama.cpp model loaded')}")
+    cur = next((m["name"] for m in md.get("modes") or [] if m["id"] == md.get("current")), None)
+    j = md.get("job")
+    line = cur or (dim("custom") if md.get("modes") else dim("no modes yet"))
+    if j and j.get("running"):
+        line = warn("switching to " + j["name"])
+    elif j and j.get("ok") is False and j.get("can_restore"):
+        line += "  " + err(f"last switch to {j['name']} failed (ic restore)")
+    print(f"{bold('mode')}    {line}")
+    g = (vit or {}).get("gpu") or {}
+    for gpu in vr.get("gpus") or []:
+        hold = ", ".join(f"{s['label']} {gb(s['used_mb'])}" for s in gpu["segments"] if s.get("evict"))
+        t = f"  {g['temp']}°C" if g.get("temp") is not None and gpu is vr["gpus"][0] else ""
+        print(f"{bold('gpu')}     {gpu['name']}  {gb(gpu['used_mb'])} / {gb(gpu['total_mb'])}{t}"
+              + (f"  {dim('(' + hold + ')')}" if hold else ""))
+
+
+def cmd_modes(args, o):
+    md = call("GET", "/api/modes")
+    if o["json"]:
+        return print(json.dumps(md, indent=1))
+    if not md.get("modes"):
+        return print("No work modes yet. Create them in the panel: the mode pill in the top bar (M).")
+    labels = {s["id"]: s["label"] for s in md.get("services") or []}
+    for m in md["modes"]:
+        on = [labels.get(k, k.split(":", 1)[1]) for k, v in m["services"].items() if v["state"] == "on"]
+        off = [labels.get(k, k.split(":", 1)[1]) for k, v in m["services"].items() if v["state"] == "off"]
+        mark = ok("*") if m["id"] == md.get("current") else " "
+        desc = "; ".join(x for x in ("runs " + ", ".join(on) if on else "", "stops " + ", ".join(off) if off else "") if x)
+        print(f"{mark} {bold(m['name']):<20} {dim(desc)}")
+
+
+ICON = {"done": ok("✓"), "failed": err("✕"), "running": warn("…"), "skipped": dim("–"), "cancelled": dim("–"),
+        "pending": dim("·")}
+
+
+def follow(o):
+    """Print each step as it changes until the switch ends; exit status follows the result."""
+    seen = {}
+    while True:
+        j = call("GET", "/api/modes").get("job") or {}
+        for i, s in enumerate(j.get("steps") or []):
+            sig = (s["status"], s.get("note") if s["status"] == "running" else "")
+            if seen.get(i) != sig and s["status"] != "pending":
+                seen[i] = sig
+                tail = f"  {dim(s['note'])}" if s.get("note") else (f"  {dim(str(round(s['secs'])) + 's')}" if s.get("secs") else "")
+                print(f"  {ICON.get(s['status'], '?')} {s['text']}{tail}", flush=True)
+        if not j.get("running"):
+            if j.get("ok"):
+                print(ok("✓") + f" {j['name']} ready")
+                return 0
+            print(err("✕") + f" switching to {j.get('name')} failed: {j.get('error')}")
+            if j.get("can_restore"):
+                print("  undo with: ic restore")
+            return 1
+        time.sleep(1.5)
+
+
+def cmd_mode(args, o):
+    if not args:
+        return cmd_modes(args, o)
+    md = call("GET", "/api/modes")
+    m = pick(md.get("modes") or [], " ".join(args), lambda m: m["name"], "work mode")
+    pl = call("GET", f"/api/modes/{m['id']}/plan")
+    if pl.get("thermal"):
+        raise Fail("thermal lockout: " + pl["thermal"])
+    if not pl["steps"]:
+        return print(ok("✓") + f" {m['name']} is already active")
+    if o["plan"]:
+        print(bold(f"Switching to {m['name']} would:"))
+        for s in pl["steps"]:
+            print("  · " + s["text"])
+        if pl.get("comfy_busy"):
+            print(dim(f"  (ComfyUI has {pl['comfy_busy']} job(s) queued; the switch would wait for them)"))
+        return 0
+    print(bold(f"Switching to {m['name']}:"))
+    if pl.get("comfy_busy"):
+        print(dim(f"  ComfyUI has {pl['comfy_busy']} job(s) queued; the switch waits for them"))
+    call("POST", f"/api/modes/{m['id']}/apply", {})
+    if o["nowait"]:
+        for s in pl["steps"]:
+            print("  · " + s["text"])
+        return print(dim("running in the background; check with: ic"))
+    return follow(o)
+
+
+def cmd_restore(args, o):
+    call("POST", "/api/modes/restore", {})
+    print(bold("Restoring the state before the last switch:"))
+    return 0 if o["nowait"] else follow(o)
+
+
+def cmd_cancel(args, o):
+    call("POST", "/api/modes/cancel", {})
+    print("The switch stops after its current step.")
+
+
+def cmd_vram(args, o):
+    vr = call("GET", "/api/vram", timeout=15)
+    if o["json"]:
+        return print(json.dumps(vr, indent=1))
+    for g in vr.get("gpus") or []:
+        print(f"{bold(g['name'])}  {gb(g['used_mb'])} of {gb(g['total_mb'])}, {gb(g['free_mb'])} free")
+        for s in g["segments"]:
+            tag = ok("releasable") if s.get("evict") else dim("other")
+            cache = dim(f" ({gb(s['cached_mb'])} ROCm cache)") if s.get("cached_mb") else ""
+            print(f"  {s['label']:<18} {gb(s['used_mb']):>8}  {tag}  {dim(s.get('detail') or '')}{cache}")
+
+
+def _holders(vr):
+    out = {}
+    for g in vr.get("gpus") or []:
+        for s in g["segments"]:
+            if s.get("evict"):
+                out.setdefault(s["evict"], dict(s, gpu=g["name"]))
+    return list(out.values())
+
+
+def cmd_free(args, o):
+    vr = call("GET", "/api/vram")
+    hs = _holders(vr)
+    if not args:
+        if not hs:
+            return print("Nothing the panel manages is holding GPU memory.")
+        for h in hs:
+            print(f"  {h['label']:<12} {gb(h['used_mb']):>8}  {dim(h.get('detail') or '')}   ic free {h['label'].split('.')[0].lower()}")
+        return print(dim("  ic free all   releases everything above"))
+    if args[0] == "all":
+        if not hs:
+            return print("Nothing to release.")
+        if not ask("Release " + ", ".join(h["label"] for h in hs) + "?", o["yes"]):
+            return 1
+        r = call("POST", "/api/vram/reclaim", {}, timeout=180)
+        for x in r["results"]:
+            print(f"  {warn('later') if x.get('scheduled') else err('✕') if x.get('error') else ok('✓')} {x['target']}"
+                  + (f": {x.get('note') or x.get('error')}" if x.get("note") or x.get("error") else ""))
+        return print(f"{gb(r.get('freed_mb'))} released")
+    h = pick(hs, " ".join(args), lambda h: h["label"] + " " + h["evict"], "memory holder")
+    if not ask(f"Release {h['label']} ({gb(h['used_mb'])})?", o["yes"]):
+        return 1
+    r = call("POST", "/api/vram/evict", {"target": h["evict"]}, timeout=180)
+    print(warn("later: ") + r["note"] if r.get("scheduled") else ok("✓") + f" {h['label']} released ({gb(r.get('freed_mb'))})")
+
+
+def _verdict(f):
+    live = (f or {}).get("live")
+    if not live:
+        return dim(((f or {}).get("label") or "?").lower())
+    if live["status"] == "now":
+        return ok("fits now")
+    if live["status"] == "evict":
+        return warn("needs +" + gb(live["short_mb"]) + ", releases " + ", ".join(x["label"] for x in live["release"]))
+    return err("too big (short " + gb(live["short_mb"]) + ")")
+
+
+def cmd_models(args, o):
+    d = call("GET", "/api/models", timeout=60)
+    ms = d.get("models") or []
+    if args:
+        w = " ".join(args).lower()
+        ms = [m for m in ms if w in m["name"].lower()]
+    if o["json"]:
+        return print(json.dumps(ms, indent=1))
+    srv = call("GET", "/api/server/status")
+    for m in ms:
+        f = m.get("fit") or {}
+        cur = ok("●") if srv.get("running") and srv.get("model") == m["path"] else " "
+        print(f"{cur} {m['name'][:52]:<52} {m['quant']:<8} {gb(f.get('vram_used_mb')):>8}  {_verdict(f)}")
+
+
+def cmd_load(args, o):
+    if not args:
+        raise Fail("usage: ic load MODEL")
+    d = call("GET", "/api/models", timeout=60)
+    m = pick(d.get("models") or [], " ".join(args), lambda m: m["name"], "model")
+    f = m.get("fit") or {}
+    need = f.get("vram_used_mb") or 0
+    if need and not str(f.get("preset_resolved") or "").startswith("igpu"):
+        live = call("GET", f"/api/vram/fit?need_mb={round(need)}").get("fit")
+        if live and live["status"] == "evict":
+            names = ", ".join(f"{x['label']} ({gb(x['mb'])})" for x in live["release"])
+            if not ask(f"{m['name']} needs {gb(need)}; {gb(live['avail_mb'])} is free. Release {names} first?", o["yes"]):
+                return 1
+            for x in live["release"]:
+                r = call("POST", "/api/vram/evict", {"target": x["target"]}, timeout=180)
+                if r.get("scheduled"):
+                    print(warn("later: ") + r["note"] + ". Run ic load again once it has restarted.")
+                    return 2
+                print(ok("✓") + f" released {x['label']}")
+            time.sleep(1.5)
+        elif live and live["status"] == "no":
+            if not ask(f"{m['name']} needs {gb(need)} but at most {gb(live['max_mb'])} can be freed. Load anyway?", o["yes"]):
+                return 1
+    body = dict(m.get("saved_profile") or {}, model=m["path"])
+    body.setdefault("preset", "auto")
+    srv = call("GET", "/api/server/status")
+    if srv.get("running") and srv.get("model") not in (None, m["path"]):
+        print(dim(f"replacing {srv.get('alias') or srv.get('model')}"))
+    call("POST", "/api/server/start", body, timeout=120)
+    print(f"loading {m['name']}…", flush=True)
+    if o["nowait"]:
+        return 0
+    t0 = time.time()
+    while time.time() - t0 < 600:
+        st = call("GET", "/api/server/status")
+        if st.get("running") and st.get("ready") and st.get("model") == m["path"]:
+            return print(ok("✓") + f" ready on :{st.get('port')} after {round(time.time() - t0)}s")
+        if not st.get("running") and time.time() - t0 > 5:
+            ex = st.get("last_exit") or {}
+            raise Fail("the server exited while loading" + (": " + " ".join(ex.get("tail") or [])[-300:] if ex else ""))
+        time.sleep(2)
+    raise Fail("still loading after 10 minutes; check the panel")
+
+
+def cmd_stop(args, o):
+    srv = call("GET", "/api/server/status")
+    if not srv.get("running"):
+        return print("No llama.cpp model is loaded.")
+    if not ask(f"Stop {srv.get('alias') or srv.get('model')}?", o["yes"]):
+        return 1
+    call("POST", "/api/server/stop", {}, timeout=60)
+    print(ok("✓") + " stopped")
+
+
+def cmd_unit(args, o):
+    if len(args) != 2 or args[0] not in ("start", "stop"):
+        raise Fail("usage: ic unit start|stop UNIT")
+    svcs = [s for s in call("GET", "/api/modes").get("services") or [] if s.get("unit")]
+    s = pick(svcs, args[1], lambda s: s["unit"], "inference unit")
+    r = call("POST", "/api/modes/unit", {"unit": s["unit"], "action": args[0]}, timeout=120)
+    print(ok("✓") + f" {s['unit']} {'started' if args[0] == 'start' else 'stopped'}" if r.get("ok") else json.dumps(r))
+
+
+CMDS = {"setup": cmd_setup, "status": cmd_status, "modes": cmd_modes, "mode": cmd_mode, "restore": cmd_restore,
+        "cancel": cmd_cancel, "vram": cmd_vram, "free": cmd_free, "models": cmd_models, "load": cmd_load,
+        "stop": cmd_stop, "unit": cmd_unit}
+
+
+def main(argv):
+    o = {"json": False, "yes": False, "nowait": False, "plan": False}
+    args = []
+    for a in argv:
+        if a == "--json":
+            o["json"] = True
+        elif a in ("-y", "--yes"):
+            o["yes"] = True
+        elif a == "--no-wait":
+            o["nowait"] = True
+        elif a in ("--plan", "-n", "--dry-run"):
+            o["plan"] = True
+        elif a in ("-h", "--help", "help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            args.append(a)
+    name = args.pop(0) if args else "status"
+    fn = CMDS.get(name)
+    if fn is None:
+        print(err(f"unknown command '{name}'") + "\n\n" + __doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        return fn(args, o) or 0
+    except Fail as e:
+        print(err("✕ ") + str(e), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

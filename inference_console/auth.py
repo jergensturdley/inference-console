@@ -190,7 +190,109 @@ def _csrf_ok(request: Request) -> bool:
     default = {"http": ":80", "https": ":443"}[o.scheme]
     return netloc == host or netloc + default == host or netloc == host + default
 
+# ---------------------------------------------------------------- ops tokens (the `ic` CLI)
+# A bearer token opens only the endpoints a terminal needs to switch modes, release VRAM and
+# load or stop a model: never settings, files, chats or anything that writes config. Tokens
+# are stored as SHA-256 hashes (0600 file); the raw value is shown once, at creation.
+import hashlib, re as _re  # noqa: E401,E402
+
+TOKENS_PATH = APP_DIR / "api_tokens.json"
+TOKEN_PREFIX = "ic_"
+_tok_lock = threading.Lock()
+OPS_ROUTES = [(m, _re.compile(p)) for m, p in (
+    ("GET", r"/api/vram"), ("GET", r"/api/vram/fit"), ("GET", r"/api/modes"),
+    ("GET", r"/api/modes/[a-z0-9]{1,16}/plan"), ("GET", r"/api/server/status"), ("GET", r"/api/models"),
+    ("GET", r"/api/vitals"), ("GET", r"/api/agent/thermal"),
+    ("POST", r"/api/vram/evict"), ("POST", r"/api/vram/reclaim"),
+    ("POST", r"/api/modes/[a-z0-9]{1,16}/apply"), ("POST", r"/api/modes/(restore|cancel|unit)"),
+    ("POST", r"/api/server/start"), ("POST", r"/api/server/stop"),
+)]
+
+
+def _tok_hash(raw: str) -> str:
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _ops_tokens() -> list:
+    raw = _read_json(TOKENS_PATH, [])
+    return [t for t in raw if isinstance(t, dict) and t.get("hash")] if isinstance(raw, list) else []
+
+
+def _ops_tokens_save(lst: list):
+    _atomic_write(TOKENS_PATH, json.dumps(lst, indent=1), mode=0o600)
+
+
+def ops_allowed(method: str, path: str) -> bool:
+    return any(m == method and p.fullmatch(path) for m, p in OPS_ROUTES)
+
+
+def _bearer_ok(request: Request) -> bool | None:
+    """True: a valid token on an allowed route. False: a token, refused. None: no token."""
+    h = request.headers.get("authorization") or ""
+    if not h.lower().startswith("bearer "):
+        return None
+    raw = h[7:].strip()
+    if not raw.startswith(TOKEN_PREFIX):
+        return False
+    digest = _tok_hash(raw)
+    with _tok_lock:
+        lst = _ops_tokens()
+        hit = next((t for t in lst if secrets.compare_digest(t["hash"], digest)), None)
+        if hit is None:
+            return False
+        if time.time() - hit.get("last_used", 0) > 60:      # coarse, to keep writes rare
+            hit["last_used"] = time.time()
+            try:
+                _ops_tokens_save(lst)
+            except OSError:
+                pass
+    return ops_allowed(request.method, request.url.path)
+
+
+class TokenBody(BaseModel):
+    name: str
+
+
+@router.get("/api/tokens")
+def api_tokens_list():
+    return {"tokens": [{k: t.get(k) for k in ("id", "name", "created", "last_used")} for t in _ops_tokens()],
+            "routes": [f"{m} {p.pattern}" for m, p in OPS_ROUTES]}
+
+
+@router.post("/api/tokens")
+def api_tokens_create(b: TokenBody):
+    name = b.name.strip()[:40]
+    if not name or any(ord(c) < 32 for c in name):
+        raise HTTPException(400, "give the token a name, like the machine it is for")
+    raw = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    with _tok_lock:
+        lst = _ops_tokens()
+        if len(lst) >= 20:
+            raise HTTPException(409, "20 tokens at most; revoke one first")
+        tid = secrets.token_hex(4)
+        lst.append({"id": tid, "name": name, "hash": _tok_hash(raw), "created": time.time(), "last_used": 0})
+        _ops_tokens_save(lst)
+    return {"id": tid, "name": name, "token": raw}
+
+
+@router.delete("/api/tokens/{tid}")
+def api_tokens_revoke(tid: str):
+    with _tok_lock:
+        lst = _ops_tokens()
+        keep = [t for t in lst if t.get("id") != tid]
+        if len(keep) == len(lst):
+            raise HTTPException(404, "unknown token")
+        _ops_tokens_save(keep)
+    return {"ok": True}
+
+
 async def _auth_gate(request: Request, call_next):
+    bearer = _bearer_ok(request)
+    if bearer is True:
+        # not ambient like a cookie, so no CSRF check; the route allowlist is the scope
+        return await call_next(request)
+    if bearer is False:
+        return JSONResponse({"detail": "token not valid for this endpoint"}, status_code=403)
     if not _csrf_ok(request):
         return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
     tok = request.cookies.get(SESSION_COOKIE)

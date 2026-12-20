@@ -1402,3 +1402,5 @@ video.ig-thumb.hide { display: none; }
 .tele-strip > .mode-pill { max-inline-size: 12rem; }
 @media (max-width: 1600px) { #hdrkv { display: none !important; } }
 @media (max-width: 1360px) { #hdrtps { display: none !important; } }
+.tkrow { grid-template-columns: 0.75rem minmax(8rem, 1fr) 9rem 9rem auto; }
+@media (max-width: 1024px) { .tkrow { grid-template-columns: 0.75rem minmax(0, 1fr) auto; } .tkrow > .hint { display: none; } }
