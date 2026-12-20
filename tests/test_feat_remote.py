@@ -498,9 +498,10 @@ def test_ui_remote_tab_and_shortcuts():
     html, js = panel.HTML, _main_script()
     assert '<section id="t-remote" class="hide">' in html and '<button data-t="remote">' in html
     tabs = re.search(r"const TABS=\[(.*?)\];", js).group(1).replace("'", "").split(",")
-    rail = re.findall(r'<button data-t="([a-z]+)"', html)
-    assert tabs == rail, "TABS must follow rail order"
-    assert tabs[-1] == "settings" and "remote" in tabs
+    nav = re.search(r'<nav class="nav" id="nav".*?</nav>', html, re.S).group(0)
+    rail = re.findall(r'<button data-t="([a-z]+)"', nav)
+    assert tabs[:len(rail)] == rail, "TABS must follow rail order"
+    assert rail[-1] == "settings" and "remote" in tabs and '<button data-t="remote">' in html
     assert "TABS[i]==='settings'?'0'" in js and "TABS.indexOf('settings')" in js
     a, b = js.index("/* ==== feature:remote ==== */"), js.index("/* ==== end feature:remote ==== */")
     assert a < b < js.index("/* ============================== boot ============================== */")

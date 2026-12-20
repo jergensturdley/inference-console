@@ -391,13 +391,19 @@ def test_launch_estimate_drops_stale_and_shows_error():
 
 # ----------------------------------------------------------------- item 11: digit shortcuts
 def test_tabs_follow_rail_order_and_zero_is_settings():
-    rail = re.findall(r'<button data-t="(\w+)"', panel.HTML)
+    nav = re.search(r'<nav class="nav" id="nav".*?</nav>', panel.HTML, re.S).group(0)
+    rail = re.findall(r'<button data-t="(\w+)"', nav)
+    sub = re.search(r'<nav class="nav subtabs[^"]*" id="subtabs".*?</nav>', panel.HTML, re.S).group(0)
+    pages = re.findall(r'<button data-t="(\w+)"', sub)
     m = re.search(r"const TABS=\[(.*?)\];", main_script())
     tabs = re.findall(r"'(\w+)'", m.group(1))
-    assert tabs == rail and len(tabs) >= 10 and tabs[-1] == "settings"
+    # rail entries first (they own the digits), Settings last of them, then every sub-page once
+    assert tabs[:len(rail)] == rail and rail[-1] == "settings" and len(rail) >= 7
+    assert set(tabs) == set(rail) | set(pages) and len(tabs) == len(set(tabs))
     js = main_script()
     assert "e.key==='0'?TABS.indexOf('settings'):Number(e.key)-1" in js
-    assert "TABS[i]==='settings'?'0':i<9?String(i+1):''" in js
+    assert "TABS[i]==='settings'?'0':i<RAIL_N?String(i+1):''" in js
+    assert "RAIL_N=TABS.indexOf('settings')" in js
     assert "<kbd>0</kbd> switch tabs" in panel.HTML
     assert "aria-keyshortcuts" in js and "aria-current','page'" in js
 

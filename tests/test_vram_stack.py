@@ -208,3 +208,16 @@ def test_fit_endpoint(monkeypatch):
     js = (REPO / "web" / "static" / "app.js").read_text()
     for frag in ("function fitLive(", "'/api/vram/fit?need_mb='", "'Release & load'", "fitLiveRefresh()", "'Load anyway'"):
         assert frag in js, frag
+
+
+def test_restyle_wiring():
+    html = (REPO / "web" / "index.html").read_text()
+    js = (REPO / "web" / "static" / "app.js").read_text()
+    css = (REPO / "web" / "static" / "app.css").read_text()
+    # consolidated rail + sub-pages, engines overview, thermal chip, client cards, table rows
+    assert 'id="subtabs"' in html and 'data-t="engines"' in html and 'id="t-engines"' in html
+    assert 'id="hdrtherm"' in html and 'id="rq-agents"' in html
+    for frag in ("TAB_PARENT", "function enDraw(", "'/api/modes/unit'", "function thLoad(", "function rqAgentCards(",
+                 "class=\"rowmenu\"", "MCOLS+"):
+        assert frag in js, frag
+    assert ".mhead, .mrow" in css and ".erow" in css

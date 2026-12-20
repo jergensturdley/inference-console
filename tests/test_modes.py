@@ -232,3 +232,22 @@ def test_ui_wiring():
     assert 'id="hdrmode"' in html and 'id="modedlg"' in html and 'id="modepop" popover' in html
     for frag in ("'/api/modes/restore'", "'/api/modes/cancel'", "/plan')", "data-wmapply", "wmToggle", "none are dropped"):
         assert frag in js, frag
+
+
+def test_unit_start_stop(env, monkeypatch):
+    c = env.c
+    assert c.post("/api/modes/unit", json={"unit": "hermes-gateway.service", "action": "stop"}).status_code == 404
+    assert c.post("/api/modes/unit", json={"unit": "llama-rpbizkit.service", "action": "restart"}).status_code == 400
+    assert c.post("/api/modes/unit", json={"unit": "llama-rpbizkit.service", "action": "start"}).json()["ok"]
+    assert "llama-rpbizkit.service" in env.sd.active
+    monkeypatch.setattr(M, "_thermal", lambda: "hot")
+    assert c.post("/api/modes/unit", json={"unit": "llama-qwen38-cpu.service", "action": "start"}).status_code == 409
+    import image_gen
+    monkeypatch.setattr(M, "_comfy_host", lambda unit: {"id": "h", "name": "Omarchy"})
+    monkeypatch.setattr(image_gen, "_busy", lambda h: 2)
+    r = c.post("/api/modes/unit", json={"unit": "comfyui.service", "action": "stop"})
+    assert r.status_code == 409 and "2 renders queued" in r.json()["detail"]
+    assert "comfyui.service" in env.sd.active
+    monkeypatch.setattr(image_gen, "_busy", lambda h: 0)
+    assert c.post("/api/modes/unit", json={"unit": "comfyui.service", "action": "stop"}).json()["ok"]
+    assert "comfyui.service" not in env.sd.active

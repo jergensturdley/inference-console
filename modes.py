@@ -584,6 +584,42 @@ def api_restore():
     return start(dict(SNAPSHOT["services"]), SNAPSHOT["name"], None, record=False)
 
 
+class UnitBody(BaseModel):
+    unit: str
+    action: str
+
+
+@router.post("/unit")
+def api_unit(b: UnitBody):
+    """Start or stop one inference unit from the Engines table. Only units the discovery
+    classified are accepted; ComfyUI is stopped after its queue (never dropping renders)."""
+    if b.action not in ("start", "stop"):
+        raise HTTPException(400, "action must be start or stop")
+    svc = next((s for s in services() if s.get("unit") == b.unit), None)
+    if svc is None:
+        raise HTTPException(404, "not an inference unit on this machine")
+    if JOB.get("running"):
+        raise HTTPException(409, f"switching to {JOB['name']} is in progress")
+    if b.action == "start":
+        why = _thermal()
+        if why:
+            raise HTTPException(409, f"thermal lockout: {why}")
+        r = _systemctl("start", b.unit, timeout=STOP_TIMEOUT_S)
+    else:
+        if svc["kind"] == "comfy":
+            h = _comfy_host(b.unit)
+            if h is not None:
+                import image_gen
+                n = image_gen._busy(h)
+                if n:
+                    raise HTTPException(409, f"ComfyUI has {n} render{'s' if n > 1 else ''} queued; stop it once "
+                                             "they finish, or use a work mode, which waits for the queue")
+        r = _systemctl("stop", b.unit, timeout=STOP_TIMEOUT_S)
+    if r.returncode != 0:
+        raise HTTPException(502, f"systemctl {b.action} {b.unit}: {(r.stderr or r.stdout).strip()[:240]}")
+    return {"ok": True, "unit": b.unit, "action": b.action}
+
+
 @router.post("/cancel")
 def api_cancel():
     if not JOB.get("running"):

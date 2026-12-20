@@ -202,11 +202,15 @@ $('#logout').addEventListener('click',async()=>{
 
 /* ============================== tabs & workbench rail ============================== */
 // Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
-const TABS=['models','agent','chat','server','strata','avalon','maya','requests','remote','images','vitals','hf','settings'];
+// rail entries first (digits 1-7 follow the rail, 0 is Settings), then the pages under them
+const TABS=['chat','images','engines','models','requests','agent','vitals','settings','server','strata','avalon','maya','remote','hf'];
+const RAIL_N=TABS.indexOf('settings');
+// pages that live under a rail entry: the rail highlights the parent, a sub-tab strip picks the page
+const TAB_PARENT={server:'engines',strata:'engines',avalon:'engines',maya:'engines',remote:'engines',hf:'models'};
 // 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
-const tabKey=i=>TABS[i]==='settings'?'0':i<9?String(i+1):'';
-const TAB_TITLES={models:'Model Library',server:'llama.cpp Server & Bench',strata:'Strata Engine',
-  avalon:'Avalon 125B MoE',maya:'Project Maya',requests:'Requests & Proxy',agent:'Optimization Agent',vitals:'System Vitals',chat:'Chat',hf:'Hugging Face Downloads',settings:'Settings & Setup'};
+const tabKey=i=>TABS[i]==='settings'?'0':i<RAIL_N?String(i+1):'';
+const TAB_TITLES={chat:'Chat',images:'Images',engines:'Engines',models:'Models',requests:'Proxy',agent:'Optimizer',vitals:'Vitals',settings:'Settings',
+  server:'llama.cpp',strata:'Strata',avalon:'Avalon',maya:'Maya',remote:'Remote engines',hf:'Downloads'};
 let tab='models';
 function closeNav(){document.body.classList.remove('nav-open')}
 $('#mobmenu').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
@@ -217,9 +221,14 @@ function setTab(t){
   tab=t;localStorage.setItem('ic.tab',t);
   closeNav();
   $('#viewtitle').textContent=TAB_TITLES[t]||t;
-  $$('.nav button').forEach(b=>{const on=b.dataset.t===t;b.classList.toggle('on',on);
+  const parent=TAB_PARENT[t]||t;
+  $$('.nav button').forEach(b=>{const sub=!!b.closest('.subtabs'),on=sub?b.dataset.t===t:b.dataset.t===parent;b.classList.toggle('on',on);
     if(on)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
+  const grp=$('#subtabs .subgrp[data-g="'+parent+'"]');
+  $$('#subtabs .subgrp').forEach(g=>g.classList.toggle('hide',g!==grp));
+  $('#subtabs').classList.toggle('hide',!grp);
   $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
+  if(t==='engines')setTimeout(()=>enDraw(true),0);   // after the whole script has run
   if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
   if(t==='strata'){loadStrata();loadStrataProfiles();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
   if(t==='avalon'){loadAvalon(true);loadAvalonAccess();}
@@ -256,21 +265,6 @@ async function loadModels(){
   MODELS=d.models||[];MMP=d.mmproj||[];CAPS=d.caps||{};DEF_CTX=d.default_ctx||16384;
   renderModels();
 }
-function fitMeterHtml(fit){
-  if(!fit)return '<div class="fitbox"><span class="hint">no estimate</span></div>';
-  const tot=Math.max(1,fit.usable_mb||fit.budget_mb||1);
-  const wPct=Math.min(100,Math.round(100*(fit.weights_vram_mb||0)/tot));
-  const kvPct=Math.min(100-wPct,Math.round(100*(fit.kv_vram_mb||0)/tot));
-  const cPct=Math.min(100-wPct-kvPct,Math.round(100*(fit.compute_mb||0)/tot));
-  const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
-  const lbl=fit.status==='fit'?'Fits':fit.status==='tight'?'Tight':'Exceeds';
-  return '<div class="fitbox" title="Weights: '+n0(fit.weights_vram_mb)+' MB · KV: '+n0(fit.kv_vram_mb)+' MB · Compute: '+n0(fit.compute_mb)+' MB / Budget: '+n0(fit.budget_mb)+' MB ('+esc(fit.budget_source)+')">'
-    +'<div class="fit-top"><span>'+(fit.vram_used_mb/1024).toFixed(1)+' / '+((fit.usable_mb||fit.budget_mb)/1024).toFixed(1)+' GB</span>'
-    +(fit.live!==undefined?'<span class="hint" style="font-size:10px" title="Share of the whole GPU this model needs">'+fit.pct+'% of GPU</span>':'<span class="tag '+tone+'" style="padding:0 6px;font-size:10px">'+lbl+' '+fit.pct+'%</span>')+'</div>'
-    +'<div class="meter '+(tone==='ok'?'':tone)+'" style="margin:3px 0"><i style="width:'+wPct+'%"></i><i class="kv" style="width:'+kvPct+'%"></i><i class="cmp" style="width:'+cPct+'%"></i></div>'
-    +'<div class="fit-sub">W '+(fit.weights_vram_mb/1024).toFixed(1)+'G · KV '+n0(fit.kv_vram_mb)+'M'+(fit.ram_offload_mb>0?' · RAM '+(fit.ram_offload_mb/1024).toFixed(1)+'G':'')+'</div>'
-    +(fit.live!==undefined?'<div class="fit-live" data-need="'+(fit.vram_used_mb||0)+'">'+fitLiveHtml(fit.live)+'</div>':'')+'</div>';
-}
 // Swap-to-fit: the same verdict as vram_stack.fit_plan, recomputed from the live VRAM stack
 // so the badges follow the GPU without reloading the model list.
 function fitLive(need){
@@ -290,7 +284,7 @@ function fitLiveText(l){
   if(!l)return '';
   if(l.status==='now')return 'Fits now'+(l.replaces.length?' · replaces '+l.replaces.join(', '):'');
   if(l.status==='evict')return 'Needs +'+gbs(l.short_mb)+' · releases '+l.release.map(x=>x.label).join(', ');
-  return 'Needs '+gbs(l.short_mb)+' more than this GPU can free';
+  return 'Too big · short '+gbs(l.short_mb);
 }
 function fitLiveHtml(l){
   if(!l)return '';
@@ -298,39 +292,61 @@ function fitLiveHtml(l){
   return '<span class="tag '+tone+' fit-livetag" title="'+esc('Needs '+gbs(l.need_mb)+' on '+l.gpu+'; '+gbs(l.avail_mb)+' available now'+(l.status==='evict'?'. Loading releases '+l.release.map(x=>x.label+' ('+gbs(x.mb)+')').join(', ')+' first.':l.status==='no'?'. Lower the context or offload experts in Tune & Launch.':''))+'">'+esc(fitLiveText(l))+'</span>';
 }
 function fitLiveRefresh(){$$('.fit-live[data-need]').forEach(el=>{const l=fitLive(+el.dataset.need);if(l)el.innerHTML=fitLiveHtml(l)})}
+function fitCellHtml(fit){
+  if(!fit)return '<div class="fitbox fitc"><span class="hint">no estimate</span></div>';
+  const tot=Math.max(1,fit.usable_mb||fit.budget_mb||1);
+  const wPct=Math.min(100,Math.round(100*(fit.weights_vram_mb||0)/tot));
+  const kvPct=Math.min(100-wPct,Math.round(100*(fit.kv_vram_mb||0)/tot));
+  const cPct=Math.min(100-wPct-kvPct,Math.round(100*(fit.compute_mb||0)/tot));
+  const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
+  const live=fit.live!==undefined;
+  return '<div class="fitbox fitc" title="Weights '+n0(fit.weights_vram_mb)+' MB · KV '+n0(fit.kv_vram_mb)+' MB · compute '+n0(fit.compute_mb)+' MB'
+      +(fit.ram_offload_mb>0?' · RAM '+(fit.ram_offload_mb/1024).toFixed(1)+' GB':'')+' · '+fit.pct+'% of '+n0(fit.usable_mb||fit.budget_mb)+' MB usable ('+esc(fit.budget_source)+')">'
+    +'<div class="fitc-top"><span class="num">'+(fit.vram_used_mb/1024).toFixed(1)+' GB</span>'
+    +'<div class="meter thin '+(tone==='ok'?'':tone)+'"><i style="width:'+wPct+'%"></i><i class="kv" style="width:'+kvPct+'%"></i><i class="cmp" style="width:'+cPct+'%"></i></div></div>'
+    +(live?'<div class="fit-live" data-need="'+(fit.vram_used_mb||0)+'">'+fitLiveHtml(fit.live)+'</div>'
+      :'<span class="tag '+tone+'">'+(fit.status==='fit'?'Fits':fit.status==='tight'?'Tight':'Exceeds')+'</span>')+'</div>';
+}
+const MCOLS='<div class="mhead" aria-hidden="true"><span></span><span>Model</span><span>Quant</span><span>Size</span><span>VRAM · fit</span><span>Speed</span><span></span></div>';
 function modelRow(m,i){
   const running=ACTIVE&&ACTIVE.model===m.path;
   const savedP=(m.saved_profile&&m.saved_profile.preset)||'auto';
-  const tags=[(m.arch&&m.arch!=='?'?'<span class="tag">'+esc(m.arch)+'</span>':'<span class="tag mut" title="Architecture not found in the GGUF header">unknown arch</span>'),'<span class="tag acc">'+esc(m.quant)+'</span>'];
-  if(m.params)tags.push('<span class="tag">'+esc(m.params)+'</span>');
-  if(m.ctx_len)tags.push('<span class="tag mut">'+n0(m.ctx_len)+' ctx</span>');
-  tags.push('<span class="tag mut">'+esc(m.size_h)+'</span>');
-  if(m.moe)tags.push('<span class="tag sec">MoE'+(m.experts?' '+m.experts+'x':'')+'</span>');
-  if(m.vl)tags.push('<span class="tag sec">VISION</span>');
-  if(m.imatrix)tags.push('<span class="tag mut">imatrix</span>');
-  if(m.bench&&m.bench.gen_tps)tags.push('<span class="tag ok" title="Last benchmark speed">'+m.bench.gen_tps+' tok/s</span>');
-  if(m.saved_profile)tags.push('<span class="tag mut" title="Custom launch profile saved">tuned</span>');
+  // quiet meta line: plain text, colour only where it carries meaning
+  const meta=[];
+  meta.push(m.arch&&m.arch!=='?'?esc(m.arch):'<span title="Architecture not found in the GGUF header">unknown arch</span>');
+  if(m.params)meta.push(esc(m.params));
+  if(m.moe)meta.push('MoE'+(m.experts?' '+m.experts+'×':''));
+  if(m.vl)meta.push('vision');
+  if(m.ctx_len)meta.push(n0(m.ctx_len)+' ctx');
+  if(m.imatrix)meta.push('imatrix');
+  const tags=meta.map(x=>'<span class="mt">'+x+'</span>');
+  if(m.saved_profile)tags.push('<span class="mt" title="Custom launch profile saved">tuned</span>');
   if(running)tags.push('<span class="tag ok">loaded</span>');
   const sh=m.shards&&m.shards.length>1;
   const chev=SHX.has(m.path)
     ?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M6 9l6 6 6-6"/></svg>'
     :'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M9 6l6 6-6 6"/></svg>';
-  if(sh)tags.push('<button class="btn xs" data-act="shards" title="Show individual shard files">'+chev+' '+m.shards.length+' shards</button>');
-  return '<div class="mrow'+(running?' run':'')+'" data-i="'+i+'" data-path="'+esc(m.path)+'" data-name="'+esc(m.name)+'" data-size="'+esc(m.size_h)+'"'+(sh?' data-shards="'+m.shards.length+'"':'')+'">'
+  if(sh)tags.push('<button class="btn xs ghost" data-act="shards" title="Show individual shard files">'+chev+' '+m.shards.length+' shards</button>');
+  const tps=m.bench&&m.bench.gen_tps;
+  return '<div class="mrow'+(running?' run':'')+'" data-i="'+i+'" data-path="'+esc(m.path)+'" data-name="'+esc(m.name)+'" data-size="'+esc(m.size_h)+'"'+(sh?' data-shards="'+m.shards.length+'"':'')+'>'
     +'<button class="pinbtn'+(m.pinned?' on':'')+'" data-act="pin" title="'+(m.pinned?'Unpin model':'Pin model to top')+'" aria-label="Pin '+esc(m.name)+'">'+(m.pinned?STAR_ON:STAR_OFF)+'</button>'
-    +'<div style="min-width:0"><div class="nm" title="'+esc(m.path)+'"><span>'+esc(m.name)+'</span></div>'
-    +'<div class="pth">'+esc(m.path.replace(/^\/[^/]*\//,'/…/'))+'</div>'
+    +'<div class="mname"><div class="nm" title="'+esc(m.path)+'"><span>'+esc(m.name)+'</span></div>'
     +'<div class="tags">'+tags.join('')+'</div></div>'
-    +fitMeterHtml(m.fit)
-    +'<div class="acts"><select data-preset aria-label="Preset for '+esc(m.name)+'">'
+    +'<span class="num mq">'+esc(m.quant)+'</span>'
+    +'<span class="num ms">'+esc(m.size_h)+'</span>'
+    +fitCellHtml(m.fit)
+    +'<span class="num mspd" title="'+(tps?'Last benchmark':'Not benchmarked yet')+'">'+(tps?esc(tps)+' t/s':'—')+'</span>'
+    +'<div class="acts">'
+    +'<button class="btn primary xs" data-act="start">'+(running?'Reload':'Load')+'</button>'
+    +'<button class="btn xs" data-act="tune" title="Open Launch &amp; Config Optimizer">Tune…</button>'
+    +'<details class="rowmenu"><summary class="btn xs ghost" title="More" aria-label="More actions for '+esc(m.name)+'">⋯</summary><div class="rowmenu-pop">'
+    +'<label class="rm-lbl">Load preset<select data-preset aria-label="Preset for '+esc(m.name)+'">'
     +['auto|auto preset','dense-gpu|dense · full offload','moe-split|MoE · split experts','vision|vision + mmproj',
       'igpu-full|iGPU full (780M)','igpu-vision|iGPU vision (780M)']
       .map(o=>{const p=o.split('|');return '<option value="'+p[0]+'"'+(p[0]===savedP?' selected':'')+'>'+p[1]+'</option>'}).join('')
-    +'</select>'
-    +'<button class="btn primary sm" data-act="start">'+(running?'Reload':'Load')+'</button>'
-    +'<button class="btn sm acc2" data-act="tune" title="Open Launch &amp; Config Optimizer">Tune &amp; Launch…</button>'
-    +'<button class="btn xs" data-act="copy" title="Copy file path">Path</button>'
-    +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Delete</button></div></div>';
+    +'</select></label>'
+    +'<button class="btn xs" data-act="copy" title="'+esc(m.path)+'">Copy path</button>'
+    +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Delete…</button></div></details></div></div>';
 }
 function shardListHtml(m){
   if(!(m.shards&&m.shards.length>1&&SHX.has(m.path)))return '';
@@ -371,7 +387,7 @@ function renderModels(){
       +(MODELS.length?'Clear the filter or press Rescan.':'Add files under a configured model dir in Settings, or use the Downloads tab.')+'</div>';
     return;
   }
-  $('#modellist').innerHTML=list.map(m=>modelRow(m,MODELS.indexOf(m))+shardListHtml(m)).join('');
+  $('#modellist').innerHTML=MCOLS+list.map(m=>modelRow(m,MODELS.indexOf(m))+shardListHtml(m)).join('');
 }
 $('#msearch').addEventListener('input',renderModels);
 $('#msort').addEventListener('change',e=>{SORT=e.target.value;renderModels()});
@@ -383,6 +399,10 @@ $('#rescan').addEventListener('click',async()=>{
   catch(e){toast('Scan failed: '+e.message,'err')}
   b.disabled=false;
 });
+// row "⋯" menus: one open at a time, closed by an outside click, Esc or an action
+document.addEventListener('click',e=>{$$('details.rowmenu[open]').forEach(d=>{if(!d.contains(e.target)||e.target.closest('.rowmenu-pop [data-act]'))d.open=false})});
+$('#modellist').addEventListener('keydown',e=>{if(e.key==='Escape')$$('#modellist details.rowmenu[open]').forEach(d=>{d.open=false;d.querySelector('summary').focus()})});
+$('#modellist').addEventListener('toggle',e=>{if(e.target.open)$$('#modellist details.rowmenu[open]').forEach(d=>{if(d!==e.target)d.open=false})},true);
 $('#modellist').addEventListener('click',async e=>{
   const shr=e.target.closest('.shrow');
   if(shr)return copy(shr.dataset.shardpath,'Shard path');
@@ -809,6 +829,7 @@ function drawHeader(){
   setDot('#nd-avalon',(AV&&AV.running)?(AV.state==='ready'?'ok':'warn'):(ACTIVE&&ACTIVE.port===ap?(ACTIVE.ready?'ok':'warn'):''));
   setDot('#nd-strata',(STRATA&&STRATA.running)?(STRATA.health==='ready'?'ok':'warn'):'');
   setDot('#nd-maya',(MAYA&&MAYA.running)?(MAYA.state==='ready'?'ok':'warn'):'');
+  enDot();if(tab==='engines')enDraw(false);
   const idleChip=$('#hdridle'),srvIdle=$('#srvidlechip');
   if(ACTIVE&&ACTIVE.ready&&ACTIVE.idle_unload_min>0&&ACTIVE.idle_remaining_s!=null){
     const txt='idle unload '+fmtUp(ACTIVE.idle_remaining_s);
@@ -3910,7 +3931,8 @@ function lgDecorateModels(force){
     const m=LG.by_model&&LG.by_model[row.dataset.path];if(!m)return;
     const tags=row.querySelector('.tags'),acts=row.querySelector('.acts');
     if(tags)tags.insertAdjacentHTML('beforeend','<span class="tag '+(m.current_build||m.engine!=='llama'?'ok':'warn')+' lgx" title="Last-good on build '+esc(m.build_id)+(m.tok_s?' · '+esc(m.tok_s)+' tok/s':'')+'">last good'+(m.current_build||m.engine!=='llama'?'':' · old build')+'</span>');
-    if(acts&&m.engine==='llama')acts.insertAdjacentHTML('afterbegin','<button class="btn xs lgx" data-lg-launch title="Relaunch the last-good config for this model">Launch last-good</button>');
+    const menu=row.querySelector('.rowmenu-pop');   // the row's ⋯ menu keeps the actions column narrow
+    if((menu||acts)&&m.engine==='llama')(menu||acts).insertAdjacentHTML('afterbegin','<button class="btn xs lgx" data-lg-launch title="Relaunch the last-good config for this model">Launch last-good</button>');
   });
 }
 new MutationObserver(()=>lgDecorateModels(false)).observe($('#modellist'),{childList:true});
@@ -4113,6 +4135,7 @@ async function rqLoadStatus(){
   chip.textContent=s.running?('listening :'+s.port+(s.queued?' · '+s.queued+' queued':'')+(s.in_flight?' · '+s.in_flight+' in flight':'')):(s.enabled?'not listening':'disabled');
   if(nd){nd.className='ndot'+(s.running?(s.default_engine?' ok':' warn'):'');nd.title='Proxy '+chip.textContent;}
   $('#rq-baseurl').textContent=s.base_url;$('#rq-anthurl').textContent=s.anthropic_base_url;
+  rqAgentCards(s);
   const rt=$('#rq-route');
   rt.textContent=s.default_engine?('default → '+s.default_engine):'no engine ready';
   rt.className='tag '+(s.default_engine?'acc':'warn');
@@ -5537,3 +5560,123 @@ document.addEventListener('keydown',e=>{
 });
 setInterval(()=>{if(!document.hidden&&!WM.timer)poll('modes',wmLoad)},10000);
 wmLoad();
+
+// ---------------------------------------------------------------- Engines overview
+// One table for every engine on this machine: panel engines, inference systemd units, remote hosts.
+const EN_TONE={ok:'ok',warn:'warn',err:'err',off:''};
+function enDot(){
+  const ds=['#nd-server','#nd-strata','#nd-avalon','#nd-maya','#nd-remote'].map(id=>($(id)||{}).className||'');
+  const st=ds.some(c=>/\bwarn\b/.test(c))?'warn':ds.some(c=>/\bok\b/.test(c))?'ok':'';
+  const d=$('#nd-engines');if(d)d.className='ndot'+(st?' '+st:'');
+}
+function enRows(){
+  const rows=[],units=(WM.d&&WM.d.services||[]).filter(s=>s.kind!=='panel');
+  const ap=(AV&&AV.port)||8086;
+  const llamaOn=ACTIVE&&ACTIVE.port!==ap;
+  rows.push({name:'llama.cpp',kind:'panel',tab:'server',on:!!llamaOn,tone:llamaOn?(ACTIVE.ready?'ok':'warn'):'off',
+    state:llamaOn?(ACTIVE.ready?'ready':'loading'):'stopped',model:llamaOn?(ACTIVE.alias||String(ACTIVE.model||'').split('/').pop()):'',
+    ep:llamaOn?':'+ACTIVE.port:'',note:llamaOn&&ACTIVE.unit?'systemd '+ACTIVE.unit.replace(/\.service$/,''):'',stop:'/api/server/stop'});
+  const avOn=AV&&AV.running;
+  rows.push({name:'Avalon',kind:'panel',tab:'avalon',on:!!avOn,tone:avOn?(AV.state==='ready'?'ok':'warn'):'off',state:avOn?(AV.state||'running'):'stopped',
+    model:avOn?String(AV.model||'').split('/').pop():'',ep:avOn&&AV.port?':'+AV.port:'',stop:'/api/avalon/stop'});
+  const stOn=STRATA&&STRATA.running;
+  if(STRATA&&STRATA.installed!==false||stOn)rows.push({name:'Strata',kind:'panel',tab:'strata',on:!!stOn,tone:stOn?(STRATA.health==='ready'?'ok':'warn'):'off',
+    state:stOn?(STRATA.health||'running'):'stopped',model:stOn?(STRATA.alias||STRATA.model||''):'',ep:stOn&&STRATA.port?':'+STRATA.port:'',stop:'/api/strata/stop'});
+  const myOn=MAYA&&MAYA.running;
+  if(myOn||MAYA&&MAYA.installed!==false)rows.push({name:'Maya',kind:'panel',tab:'maya',on:!!myOn,tone:myOn?(MAYA.state==='ready'?'ok':'warn'):'off',
+    state:myOn?(MAYA.state||'running'):'stopped',model:myOn?(MAYA.model_name||''):'',ep:myOn&&MAYA.port?':'+MAYA.port:'',stop:'/api/maya/stop'});
+  for(const u of units){
+    const adopted=ACTIVE&&ACTIVE.unit===u.unit;
+    rows.push({name:u.label,kind:u.kind==='comfy'?'ComfyUI':u.kind==='strata'?'Strata':u.kind==='avalon'?'Avalon':'llama.cpp',unit:u.unit,cpu:u.cpu,
+      tab:u.kind==='comfy'?'images':adopted?'server':null,on:!!u.active,tone:u.active?'ok':u.state==='failed'?'err':'off',state:u.state||'',
+      model:u.description||'',ep:u.port?':'+u.port:'',note:(u.cpu?'CPU':'')+(u.kind==='comfy'&&u.gpu!=null&&WM.d.gpus.length?(u.cpu?' · ':'')+wmGpuShort((WM.d.gpus.find(g=>g.index===u.gpu)||{}).name||''):'')+(adopted?' · managed as llama.cpp':'')});
+  }
+  for(const h of (RM.hosts||[])){
+    const s=h.status||{},st=s.state||'unknown';
+    rows.push({name:h.name,kind:'remote',tab:'remote',on:st==='up',tone:st==='up'?'ok':st==='down'?'err':st==='disabled'?'off':'warn',state:st,
+      model:s.model||'',ep:String(h.base_url||'').replace(/^https?:\/\//,''),note:s.live_tok_s!=null?s.live_tok_s+' t/s':''});
+  }
+  return rows;
+}
+function enDraw(fetch){
+  if(fetch){if(!WM.d)wmLoad();if(Date.now()-RM_AT>15000)loadRemote()}
+  const rows=enRows(),box=$('#en-tbl');if(!box)return;
+  const up=rows.filter(r=>r.on).length;
+  $('#en-sum').textContent=up+' running · '+rows.length+' engines';
+  // running first, then the panel's engines and remote hosts; stopped services fold away
+  rows.forEach((r,i)=>r.i=i);
+  const main=rows.filter(r=>r.on||!r.unit).sort((a,b)=>(b.on-a.on)||(a.i-b.i)),rest=rows.filter(r=>!r.on&&r.unit);
+  const open=box.querySelector('details.en-more[open]')!==null;
+  const rowH=r=>enRowHtml(r,r.i);
+  box.innerHTML='<div class="erow ehead" role="row"><span></span><span role="columnheader">Engine</span><span role="columnheader">Model</span><span role="columnheader">Endpoint</span><span role="columnheader">State</span><span></span></div>'
+    +main.map(rowH).join('')
+    +(rest.length?'<details class="en-more"'+(open?' open':'')+'><summary>'+rest.length+' stopped service'+(rest.length>1?'s':'')+'</summary>'+rest.map(rowH).join('')+'</details>':'');
+  box._rows=rows;
+}
+function enRowHtml(r,i){
+  return '<div class="erow'+(r.on?' on':'')+'" role="row" data-eni="'+i+'"><span class="ndot'+(r.tone&&r.tone!=='off'?' '+r.tone:'')+'" aria-hidden="true"></span>'
+      +'<span class="en-name" role="cell"><b>'+esc(r.name)+'</b> <span class="mt">'+esc(r.kind==='panel'?'panel':r.kind)+'</span>'+(r.note?'<br><span class="hint">'+esc(r.note)+'</span>':'')+'</span>'
+      +'<span class="en-model'+(r.model?'':' empty')+'" role="cell" title="'+esc(r.model)+'">'+(r.model?esc(r.model):'<span class="hint">—</span>')+'</span>'
+      +'<span class="num'+(r.ep?'':' empty')+'" role="cell">'+(r.ep?esc(r.ep):'<span class="hint">—</span>')+'</span>'
+      +'<span role="cell"><span class="tag '+(EN_TONE[r.tone]||'')+'">'+esc(r.state||'—')+'</span></span>'
+      +'<span class="acts" role="cell">'
+      +(r.unit?(r.on?'<button class="btn xs" data-enact="stop">Stop</button>':'<button class="btn xs" data-enact="start">Start</button>')
+        :(r.on&&r.stop?'<button class="btn xs" data-enact="stop">Stop</button>':''))
+      +(r.tab?'<button class="btn xs ghost" data-enact="open">Open →</button>':'')+'</span></div>';
+}
+$('#en-tbl').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-enact]');if(!b)return;
+  const r=$('#en-tbl')._rows[+b.closest('[data-eni]').dataset.eni];if(!r)return;
+  const act=b.dataset.enact;
+  if(act==='open')return setTab(r.tab);
+  if(r.unit){
+    const comfy=r.kind==='ComfyUI';
+    if(act==='stop'&&!await confirmDlg('Stop '+r.name,comfy?'Stop <b>'+esc(r.name)+'</b>? If renders are queued it waits for them to finish.':'Stop <b>'+esc(r.name)+'</b>? Anything using it loses it until you start it again.','Stop',!comfy))return;
+    b.disabled=true;
+    try{const x=await post('/api/modes/unit',{unit:r.unit,action:act});toast(x.note||(r.name+(act==='stop'?' stopped':' starting…')),x.scheduled?'warn':'ok',x.scheduled?10000:4000)}
+    catch(err){toast((act==='stop'?'Stop':'Start')+' failed: '+err.message,'err',10000)}
+    await wmLoad();enDraw(false);vsLoad(true);return;
+  }
+  if(act==='stop'){
+    if(!await confirmDlg('Stop '+r.name,'Stop <b>'+esc(r.name)+'</b>'+(r.model?' ('+esc(r.model)+')':'')+'? Anything using it loses it until you start it again.','Stop',true))return;
+    b.disabled=true;USER_STOP_AT=Date.now();
+    try{await post(r.stop,{});toast(r.name+' stopped','ok')}catch(err){toast('Stop failed: '+err.message,'err',10000)}
+    pollStatus(true);vsLoad(true);
+  }
+});
+
+// ---------------------------------------------------------------- thermal chip
+const TH_TXT={normal:'OK',cool_hw:'cooling',downshift:'throttling',killswitch:'stopped'};
+async function thLoad(){
+  let t=null;try{t=await api('/api/agent/thermal')}catch(_){}
+  const g=VIT&&VIT.gpu,p=$('#hdrtherm');
+  const temp=g&&(g.temp!=null?g.temp:g.temp_edge);
+  if(temp==null&&!(t&&t.config&&t.config.enabled)){p.classList.add('hide');return}
+  p.classList.remove('hide');
+  const st=t&&t.config&&t.config.enabled?(t.state||'normal'):null;
+  p.className='pill therm-pill'+(st==='killswitch'||st==='downshift'?' err':st==='cool_hw'?' warn':temp!=null&&temp>=85?' warn':' ok');
+  $('#hdrthermtxt').textContent=(temp!=null?Math.round(temp)+'°C':'GPU')+(st?' · '+(TH_TXT[st]||st):'');
+  p.title='GPU '+(temp!=null?Math.round(temp)+'°C':'temperature unknown')+(g&&g.temp_mem!=null?' · memory '+Math.round(g.temp_mem)+'°C':'')
+    +(st?' · thermal guard: '+(TH_TXT[st]||st):' · thermal guard off')+' (click for the guard settings)';
+}
+$('#hdrtherm').addEventListener('click',()=>{setTab('agent');setTimeout(()=>{const h=[...$$('#t-agent h2')].find(x=>/Thermal/.test(x.textContent));if(h)h.scrollIntoView({block:'start',behavior:'smooth'})},120)});
+setInterval(()=>{if(!document.hidden)poll('therm',async()=>{if(!VIT||Date.now()-VT>8000){try{VIT=await api('/api/vitals');VT=Date.now()}catch(_){}}await thLoad()})},10000);
+setTimeout(()=>poll('therm',async()=>{if(!VIT){try{VIT=await api('/api/vitals');VT=Date.now()}catch(_){}}await thLoad()}),1500);
+
+// ---------------------------------------------------------------- Proxy: copyable client setups
+function rqAgentCards(s){
+  const box=$('#rq-agents');if(!box)return;
+  if(!s||!s.base_url){box.innerHTML='<p class="hint">Turn the proxy on to get stable URLs for your tools.</p>';return}
+  const key=RQ_CFG&&RQ_CFG.require_key?'<your client key>':'local';
+  const cards=[
+    ['Claude Code','Anthropic API',`ANTHROPIC_BASE_URL=${s.anthropic_base_url} ANTHROPIC_AUTH_TOKEN=${key} claude`],
+    ['Codex CLI','after Write agent configs',`codex --profile inference-console`],
+    ['Aider','OpenAI API',`aider --openai-api-base ${s.base_url} --openai-api-key ${key} --model openai/<model>`],
+    ['Any OpenAI client','Cursor, Open WebUI, scripts',`base_url: ${s.base_url}\napi_key:  ${key}`],
+  ];
+  box.innerHTML=cards.map(([t,sub,cmd],i)=>'<div class="agcard"><div class="agcard-hd"><b>'+esc(t)+'</b><span class="hint">'+esc(sub)+'</span>'
+    +'<button class="btn xs ghost" data-rqcopy="'+i+'" title="Copy">Copy</button></div><pre class="num">'+esc(cmd)+'</pre></div>').join('');
+  box._cmds=cards.map(c=>c[2]);
+}
+$('#rq-agents').addEventListener('click',e=>{const b=e.target.closest('[data-rqcopy]');if(b)copy($('#rq-agents')._cmds[+b.dataset.rqcopy],'Command')});
+$('#rq-syncagents').addEventListener('click',()=>{setTab('agent');setTimeout(()=>{const h=[...$$('#t-agent h2')].find(x=>/Coding-Agent Sync/.test(x.textContent));if(h)h.scrollIntoView({block:'start',behavior:'smooth'})},120)});

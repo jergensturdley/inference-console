@@ -599,15 +599,16 @@ def _main_script():
 
 
 def test_requests_tab_in_rail_and_tabs():
-    rail = re.findall(r'<button data-t="(\w+)"', panel.HTML)
+    nav = re.search(r'<nav class="nav" id="nav".*?</nav>', panel.HTML, re.S).group(0)
+    rail = re.findall(r'<button data-t="(\w+)"', nav)
     tabs = re.findall(r"'(\w+)'", re.search(r"const TABS=\[(.*?)\];", _main_script()).group(1))
-    assert tabs == rail and tabs.index("requests") == tabs.index("maya") + 1 and tabs[-1] == "settings"
+    assert tabs[:len(rail)] == rail and "requests" in rail and rail[-1] == "settings"
     assert '<section id="t-requests" class="hide">' in panel.HTML
     js = _main_script()
     assert js.count("/* ==== feature:proxy ==== */") == 1 and js.count("/* ==== end feature:proxy ==== */") == 1
     assert js.index("/* ==== end feature:proxy ==== */") < js.index("/* ============================== boot")
     assert "\nrqInit();\n" in js and "+proxyCopyBtn()" in js and "agProxyRow(d.proxy)" in js
-    assert "8 Requests" in panel.HTML
+    assert "5 Proxy" in panel.HTML
 
 
 def test_digit_mapping_with_eleven_tabs():
@@ -617,9 +618,10 @@ def test_digit_mapping_with_eleven_tabs():
     js = _main_script()
     tabs = re.search(r"const TABS=\[.*?\];", js).group(0)
     key = re.search(r"const tabKey=.*?;\n", js).group(0)
-    prog = tabs + key + "console.log(JSON.stringify(TABS.map((t,i)=>[t,tabKey(i)])))"
+    rail_n = re.search(r"const RAIL_N=.*?;\n", js).group(0)
+    prog = tabs + rail_n + key + "console.log(JSON.stringify(TABS.map((t,i)=>[t,tabKey(i)])))"
     out = json.loads(subprocess.run(["node", "-e", prog], capture_output=True, text=True, check=True).stdout)
     keys = dict(out)
-    assert keys["models"] == "1" and keys["requests"] == "8" and keys["remote"] == "9"
-    assert keys["settings"] == "0" and keys["vitals"] == "" and keys["hf"] == ""
-    assert len({v for v in keys.values() if v}) == 10
+    assert keys["chat"] == "1" and keys["models"] == "4" and keys["requests"] == "5"
+    assert keys["settings"] == "0" and keys["remote"] == "" and keys["hf"] == ""     # sub-pages: no digit
+    assert len({v for v in keys.values() if v}) == 8

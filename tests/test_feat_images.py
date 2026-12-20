@@ -568,7 +568,7 @@ def test_ui_tab_wired():
     html, js = panel.HTML, _main_js()
     assert '<section id="t-images" class="hide">' in html and 'data-t="images"' in html
     tabs = re.findall(r"'(\w+)'", re.search(r"const TABS=\[(.*?)\];", js).group(1))
-    assert tabs.index("images") == tabs.index("remote") + 1      # no digit shortcut shifts
+    assert "images" in tabs[:tabs.index("settings")]               # a rail entry with its own digit
     assert js.count("/* ==== feature:images ==== */") == 1
     assert js.index("/* ==== end feature:images ==== */") < js.index("/* ============================== boot")
     assert "if(t==='images')igOnTab();" in js and "\nigLoadHosts();\n" in js
