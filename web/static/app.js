@@ -844,6 +844,34 @@ function pollStatus(force){
 $('#srvdetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)return copy(b.dataset.copy,'Base URL');
   const g=e.target.closest('[data-goto]');if(g)setTab(g.dataset.goto)});
 $('#srvcopycmd').addEventListener('click',()=>copy($('#srvcmd').textContent,'Launch command'));
+const DEDUCE_LABELS={preset:'Preset',ctx:'Context',ngl:'GPU layers',threads:'Threads',tbatch:'Batch threads',fa:'Flash attention',
+  ctk:'KV cache K',ctv:'KV cache V',parallel:'Parallel slots',batch:'Batch',ubatch:'Micro-batch',ncmoe:'CPU MoE layers',keep:'Keep',
+  mlock:'mlock',no_mmap:'No mmap',ot:'Tensor overrides',tensor_split:'Tensor split',jinja:'Jinja',draft:'Draft model',
+  draft_max:'Draft max',draft_min:'Draft min',extra_args:'Extra args'};
+async function showDeduced(){
+  let d;try{d=await api('/api/server/deduce')}catch(e){return toast('Could not read the launch config: '+e.message,'err')}
+  const p=d.profile,src=d.sources||{},fmt=v=>v===true?'yes':v===false?'no':(v===''||v==null)?'—':String(v);
+  const rows=Object.keys(DEDUCE_LABELS).filter(k=>k in p&&k!=='extra_args'&&(src[k]||!['mlock','no_mmap','ot','tensor_split','draft','draft_max','draft_min','keep','tbatch','ncmoe'].includes(k)))
+    .map(k=>'<tr><td>'+esc(DEDUCE_LABELS[k])+'</td><td><b>'+esc(fmt(p[k]))+'</b></td><td class="hint">'+esc(src[k]||'llama.cpp default')+'</td></tr>')
+    .concat(Object.entries(p.knobs||{}).map(([k,v])=>'<tr><td>'+esc(k.replace(/_/g,' '))+'</td><td><b>'+esc(fmt(v))+'</b></td><td class="hint">'+esc(src['knobs.'+k]||'')+'</td></tr>')).join('');
+  const diff=(d.diff||[]).filter(x=>x.key!=='updated_at');
+  const html='<div class="hint" style="margin-bottom:6px">'+esc((d.model||'').split('/').pop())
+      +(d.unit?' · systemd <code>'+esc(d.unit)+'</code>':'')+(d.own_binary?'':' · other llama.cpp build: <code>'+esc(d.binary)+'</code>')+'</div>'
+    +'<div style="max-height:46vh;overflow:auto"><table class="kvtable" style="width:100%;font-size:.85rem"><tbody>'+rows+'</tbody></table>'
+    +(d.extra&&d.extra.length?'<div style="margin-top:8px"><b>Extra args</b> <span class="hint">(no form field; passed through unchanged)</span><pre class="log" style="white-space:pre-wrap;max-height:120px">'+esc(d.extra.join('\n'))+'</pre></div>':'')
+    +(d.dropped&&d.dropped.length?'<div class="hint">Set by the panel on each launch, not saved: '+esc(d.dropped.join(', '))+'</div>':'')
+    +((d.notes||[]).length?'<ul class="hint" style="margin:6px 0 0 1.1rem">'+d.notes.map(n=>'<li>'+esc(n)+'</li>').join('')+'</ul>':'')
+    +(d.saved?(diff.length?'<div style="margin-top:8px"><b>Differs from the saved profile:</b><ul class="hint" style="margin:4px 0 0 1.1rem">'
+        +diff.map(x=>'<li>'+esc(DEDUCE_LABELS[x.key]||x.key)+': saved <b>'+esc(fmt(typeof x.saved==='object'?JSON.stringify(x.saved):x.saved))+'</b>, running <b>'+esc(fmt(typeof x.running==='object'?JSON.stringify(x.running):x.running))+'</b></li>').join('')+'</ul></div>'
+        :'<div class="hint" style="margin-top:8px">✓ Matches the saved launch profile.</div>'):'')
+    +(d.own_binary?'':'<div class="hint" style="margin-top:6px">A panel launch uses the panel\'s llama-server build, so flags only the other build knows may need adjusting.</div>')
+    +'</div>';
+  const save=await confirmDlg('Launch config of the running server',html,d.saved?(diff.length?'Replace saved profile':'Save again'):'Save as launch profile');
+  if(!save)return;
+  try{await post('/api/server/deduce/save');toast('Saved as '+(d.model||'').split('/').pop()+'\'s launch profile','ok');if(typeof loadModels==='function')loadModels()}
+  catch(e){toast('Save failed: '+e.message,'err')}
+}
+$('#srvdeduce').addEventListener('click',showDeduced);
 $('#srvstop').addEventListener('click',async()=>{
   if(!await confirmDlg('Stop server','Stop the loaded model? Running requests will be interrupted.','Stop',true))return;
   $('#srvstop').disabled=true;USER_STOP_AT=Date.now();

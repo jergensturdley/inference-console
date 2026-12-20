@@ -1176,3 +1176,9 @@ pre.log:empty::before { content: "No log output yet."; color: var(--outline); fo
 .pb-ftools { display: flex; gap: .35rem; align-items: center; flex-wrap: wrap; margin-top: 4px; }
 .pb-ftools .pb-wc { font-size: .75rem; color: var(--primary); }
 @media (max-width: 700px) { .pb-row { grid-template-columns: 22px 22px minmax(0,1fr) auto; } .pb-row .pb-th, .pb-row .pb-body { display: none; } }
+
+/* deduced launch config table (server card) */
+.kvtable { border-collapse: collapse; }
+.kvtable td { padding: 3px 8px 3px 0; border-bottom: 1px solid var(--outline-variant, #333); vertical-align: top; }
+.kvtable td:first-child { white-space: nowrap; opacity: .8; }
+.kvtable td.hint { font-family: var(--mono, ui-monospace, monospace); font-size: .75rem; }

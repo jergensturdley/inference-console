@@ -205,6 +205,16 @@ def api_start(b: StartBody):
         rpc=remote_engines.rpc_endpoints() if b.rpc else "",
     )
 
+@status_router.get("/api/server/deduce")
+def api_server_deduce():
+    """The launch profile the running server corresponds to (works for one started outside
+    the panel: argv, LLAMA_ARG_* env and /props)."""
+    return MGR.deduce()
+
+@control_router.post("/api/server/deduce/save")
+def api_server_deduce_save():
+    return MGR.save_deduced()
+
 @control_router.post("/api/server/stop")
 def api_stop():
     return MGR.stop()

@@ -222,11 +222,76 @@ class ServerManager:
                 pass
             out.append({"pid": int(pdir.name), "port": port, "model": model,
                         "alias": Path(model).stem, "preset": preset, "host": host,
-                        "started_at": started_at, "external": external,
+                        "started_at": started_at, "external": external, "argv": argv,
                         **({"unit": unit[0], "user_unit": unit[1]} if unit else {})})
         # the panel's own build first, then servers on llama ports, then unit-run ones
         out.sort(key=lambda c: (c["external"], "unit" in c, c["port"]))
         return out
+
+    def deduce(self) -> dict:
+        """The launch profile the running server corresponds to, from its argv, its
+        LLAMA_ARG_* environment and its /props (see launch_deduce)."""
+        import launch_deduce
+        i = self.info
+        pid = i.get("pid")
+        if not pid or not _pid_alive(pid):
+            raise HTTPException(409, "no llama-server is running")
+        try:
+            raw = Path(_PROC_ROOT, str(int(pid)), "cmdline").read_bytes()
+            argv = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        except OSError:
+            argv = shlex.split(i.get("cmd") or "") if i.get("cmd") else []
+        if not argv:
+            raise HTTPException(409, "the running server's command line can't be read")
+        env: dict[str, str] = {}
+        try:
+            for kv in Path(_PROC_ROOT, str(int(pid)), "environ").read_bytes().split(b"\0"):
+                k, _, v = kv.decode(errors="replace").partition("=")
+                if k.startswith("LLAMA_ARG_") or k == "LLAMA_API_KEY":
+                    env[k] = v
+        except OSError:
+            pass   # another user's process: argv alone
+        props = None
+        try:
+            r = httpx.get(f"http://127.0.0.1:{i['port']}/props", timeout=2.0)
+            if r.status_code == 200:
+                props = r.json()
+        except Exception:
+            pass
+        try:
+            igd = igpu_device()[0]
+        except Exception:
+            igd = None
+        d = launch_deduce.deduce(argv, env, props, igpu_device=igd)
+        model = d["model"] or (props or {}).get("model_path") or i.get("model") or ""
+        saved = _read_json(LAUNCH_PROFILES_PATH, {}).get(model)
+        d.update(model=model, saved=saved, diff=launch_deduce.diff(saved, d["profile"]),
+                 unit=i.get("unit"), external=bool(i.get("external")),
+                 own_binary=os.path.realpath(d["binary"]) == os.path.realpath(str(CFG.get("server_binary") or BIN)))
+        return d
+
+    def save_deduced(self) -> dict:
+        d = self.deduce()
+        if not d["model"]:
+            raise HTTPException(409, "the running server's model path is unknown")
+        prof = dict(d["profile"], updated_at=time.time(),
+                    deduced_from={"unit": d.get("unit"), "binary": d["binary"], "ts": time.time()})
+        profs = _read_json(LAUNCH_PROFILES_PATH, {})
+        profs[d["model"]] = prof
+        _write_json(LAUNCH_PROFILES_PATH, profs)
+        self.log(f"saved the running server's launch config as {Path(d['model']).name}'s launch profile")
+        return {"model": d["model"], "profile": prof}
+
+    def _remember_deduced(self, cand: dict) -> None:
+        """First sight of an outside server: give its model a launch profile when it has none,
+        so the launch form opens with the settings it is actually running with."""
+        try:
+            model = cand.get("model") or ""
+            if not model or model in _read_json(LAUNCH_PROFILES_PATH, {}):
+                return
+            self.save_deduced()
+        except Exception as e:   # never let this break adoption
+            self.log(f"could not deduce the launch config: {e}")
 
     def log(self, line):
         self.logbuf.append(f"[{time.strftime('%H:%M:%S')}] {_redact_cmd(line)}")
@@ -388,6 +453,9 @@ class ServerManager:
                     self.info["external"] = True
                 if cand.get("unit"):
                     self.info["unit"], self.info["user_unit"] = cand["unit"], cand["user_unit"]
+                if cand.get("argv"):
+                    self.info["cmd"] = _redact_cmd(shlex.join(cand["argv"]))
+                    self._remember_deduced(cand)
                 self.last_active = time.time()
                 self._save_state()
                 self.log("adopted running server pid=%s port=%s model=%s (discovered)"
@@ -529,7 +597,11 @@ class ServerManager:
         args += launch_knobs.extra_args({"draft": draft, "knobs": knobs or {}},
                                         launch_knobs.knob_caps(binary, caps))
         if extra_args:
-            args += extra_args.split()
+            # quoted values (e.g. a deduced --chat-template-kwargs '{"a": 1}') stay one token
+            try:
+                args += shlex.split(extra_args)
+            except ValueError:
+                args += extra_args.split()
         if rpc is True:   # saved profiles / launch_opts keep the checkbox; resolve hosts now
             rpc = remote_engines.rpc_endpoints()
         args += remote_engines.rpc_args(rpc if isinstance(rpc, str) else "", caps)   # EXPERIMENTAL (F4)
