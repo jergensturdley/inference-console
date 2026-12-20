@@ -59,6 +59,18 @@ proxy.py, which read the panel module at call time. Setting `panel.X` (monkeypat
 rebinds X in every package module holding the same object, so the code keeps the
 single-namespace behaviour it was written for. tests/test_package_facade.py pins this.
 
+## Demo server and screenshots
+
+`scripts/demo_server.py` runs the panel on mock data (temp HOME, a fake model
+library, fake GPU vitals and telemetry, the test suite's ComfyUI double), so UI
+work and screenshots never show a real machine. `scripts/docs_screenshots.py`
+regenerates `docs/img/` from it.
+
+```bash
+python scripts/demo_server.py            # http://127.0.0.1:8899/demo-login
+python scripts/docs_screenshots.py
+```
+
 ## Tests
 
 ```bash
