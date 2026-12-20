@@ -2206,7 +2206,7 @@ function drawMaya(s,list){
         const ab=c.ablate||{},abOn=isRun&&s.ablate?s.ablate.default:!!ab.default;
         const abHtml=ab.available
           ?'<label class="switch maya-ab" title="Refusal ablation: projects the model\'s refusal direction out of every answer. '
-            +(isRun&&s.state==='ready'?'Applies now, no restart.':'Applies from the next start.')
+            +(isRun&&s.state==='ready'?'Applies now without a restart when it can; otherwise from the next start.':'Applies from the next start.')
             +' A request can still send ablate: true or false to override."><input type="checkbox" data-mablate'+(abOn?' checked':'')+'><span class="track"></span><span class="hint">Ablation</span></label>'
           :'';
         let act;
@@ -2250,7 +2250,7 @@ $('#mayaconfigs').addEventListener('change',async e=>{
   const row=cb.closest('[data-mpath]'),on=cb.checked;
   cb.disabled=true;
   try{const r=await post('/api/maya/ablate',{config:row.dataset.mpath,on});
-    toast('Ablation '+(on?'on':'off')+' for '+row.dataset.mname+(r.live?'':' · applies from the next start'),'ok');
+    toast('Ablation '+(on?'on':'off')+' for '+row.dataset.mname+' · '+r.note,'ok',r.live?4000:8000);
     MLIST=null;await loadMaya()}
   catch(err){cb.checked=!on;toast('Ablation: '+err.message,'err',9000)}
   finally{cb.disabled=false}

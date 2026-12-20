@@ -122,17 +122,45 @@ def test_ablate_live_goes_through_maya(tmp_path, monkeypatch):
     sent = {}
 
     def fake_post(url, json=None, headers=None, timeout=None):
+        if json.get("dry_run"):
+            return httpx.Response(200, json={"command": {"args": list(raw["args"])}})
         sent.update(url=url, body=json, headers=headers)
-        return httpx.Response(202, json={"changed": True})
+        return httpx.Response(202, json={"changed": False})
     monkeypatch.setattr(MY.httpx, "post", fake_post)
     out = mgr.set_ablate("maya-x", True)
     assert out["live"] is True and sent["url"].endswith(":8097/api/models/settings")
     assert sent["body"] == {"file": "maya-x.json", "settings": {"ablate": True}}
     assert sent["headers"] == {"Authorization": "Bearer k1"}
-    assert "default" not in json.loads(cfg.read_text())["ablate"]      # Maya saves it itself
+    # written before Maya is told, so Maya finds nothing to save and does not restart
+    assert json.loads(cfg.read_text())["ablate"]["default"] is True
 
 
 def test_ablate_switch_wired():
     from pathlib import Path
     js = (Path(__file__).resolve().parents[1] / "web" / "static" / "app.js").read_text()
     assert "post('/api/maya/ablate'" in js and "data-mablate" in js
+
+
+def test_ablate_not_live_when_maya_would_restart(tmp_path, monkeypatch):
+    import json
+    d = tmp_path / "dir.gguf"
+    d.write_bytes(b"x")
+    raw = {"args": ["--serve", "--reserve-gb", "3.0"], "ablate": {"file": str(d)}}
+    cfg = tmp_path / "maya-x.json"
+    cfg.write_text(json.dumps(raw))
+    mgr = MY.MayaMgr.__new__(MY.MayaMgr)
+    pub = {"id": "maya-x", "ablate": MY._maya_ablate_info(raw, raw["args"])}
+    monkeypatch.setattr(mgr, "_find_config", lambda ref: (cfg, raw, pub), raising=False)
+    monkeypatch.setattr(mgr, "status", lambda refresh=False: {"running": True, "state": "ready", "port": 8097,
+                                                             "config_path": str(cfg)}, raising=False)
+    monkeypatch.setattr(mgr, "_invalidate", lambda: None, raising=False)
+    calls = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        calls.append(json)
+        return httpx.Response(200, json={"command": {"args": ["--serve", "--reserve-gb", "3"]}})
+    monkeypatch.setattr(MY.httpx, "post", fake_post)
+    out = mgr.set_ablate("maya-x", True)
+    assert out["live"] is False and "restart" in out["note"]
+    assert all(c.get("dry_run") for c in calls)                         # never the real save
+    assert json.loads(cfg.read_text())["ablate"]["default"] is True

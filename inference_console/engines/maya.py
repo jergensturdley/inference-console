@@ -606,9 +606,10 @@ class MayaMgr:
         return argv, env, base_dir
 
     def set_ablate(self, config_ref: str, on: bool) -> dict:
-        """Turn the refusal-ablation default on or off for a config. A running, ready Maya gets it live through its
-        own Models API (no restart; it also saves the config); otherwise the config file is edited and the change
-        applies from the next start. Requests can still pass `ablate: true|false` to override."""
+        """Turn the refusal-ablation default on or off for a config. The config file is written first; a running,
+        ready Maya is then told through its own Models API, which updates the live default. Because the file already
+        holds the value, Maya sees no change to save and does not restart (maya.py runs it with
+        MAYA_RESTART_ON_UPDATE, which restarts on any saved change). Requests can still pass `ablate: true|false`."""
         found = self._find_config(config_ref)
         if not found:
             raise HTTPException(404, f"Maya config not found: {config_ref}")
@@ -620,25 +621,37 @@ class MayaMgr:
         st = self.status(refresh=True)
         live = bool(st.get("running") and st.get("state") == "ready" and st.get("config_path")
                     and Path(st["config_path"]).resolve() == cfg_path.resolve())
+        new_raw = _maya_set_ablate_default(raw, bool(on))
         if live:
             key = str(raw.get("api_key") or "").split(",")[0].strip()
+            hdr = {"Authorization": f"Bearer {key}"} if key else {}
+            url = f"http://127.0.0.1:{st['port']}/api/models/settings"
+            body = {"file": cfg_path.name, "settings": {"ablate": bool(on)}}
+            # Maya restarts (MAYA_RESTART_ON_UPDATE, set by maya.py) when a save changes the engine's command; its own
+            # save can tidy args (e.g. "3.0" -> "3"). Ask for the command first and go live only if it is unchanged.
             try:
-                r = httpx.post(f"http://127.0.0.1:{st['port']}/api/models/settings",
-                               json={"file": cfg_path.name, "settings": {"ablate": bool(on)}},
-                               headers={"Authorization": f"Bearer {key}"} if key else {}, timeout=15)
+                dry = httpx.post(url, json=dict(body, dry_run=True), headers=hdr, timeout=15)
+                cmd = (dry.json().get("command") or {}) if dry.status_code < 400 else {}
+            except (httpx.HTTPError, ValueError):
+                cmd = {}
+            if [str(x) for x in (cmd.get("args") or [])] != [str(x) for x in (raw.get("args") or [])]:
+                live = False
+        _atomic_write(cfg_path, json.dumps(new_raw, indent=2) + "\n")
+        if live:
+            try:
+                r = httpx.post(url, json=body, headers=hdr, timeout=15)
             except httpx.HTTPError as e:
-                raise HTTPException(502, f"Maya did not take the change: {e}")
+                raise HTTPException(502, f"saved for Maya's next start, but the running model did not take it: {e}")
             if r.status_code >= 400:
                 try:
                     msg = (r.json().get("error") or {}).get("message") or r.text
                 except ValueError:
                     msg = r.text
-                raise HTTPException(502, f"Maya refused the change: {str(msg)[:240]}")
-        else:
-            _atomic_write(cfg_path, json.dumps(_maya_set_ablate_default(raw, bool(on)), indent=2) + "\n")
+                raise HTTPException(502, f"saved for Maya's next start, but the running model refused it: {str(msg)[:240]}")
         self._invalidate()
         return {"ok": True, "config_id": pub["id"], "ablate": bool(on), "live": live,
-                "note": "applies now" if live else "applies from the next start"}
+                "note": "applies now" if live else ("applies from the next start" + (
+                    " (applying it now would restart Maya)" if st.get("running") else ""))}
 
     @_engine_locked
     def start(self, config_ref: str) -> dict:
