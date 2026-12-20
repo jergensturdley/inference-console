@@ -4552,11 +4552,12 @@ function igProgressHtml(j){
 }
 function igJobCard(j){
   const st=j.st||{},state=st.state||'queued',el=((j.end||Date.now())-j.t0)/1000;
-  const tone={done:'ok',error:'err',running:'acc',queued:'mut',unknown:'warn',cancelled:'mut'}[state]||'mut';
+  const tone={done:'ok',error:'err',running:'acc',queued:'mut',unknown:'warn',lost:'warn',cancelled:'mut'}[state]||'mut';
   const imgs=(st.outputs||[]).filter(o=>o.kind==='images').map(o=>igShotHtml(j.host,o,j.id)).join('');
   return '<div class="ig-job" data-igjob="'+esc(j.id)+'"><div class="kvs" style="margin-bottom:6px"><span class="tag '+tone+'">'+esc(state)+(st.position?' #'+st.position:'')+'</span>'
     +'<span class="tag mut">'+esc((st.secs!=null?st.secs:el.toFixed(0)))+' s</span>'
     +(j.seed!=null?'<span class="tag mut" title="Seed">seed '+esc(j.seed)+'</span>':'')
+    +(!j.end&&(state==='queued'||state==='running')?'<button type="button" class="btn xs" data-igcancel="'+esc(j.id)+'" title="Cancel this job" aria-label="Cancel this job">×</button>':'')
     +'<span class="hint" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(j.label)+'">'+esc(j.label)+'</span></div>'
     +(state==='running'||state==='queued'?igProgressHtml(j):'')
     +(st.error?'<p class="hint" style="color:var(--err);word-break:break-word">'+esc(st.error)+'</p>':'')
@@ -4588,6 +4589,7 @@ async function igPollJobs(){
       j.st=st;
       // unknown = not queued and not in history (deleted from the queue, or the server restarted)
       j.unk=st.state==='unknown'?(j.unk||0)+1:0;
+      if(j.unk>5)j.st=Object.assign({},st,{state:'lost',error:'ComfyUI no longer has this job: it was restarted, or the job was removed from its queue.'});
       if(['done','error','cancelled'].includes(st.state)||j.unk>5){j.end=Date.now();
         if(st.state==='error')toast('Generation failed: '+(st.error||'error'),'err');}
     }catch(e){j.fails=(j.fails||0)+1;if(j.fails>5){j.end=Date.now();j.st={state:'unknown',error:e.message,outputs:[]}}}
@@ -4754,20 +4756,37 @@ $('#ig-go').addEventListener('click',async()=>{
   }catch(e){$('#ig-status').textContent='';toast('Generate failed: '+e.message,'err',15000)}
   b.disabled=false;
 });
+async function igCancelJob(j){
+  try{await post('/api/images/'+encodeURIComponent(j.host)+'/interrupt?prompt_id='+encodeURIComponent(j.id),{})}catch(_){}
+}
 $('#ig-cancel').addEventListener('click',async()=>{
   const live=IG.jobs.filter(j=>!j.end);
-  for(const j of live){try{await post('/api/images/'+encodeURIComponent(j.host)+'/interrupt?prompt_id='+encodeURIComponent(j.id),{})}catch(_){}}
+  if(live.length>1&&!await confirmDlg('Cancel all jobs','Cancel all <b>'+live.length+'</b> queued and running jobs? Use × on a job to cancel just that one.','Cancel all',true))return;
+  for(const j of live)await igCancelJob(j);
   toast('Cancel sent for '+live.length+' job'+(live.length>1?'s':''),'info');
   poll('imgjobs',igPollJobs);
 });
+$('#ig-results').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-igcancel]');if(!b)return;
+  const j=IG.jobs.find(x=>x.id===b.dataset.igcancel);if(!j||j.end)return;
+  b.disabled=true;await igCancelJob(j);toast('Cancel sent','info');poll('imgjobs',igPollJobs);
+});
 const IG_STUCK_VRAM=2*1073741824;      // still in use after /free: ComfyUI is holding it
 async function igRestartComfy(r){
-  const busy=r.busy?'<br><b>'+r.busy+' job(s) are queued or running and will be dropped.</b>':'';
-  if(!await confirmDlg('Restart ComfyUI',
-    'Unloading models left <b>'+igGiB(r.vram_used)+'</b> of VRAM in use. On this ROCm setup ComfyUI keeps that memory until its process exits.'
-    +'<br>Restart <code>'+esc(r.unit)+'</code> to release it? It is back in about 10 seconds; the next render reloads its model.'+busy,'Restart',true))return;
+  const why='Unloading models left <b>'+igGiB(r.vram_used)+'</b> of VRAM in use. On this ROCm setup ComfyUI keeps that memory until its process exits.';
+  if(r.busy){
+    // ComfyUI keeps its queue in memory: restarting now would drop every queued render
+    if(!await confirmDlg('Restart ComfyUI after the queue',why
+      +'<br><b>'+r.busy+' job'+(r.busy>1?'s are':' is')+' queued or running.</b> Restart <code>'+esc(r.unit)+'</code> as soon as the queue is empty? Nothing queued is lost.',
+      'Restart when idle'))return;
+    try{await post(igU('/restart'),{when_idle:true});toast('ComfyUI will restart once its queue is empty','ok',8000)}
+    catch(e){toast('Could not schedule the restart: '+e.message,'err',10000)}
+    return;
+  }
+  if(!await confirmDlg('Restart ComfyUI',why
+    +'<br>Restart <code>'+esc(r.unit)+'</code> to release it? It is back in about 10 seconds; the next render reloads its model.','Restart',true))return;
   toast('Restarting '+r.unit+'…','info');
-  try{const x=await post(igU('/restart'),{force:!!r.busy});toast('ComfyUI restarted: '+igGiB(x.vram_used)+' in use'+(x.freed?', '+igGiB(x.freed)+' released':''),'ok',8000)}
+  try{const x=await post(igU('/restart'),{});toast('ComfyUI restarted: '+igGiB(x.vram_used)+' in use'+(x.freed?', '+igGiB(x.freed)+' released':''),'ok',8000)}
   catch(e){toast('Restart failed: '+e.message,'err',10000)}
   setTimeout(igLoadHosts,1000);
 }

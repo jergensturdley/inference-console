@@ -933,3 +933,65 @@ def test_comfy_unit_matches_port(monkeypatch, tmp_path):
     assert IG.comfy_unit({"id": "b", "base_url": "http://127.0.0.1:8188", "kind": "comfyui"}) == "other.service"
     IG._UNIT_CACHE.clear()
     assert IG.comfy_unit({"id": "c", "base_url": "http://127.0.0.1:9999", "kind": "comfyui"}) is None
+
+
+def test_lost_job_is_not_running_forever(env, monkeypatch):
+    """A job ComfyUI lost (restart) started on the websocket and never finished: it reads as
+    running only for a short grace, then unknown, so the UI can mark it lost."""
+    c, fake = env
+    hid = _add(c)
+    pid = c.post(f"/api/images/{hid}/generate", json={"api": EXPECTED_API}).json()["jobs"][0]["prompt_id"]
+    w = IP.Watcher("http://comfy.test:8188", connect=lambda *a, **k: None)
+    w.track(pid, EXPECTED_API)
+    w.handle(json.dumps({"type": "execution_start", "data": {"prompt_id": pid}}))
+    monkeypatch.setattr(IG, "watcher", lambda h, create=True: w)
+    fake.pending.clear()                           # ComfyUI restarted: queue and history gone
+    assert c.get(f"/api/images/{hid}/jobs/{pid}").json()["state"] == "running"    # within the grace
+    monkeypatch.setattr(IG, "LOST_GRACE_S", 0.0)
+    assert c.get(f"/api/images/{hid}/jobs/{pid}").json()["state"] == "unknown"
+    w.handle(json.dumps({"type": "execution_success", "data": {"prompt_id": pid}}))
+    assert c.get(f"/api/images/{hid}/jobs/{pid}").json()["state"] == "running"    # finished, history pending
+
+
+def test_history_and_job_hide_deleted_files(env, monkeypatch, tmp_path):
+    c, fake = env
+    hid = _add(c)
+    pid = c.post(f"/api/images/{hid}/generate", json={"api": EXPECTED_API}).json()["jobs"][0]["prompt_id"]
+    fake.finish(pid)
+    imgs = fake.history[pid]["outputs"]["10"]["images"]
+    imgs.append(dict(imgs[0], filename="second_00002_.png"))     # a run with two images
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / imgs[1]["filename"]).write_bytes(PNG)                 # the first one was deleted
+    monkeypatch.setattr(IG, "local_output_dir", lambda h: out)
+    items = c.get(f"/api/images/{hid}/history").json()["items"]
+    assert [o["filename"] for o in items[0]["outputs"]] == ["second_00002_.png"]
+    job = c.get(f"/api/images/{hid}/jobs/{pid}").json()
+    assert [o["filename"] for o in job["outputs"]] == ["second_00002_.png"]
+    monkeypatch.setattr(IG, "local_output_dir", lambda h: None)  # remote: nothing to check against
+    assert len(c.get(f"/api/images/{hid}/history").json()["items"][0]["outputs"]) == 2
+
+
+def test_restart_when_idle_keeps_the_queue(env, monkeypatch):
+    c, fake = env
+    hid = _add(c)
+    monkeypatch.setattr(IG, "comfy_unit", lambda h: "comfyui.service")
+    monkeypatch.setattr(IG, "RESTART_POLL_S", 0.05)
+    calls = []
+    monkeypatch.setattr(IG, "_systemctl", lambda *a, timeout=30: calls.append(a) or
+                        __import__("types").SimpleNamespace(returncode=0, stdout="", stderr=""))
+    fake.pending.append([1, "queued-job", {}, {}, []])
+    r = c.post(f"/api/images/{hid}/restart", json={"when_idle": True}).json()
+    assert r["scheduled"] and r["busy"] == 1
+    assert c.post(f"/api/images/{hid}/restart", json={"when_idle": True}).json()["scheduled"]   # no duplicate
+    time.sleep(0.4)
+    assert not calls, "restarted with a job still queued"
+    fake.pending.clear()
+    for _ in range(60):
+        if calls:
+            break
+        time.sleep(0.05)
+    assert calls == [("restart", "comfyui.service")]
+    js = (REPO / "web" / "static" / "app.js").read_text()
+    assert "when_idle:true" in js and "data-igcancel" in js and "'Cancel all jobs'" in js
+    assert "force:!!r.busy" not in js

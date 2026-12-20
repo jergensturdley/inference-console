@@ -126,7 +126,8 @@ class Watcher:
             self._jobs[prompt_id] = {
                 "classes": {str(k): v.get("class_type") for k, v in prompt.items() if isinstance(v, dict)},
                 "total": len(prompt), "done": set(), "step": 0, "steps": 0, "node": None,
-                "preview": None, "mime": None, "seq": 0, "started": None, "finished": None}
+                "preview": None, "mime": None, "seq": 0, "started": None, "finished": None,
+                "seen": None}
 
     def _prune(self):
         now = time.monotonic()
@@ -145,7 +146,8 @@ class Watcher:
                     "node_class": j["classes"].get(str(node)) if node is not None else None,
                     "nodes_done": len(j["done"]), "nodes_total": j["total"],
                     "preview_seq": j["seq"], "live": self.connected.is_set(),
-                    "started": j["started"] is not None, "finished": j["finished"] is not None}
+                    "started": j["started"] is not None, "finished": j["finished"] is not None,
+                    "seen_s": None if j["seen"] is None else round(time.monotonic() - j["seen"], 1)}
 
     def preview(self, prompt_id: str) -> tuple[bytes, str] | None:
         with self._lock:
@@ -171,6 +173,8 @@ class Watcher:
         pid = data.get("prompt_id")
         with self._lock:
             j = self._jobs.get(pid) if pid else None
+            if j is not None:
+                j["seen"] = time.monotonic()
             if t == "execution_start" and j is not None:
                 self._current = pid
                 j["started"] = time.monotonic()

@@ -1032,14 +1032,20 @@ def _outputs(entry: dict) -> list[dict]:
     return files
 
 
+LOST_GRACE_S = 20.0     # how long "left the queue, not in history yet" may last
+
+
 def job_status(h: dict, prompt_id: str) -> dict:
     st = _job_status(h, prompt_id)
     w = watcher(h, create=False)
     snap = w.snapshot(prompt_id) if w else None
     if snap and st["state"] in ("running", "queued", "unknown"):
         # ComfyUI drops a prompt from /queue a moment before /history has it: the websocket
-        # already knows it ran, so report it as still running instead of "unknown"
-        if st["state"] == "unknown" and (snap["started"] or snap["finished"]):
+        # already knows it ran, so report it as still running instead of "unknown". Only for a
+        # moment, though: a job ComfyUI lost (restart, crash) also started and never finished,
+        # and must not show as running forever.
+        recent = snap.get("seen_s") is not None and snap["seen_s"] < LOST_GRACE_S
+        if st["state"] == "unknown" and (snap["finished"] or (snap["started"] and recent)):
             st["state"] = "running"
         st["progress"] = snap
     return st
@@ -1057,7 +1063,9 @@ def _job_status(h: dict, prompt_id: str) -> dict:
         times = [t for t in times if isinstance(t, (int, float))]
         state = "done" if st.get("status_str") == "success" else "error" if st.get("status_str") == "error" \
             else "done" if st.get("completed") else "running"
-        out = {"state": state, "outputs": _outputs(e)}
+        base = local_output_dir(h)
+        out = {"state": state, "outputs": [o for o in _outputs(e) if base is None or o["type"] != "output"
+                                           or (base / o["subfolder"] / o["filename"]).is_file()]}
         if len(times) >= 2:
             out["secs"] = round((max(times) - min(times)) / 1000, 1)
         if err:
@@ -1165,6 +1173,7 @@ class FreeBody(BaseModel):
 
 class RestartBody(BaseModel):
     force: bool = False               # restart even with jobs queued or running
+    when_idle: bool = False           # wait for the queue to empty, then restart
 
 
 def public_host(h: dict, status: dict | None = None) -> dict:
@@ -1423,9 +1432,12 @@ def api_history(host_id: str, limit: int = 24):
     if _is_a1(h):
         return {"items": image_a1111.history(h, max(1, min(200, limit)))}
     hist = _json(h, "GET", f"/history?max_items={max(1, min(200, limit))}")
+    base = local_output_dir(h)
     items = []
     for pid, e in (hist or {}).items():
-        outs = [o for o in _outputs(e) if o["type"] == "output" and o["kind"] == "images"]
+        outs = [o for o in _outputs(e) if o["type"] == "output" and o["kind"] == "images"
+                # a deleted image stays in ComfyUI's history while its run has other outputs
+                and (base is None or (base / o["subfolder"] / o["filename"]).is_file())]
         if not outs:
             continue
         st = e.get("status") or {}
@@ -1820,8 +1832,50 @@ def api_restart(host_id: str, b: RestartBody):
     if not unit:
         raise HTTPException(409, f"{h['name']} is not a systemd user service on this machine, so the panel cannot restart it")
     busy = _busy(h)
+    if busy and b.when_idle:
+        return _restart_when_idle(h, unit, busy)
     if busy and not b.force:
         raise HTTPException(409, f"{h['name']} has {busy} job(s) queued or running; restarting would drop them")
+    return _restart_now(h, unit)
+
+
+_PENDING_RESTART: dict[str, float] = {}     # host id -> when the deferred restart was asked for
+PENDING_RESTART_MAX_S = 6 * 3600
+
+
+def _restart_when_idle(h: dict, unit: str, busy: int) -> dict:
+    """Restart once ComfyUI's queue is empty, so queued renders are not dropped."""
+    with _lock:
+        if h["id"] in _PENDING_RESTART:
+            return {"ok": True, "scheduled": True, "unit": unit, "busy": busy}
+        _PENDING_RESTART[h["id"]] = time.time()
+
+    def run():
+        try:
+            idle = 0
+            while time.time() - _PENDING_RESTART.get(h["id"], 0) < PENDING_RESTART_MAX_S:
+                time.sleep(RESTART_POLL_S)
+                if _busy(h) == 0:
+                    idle += 1
+                    if idle >= 2:          # two empty reads in a row: not between two submits
+                        try:
+                            _restart_now(h, unit)
+                        except HTTPException:
+                            pass
+                        return
+                else:
+                    idle = 0
+        finally:
+            with _lock:
+                _PENDING_RESTART.pop(h["id"], None)
+    threading.Thread(target=run, daemon=True, name="comfy-restart-when-idle").start()
+    return {"ok": True, "scheduled": True, "unit": unit, "busy": busy}
+
+
+RESTART_POLL_S = 5.0
+
+
+def _restart_now(h: dict, unit: str) -> dict:
     before = _vram(h)
     r = _systemctl("restart", unit, timeout=90)
     if r.returncode != 0:
