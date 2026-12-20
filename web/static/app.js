@@ -2169,8 +2169,17 @@ function drawMaya(s,list){
       +(s.engine==='hy4'?'<span class="tag warn" title="Hy4 serves one request at a time">1 req/time</span>':'')
       +'<button class="btn xs" data-copy="http://127.0.0.1:'+s.port+'/v1">Copy base URL</button>'+proxyCopyBtn()
       +(mLanUrl?'<span class="tag ok">LAN · '+esc(mLanUrl)+'</span><button class="btn xs" data-copy="'+esc(mLanUrl)+'">Copy LAN URL</button>':'');
+    if(s.state==='loading'){
+      const up=s.uptime?fmtUp(s.uptime):'';
+      $('#mayadetail').insertAdjacentHTML('afterbegin','<div class="maya-loading"><b>Loading '+esc(s.model_name||'')+(up?' · '+up:'')+'</b>'
+        +(s.load_note?'<span class="hint">'+esc(s.load_note)+'</span>':'')
+        +(s.memory_note?'<span class="maya-mem">'+esc(s.memory_note)+'</span>':'')+'</div>');
+    }
   }else{
-    $('#mayadetail').innerHTML='<span class="hint">Maya is stopped. Choose a config below to start serving.</span>';
+    const le=s.last_exit;
+    $('#mayadetail').innerHTML=le&&le.error
+      ?'<div class="maya-loading err"><b>'+esc(le.model_name||'Maya')+' stopped'+(le.uptime?' after '+fmtUp(le.uptime):'')+'</b><span class="mono">'+esc(le.error)+'</span><span class="hint">Full output in the engine log below.</span></div>'
+      :'<span class="hint">Maya is stopped. Start a config below.</span>';
   }
 
   if(list){
@@ -2187,19 +2196,20 @@ function drawMaya(s,list){
           '<span class="tag mut">'+n0(c.ctx)+' ctx</span>',
           '<span class="tag mut">:'+esc(c.port)+'</span>',
           c.dir_size_h?'<span class="tag mut">'+esc(c.dir_size_h)+'</span>':'',
-          c.mtp?'<span class="tag ok">MTP</span>':'',
+          c.mtp?'<span class="tag" title="Speculative drafting on'+(c.mtp_file?' with '+esc(String(c.mtp_file).split('/').pop()):' (the model\'s built-in MTP head)')+'">drafting</span>':'<span class="tag mut" title="--drafting off">no drafting</span>',
           c.reasoning_effort?'<span class="tag mut">think:'+esc(c.reasoning_effort)+'</span>':'',
           c.key_set?'<span class="tag mut mono" title="API key set (server-side)">key '+esc(c.key_masked)+'</span>':'',
           c.concurrency_note?'<span class="tag warn">'+esc(c.concurrency_note)+'</span>':'',
-          isRun?'<span class="tag ok">running</span>':'',
-          !c.available?'<span class="tag err">binary missing</span>':'',
+          isRun?'<span class="tag '+(s.state==='ready'?'ok':'warn')+'">'+(s.state==='ready'?'serving':'loading')+'</span>':'',
         ].filter(Boolean).join(' ');
-        return '<label class="frow" style="align-items:flex-start;padding:10px 11px">'
-          +'<input type="radio" name="mcfg" value="'+esc(c.path)+'"'+(c.path===MSEL?' checked':'')+'>'
+        let act;
+        if(isRun)act='<button class="btn sm danger" data-mact="stop">'+(s.state==='ready'?'Stop':'Cancel load')+'</button>';
+        else if(!c.available)act='<span class="hint maya-miss" title="'+esc(c.missing||'')+'">Engine not built:<br><span class="mono">'+esc(String(c.missing||'').split('/').pop())+'</span></span>';
+        else act='<button class="btn sm '+(s.running?'':'primary')+'" data-mact="'+(s.running?'switch':'start')+'">'+(s.running?'Switch to this':'Start')+'</button>';
+        return '<div class="frow maya-cfg'+(isRun?' run':'')+(c.available?'':' off')+'" data-mpath="'+esc(c.path)+'" data-mname="'+esc(c.model_name)+'">'
           +'<span style="flex:1;min-width:0"><b>'+esc(c.model_name)+'</b> <span class="hint mono">'+esc(c.filename)+'</span>'
-          +'<div class="kvs" style="margin-top:4px">'+tags+'</div></span></label>';
+          +'<div class="kvs" style="margin-top:4px">'+tags+'</div></span><span class="maya-act">'+act+'</span></div>';
       }).join('');
-      $$('#mayaconfigs input[name=mcfg]').forEach(r=>r.addEventListener('change',()=>{MSEL=r.value;drawMaya(MAYA||s,MLIST)}));
     }
   }
   const selObj=(MLIST||[]).find(c=>c.path===MSEL);
@@ -2207,6 +2217,7 @@ function drawMaya(s,list){
   $('#mayastart').disabled=!MSEL||!!s.running;
   $('#mayaswitch').disabled=!MSEL||!s.running||selRunning;
   $('#mayastop').disabled=!s.running;
+  $('#mayastop').textContent=s.running&&s.state!=='ready'?'Cancel load':'Stop';
   $('#mayakeybtn').disabled=!s.key_set&&!(selObj&&selObj.key_set);
 }
 async function loadMaya(){
@@ -2227,6 +2238,11 @@ async function refreshMayaLog(){
   }catch(e){}
 }
 $('#mayadetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)copy(b.dataset.copy,'Base URL')});
+$('#mayaconfigs').addEventListener('click',e=>{
+  const b=e.target.closest('[data-mact]');if(!b)return;
+  const row=b.closest('[data-mpath]');MSEL=row.dataset.mpath;
+  ({start:'#mayastart',switch:'#mayaswitch',stop:'#mayastop'})[b.dataset.mact]&&$(({start:'#mayastart',switch:'#mayaswitch',stop:'#mayastop'})[b.dataset.mact]).click();
+});
 $('#mayalogref').addEventListener('click',refreshMayaLog);
 let MAYALOGTEXT='';
 $('#mayalogfilter').addEventListener('input',()=>paintFilteredLog($('#mayalog'),MAYALOGTEXT,'#mayalogfilter','#mayalogauto','#mayalogn'));
@@ -2237,22 +2253,24 @@ $('#mayastart').addEventListener('click',async()=>{
   $('#mayastart').disabled=true;
   try{
     await post('/api/maya/start',{config:MSEL,switch:false});
-    toast('Maya starting — cold start takes 30–60 s','ok');
+    toast('Maya starting. Large models take a few minutes; progress shows at the top of this page','ok',6000);
   }catch(e){toast('Start failed: '+e.message,'err',12000)}
   loadMaya();refreshMayaLog();
 });
 $('#mayaswitch').addEventListener('click',async()=>{
   if(!MSEL)return;
-  if(!await confirmDlg('Switch Maya config','Stop the running Maya server and start the selected config?','Switch',true))return;
+  const to=(MLIST.find(c=>c.path===MSEL)||{}).model_name||'the selected config';
+  if(!await confirmDlg('Switch Maya','Stop <b>'+esc(MAYA&&MAYA.model_name||'the running model')+'</b> and start <b>'+esc(to)+'</b>?','Switch',true))return;
   $('#mayaswitch').disabled=true;
   try{
     await post('/api/maya/switch',{config:MSEL,switch:true});
-    toast('Switching Maya config — cold start takes 30–60 s','ok');
+    toast('Switching Maya. Large models take a few minutes; progress shows at the top of this page','ok',6000);
   }catch(e){toast('Switch failed: '+e.message,'err',12000)}
   loadMaya();refreshMayaLog();
 });
 $('#mayastop').addEventListener('click',async()=>{
-  if(!await confirmDlg('Stop Maya','Stop the running Project Maya server and release VRAM?','Stop',true))return;
+  const loading=MAYA&&MAYA.running&&MAYA.state!=='ready';
+  if(!await confirmDlg(loading?'Cancel Maya load':'Stop Maya',(loading?'Stop loading ':'Stop ')+'<b>'+esc(MAYA&&MAYA.model_name||'Maya')+'</b> and release its GPU memory?',loading?'Cancel load':'Stop',true))return;
   $('#mayastop').disabled=true;
   try{
     const r=await post('/api/maya/stop');
@@ -2791,9 +2809,12 @@ function renderAgentResult(title,data){
 
 function renderAgentLlmChip(lm){
   lm=lm||{};
-  const ltxt=lm.mode==='external'?'LLM: '+lm.model:(lm.mode==='local_fallback'?'LLM: local fallback':'rules only');
-  if($('#ag-llm-chip')){$('#ag-llm-chip').textContent=ltxt;$('#ag-llm-chip').className='tag '+(lm.available?'ok':'mut');}
-  if($('#ag-sb-llm')){$('#ag-sb-llm').textContent=ltxt;$('#ag-sb-llm').className='tag '+(lm.available?'ok':'mut');}
+  const bad=lm.mode==='external'&&lm.last_error;
+  const ltxt=lm.mode==='external'?lm.model+(bad?' · unreachable':''):(lm.mode==='local_fallback'?'local engine':'rules only');
+  const tip=lm.mode==='external'?('Agent LLM: '+lm.model+' at '+(lm.url||'')+(bad?'\nLast call failed: '+lm.last_error:'')+'\nChange it under Optimizer › Agent LLM Provider')
+    :lm.mode==='local_fallback'?'Agent LLM: the model this panel is serving':'No LLM configured: answers come from built-in rules and docs';
+  for(const id of ['#ag-llm-chip','#ag-sb-llm']){const el=$(id);if(!el)continue;
+    el.textContent=ltxt;el.title=tip;el.className='tag ag-llmtag '+(bad?'warn':lm.available?'ok':'mut');}
 }
 
 async function loadAgentStatus(){
@@ -3311,7 +3332,7 @@ $('#ag-menu-toggle')?.addEventListener('click',()=>toggleAgentMenu());
 $('#ag-sb-clear')?.addEventListener('click',async()=>{
   const box=$('#ag-sb-msgs');if(!box)return;
   try{await api('/api/agent/chat',{method:'DELETE'});}catch(e){toast('Clear failed: '+e.message,'err');return}
-  box.innerHTML='<div class="agent-msg bot">Chat cleared. Pick any workflow from <b>Actions Menu</b> or type below.</div>';
+  box.innerHTML='<div class="agent-msg bot">Chat cleared. Pick any workflow from <b>Actions</b> or type below.</div>';
 });
 $('#ag-menu-filter')?.addEventListener('input',e=>renderAgentActionMenu(e.target.value));
 $('#ag-menu-expand-all')?.addEventListener('click',e=>{
@@ -5593,7 +5614,8 @@ function enRows(){
   }
   for(const h of (RM.hosts||[])){
     const s=h.status||{},st=s.state||'unknown';
-    rows.push({name:h.name,kind:'remote',tab:'remote',on:st==='up',tone:st==='up'?'ok':st==='down'?'err':st==='disabled'?'off':'warn',state:st,
+    const local=/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(String(h.base_url||''));   // a local unit watched as a host
+    rows.push({name:h.name,kind:'remote',tab:'remote',on:st==='up',tone:st==='up'?'ok':st==='down'?(local?'off':'err'):st==='disabled'?'off':'warn',state:st==='down'&&local?'stopped':st,
       model:s.model||'',ep:String(h.base_url||'').replace(/^https?:\/\//,''),note:s.live_tok_s!=null?s.live_tok_s+' t/s':''});
   }
   return rows;

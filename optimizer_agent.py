@@ -34,6 +34,38 @@ GOALS = ("fastest", "low_latency", "max_context", "balanced", "low_vram", "multi
 ENGINES = ("llama", "avalon", "strata", "maya")
 
 
+# seconds a tuning trial waits for an engine to answer its health check
+ENGINE_READY_TIMEOUT_S = {"llama": 300.0, "strata": 600.0, "avalon": 900.0, "maya": 900.0}
+
+
+def _net_error(e: Exception, url: str) -> str:
+    """A provider error a person can act on: which address, what failed, what to check."""
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(url).netloc or url
+    except ValueError:
+        host = url
+    name = type(e).__name__
+    if name == "ConnectTimeout":
+        return (f"no answer from {host} (connection timed out): the address is wrong, the server is down, "
+                "or a firewall on that machine blocks the port")
+    if name == "ConnectError":
+        msg = str(e).lower()
+        if "refused" in msg:
+            return f"{host} refused the connection: nothing is listening on that port"
+        if "name or service" in msg or "nodename" in msg or "getaddrinfo" in msg:
+            return f"cannot resolve {host}: check the Base URL"
+        return f"cannot connect to {host}: {e}"
+    if name in ("ReadTimeout", "WriteTimeout", "PoolTimeout"):
+        return (f"{host} accepted the request but did not answer in time: the model may be loading or busy "
+                "with another request")
+    if name == "HTTPStatusError":
+        r = getattr(e, "response", None)
+        code = getattr(r, "status_code", "?")
+        hint = {401: " (wrong or missing API key)", 403: " (key not allowed)", 404: " (check the Base URL path, usually ending in /v1)"}
+        return f"{host} answered HTTP {code}{hint.get(code, '')}"
+    return f"{name}: {e}"
+
 class ThermalLockoutError(RuntimeError):
     """Raised when a launch/tune is refused because the thermal killswitch fired."""
 
@@ -254,14 +286,14 @@ ENGINE_GUIDES: dict[str, dict[str, str]] = {
         "moe": (
             "Project Maya runs MoE models (hy4 / glm engines on ROCm) by keeping hot routed experts in VRAM "
             "and streaming remaining experts from system RAM (logged as 'X of Y routed experts in VRAM'). "
-            "Configs are JSON files in ~/project-maya with `exe`, `args`, `ctx`, `--mtp`, `reasoning_effort`, and `sampling`."
+            "Configs are JSON files in ~/project-maya with `exe`, `args`, `ctx`, `reasoning_effort`, and `sampling`. Drafting is `--drafting auto|on|off|mtp|lookup` in `args`; `--mtp FILE` only names a separate drafter GGUF and must never appear without its file."
         ),
         "speed": (
-            "Maya speed tuning: enable `--mtp` in `args` when supported by the config, set `reasoning_effort` to `low` "
+            "Maya speed tuning: keep drafting on (`--drafting auto`), set `reasoning_effort` to `low` "
             "for snappy responses, and keep `ctx` moderate (32k-65k) so more routed experts stay resident in GPU VRAM."
         ),
         "oom": (
-            "Maya OOM recovery: disable `--mtp` to reclaim draft buffer VRAM, reduce `--ctx` / context length, "
+            "Maya OOM recovery: `--drafting off` reclaims draft buffer VRAM, reduce `--ctx` / context length, "
             "and verify no other engine (llama.cpp / Avalon / Strata) is holding GPU VRAM. Never bind port 8080."
         ),
     },
@@ -1735,22 +1767,22 @@ class OptimizerAgent:
             ctx = min(cur_ctx, 32768)
             mtp = True
             reasoning = "low"
-            notes.append("Enabled `--mtp` and set `reasoning_effort: low` with 32k ctx to keep more routed experts resident in VRAM.")
+            notes.append("Kept speculative drafting on (`--drafting auto`) and set `reasoning_effort: low` with 32k ctx to keep more routed experts resident in VRAM.")
         elif goal == "low_latency":
             ctx = min(cur_ctx, 16384)
             mtp = True
             reasoning = "low"
-            notes.append("Trimmed context to 16k with `--mtp` enabled for minimal TTFT and maximum VRAM expert residency.")
+            notes.append("Trimmed context to 16k with drafting on for minimal TTFT and maximum VRAM expert residency.")
         elif goal == "max_context":
             ctx = max(cur_ctx, 131072)
             mtp = False
             reasoning = chosen.get("reasoning_effort") or "medium"
-            notes.append("Disabled `--mtp` to free draft VRAM for a deeper KV cache window (131k+).")
+            notes.append("Turned drafting off (`--drafting off`) to free draft VRAM for a deeper KV cache window (131k+).")
         elif goal == "low_vram":
             ctx = min(cur_ctx, 16384)
             mtp = False
             reasoning = "low"
-            notes.append("Disabled `--mtp` and reduced context to 16k to minimize GPU VRAM and thermals.")
+            notes.append("Turned drafting off and reduced context to 16k to minimize GPU VRAM and thermals.")
         else:  # balanced / multi_user
             ctx = max(32768, min(cur_ctx, 65536))
             mtp = bool(chosen.get("mtp", True))
@@ -1807,10 +1839,26 @@ class OptimizerAgent:
         # Update --mtp and --ctx / -c in args list if present, plus top-level ctx & reasoning_effort
         args = list(updated.get("args") or []) if isinstance(updated.get("args"), list) else []
         if "mtp" in cfg:
-            want_mtp = bool(cfg["mtp"])
-            args = [a for a in args if str(a) != "--mtp"]
-            if want_mtp:
-                args.append("--mtp")
+            # Maya drafting: `--drafting auto|on|off|mtp|...`; `--mtp FILE` names a separate drafter
+            # GGUF and is never written without its file (a bare `--mtp` makes the engine exit).
+            want_mtp = bool(cfg["mtp"]) and str(cfg["mtp"]).lower() != "off"
+            args = [str(a) for a in args]
+            mode_i = next((i for i, a in enumerate(args) if a == "--drafting" and i + 1 < len(args)), None)
+            if mode_i is not None:
+                cur = args[mode_i + 1].lower()
+                if want_mtp and cur == "off":
+                    args[mode_i + 1] = "auto"
+                elif not want_mtp:
+                    args[mode_i + 1] = "off"
+            elif not want_mtp:
+                args += ["--drafting", "off"]
+            # a bare --mtp left by older builds of this tuner: drop it (its file, if any, stays paired)
+            clean = []
+            for i, a in enumerate(args):
+                if a == "--mtp" and (i + 1 >= len(args) or args[i + 1].startswith("--")):
+                    continue
+                clean.append(a)
+            args = clean
         if cfg.get("ctx"):
             ctx_val = int(cfg["ctx"])
             updated["ctx"] = ctx_val
@@ -2439,13 +2487,17 @@ class OptimizerAgent:
         self,
         engine: str,
         launch_res: dict[str, Any] | None = None,
-        timeout: float = 180.0,
+        timeout: float | None = None,
         poll_interval: float = 0.5,
         honor_cancel: bool = True,
     ) -> tuple[bool, str]:
         """Wait until a freshly launched engine passes its health check (or exits/times out).
 
-        honor_cancel=False is used by the rollback path, which runs after a cancel."""
+        honor_cancel=False is used by the rollback path, which runs after a cancel. The default
+        timeout follows the engine: Maya and Avalon load 100B-class MoE models whose expert tier
+        is read into RAM, which takes several minutes on a busy box."""
+        if timeout is None:
+            timeout = ENGINE_READY_TIMEOUT_S.get(engine, 180.0)
         t0 = time.time()
 
         class _NeverSet:
@@ -2523,7 +2575,9 @@ class OptimizerAgent:
                     self._tune_log(f"Maya ready in {round(time.time() - t0, 1)}s.")
                     return True, ""
                 if not st.get("running") and (time.time() - t0) > 3.0:
-                    return False, f"Maya exited before becoming ready (state={st.get('state')})"
+                    tail = self._engine_log_tail("maya", lines=30)
+                    errs = [ln.strip() for ln in tail.splitlines() if re.search(r"error|fail|exited", ln, re.I)]
+                    return False, "Maya exited before becoming ready" + (f": {errs[-1][:240]}" if errs else f" (state={st.get('state')})")
                 time.sleep(poll_interval)
             return False, f"Maya did not become ready within {int(timeout)}s"
 
@@ -2729,7 +2783,7 @@ class OptimizerAgent:
                 fix_config["mtp"] = False
                 fix_config["ctx"] = max(8192, int(fix_config.get("ctx") or 32768) // 2)
                 fix_config["reasoning_effort"] = "low"
-                steps.append("Disabled Maya `--mtp` draft buffer and halved context to free VRAM for routed experts.")
+                steps.append("Turned Maya drafting off (`--drafting off`) and halved context to free VRAM for routed experts.")
 
         elif pattern_id == "fa_required_for_kv":
             fix_config["fa"] = "on"
@@ -2899,6 +2953,7 @@ class OptimizerAgent:
                 "url": url,
                 "model": model,
                 "key_set": bool(key),
+                "last_error": getattr(self, "_last_llm_error", "") or "",
             }
         if (fallback or provider == "local_fallback") and local:
             # The implicit fallback borrows whatever the user is serving. A small model writes
@@ -2991,7 +3046,7 @@ class OptimizerAgent:
                     if mid:
                         models.append(str(mid))
         except Exception as e:
-            last_err = str(e)
+            last_err = _net_error(e, clean_base)
             # Ollama native /api/tags fallback if /v1/models fails
             if prov == "ollama" or ":11434" in clean_base:
                 try:
@@ -3003,7 +3058,7 @@ class OptimizerAgent:
                             models.append(str(item["name"]))
                     last_err = ""
                 except Exception as e2:
-                    last_err = str(e2)
+                    last_err = _net_error(e2, clean_base)
 
         uniq = sorted(set(models))
         return {
@@ -3137,7 +3192,7 @@ class OptimizerAgent:
                 self._last_llm_error = "Provider returned an empty message content"
             return txt or None
         except Exception as e:
-            self._last_llm_error = f"{type(e).__name__}: {e}"
+            self._last_llm_error = _net_error(e, endpoint)
             return None
 
     def _llm_refine_advice(self, rec: dict[str, Any], user_prompt: str, vit: dict[str, Any]) -> str | None:

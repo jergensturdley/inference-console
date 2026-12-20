@@ -610,11 +610,12 @@
     <div id="mayaconfigs"></div>
 
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
-      <button class="btn primary" id="mayastart">Start selected</button>
-      <button class="btn acc2" id="mayaswitch" title="Stop the running Maya config and start the selected one">Switch to selected</button>
-      <button class="btn danger" id="mayastop">Stop</button>
-      <button class="btn acc2" data-agent-quick="maya:tune">Agent Auto-Tune</button>
-      <button class="btn" data-agent-quick="maya:diagnose">Diagnose</button>
+      <!-- per-row Start / Switch / Stop buttons drive these (kept for the palette and tests) -->
+      <button class="btn primary hide" id="mayastart">Start</button>
+      <button class="btn acc2 hide" id="mayaswitch">Switch</button>
+      <button class="btn danger hide" id="mayastop">Stop</button>
+      <button class="btn" data-agent-quick="maya:tune" title="Tries config variants; each trial restarts Maya, so a large model takes several minutes per trial">Auto-tune…</button>
+      <button class="btn" data-agent-quick="maya:diagnose" title="Reads the engine log and explains the last failure">Diagnose</button>
       <button class="btn" id="mayaagentsbtn" title="Point coding agents at this Maya server">Register in coding agents…</button>
       <button class="btn sm" id="mayakeybtn" title="Reveal masked API key for the active Maya config">Reveal API key</button>
       <span class="hint">OpenAI &amp; Anthropic API · exclusive GPU · <code>ROCM_PATH</code> managed automatically</span>
@@ -1376,11 +1377,11 @@
 <aside id="agentdrawer" class="agent-drawer" aria-label="Optimization Agent Chat">
   <div class="agent-drawer-hd">
     <h2>Agent</h2>
-    <div style="display:flex;gap:6px;align-items:center">
-      <button type="button" class="btn xs" id="ag-menu-toggle" aria-expanded="false" aria-controls="ag-menu-panel">Actions Menu</button>
-      <button type="button" class="btn xs" id="ag-sb-clear" title="Clear chat">Clear</button>
-      <span class="tag mut" id="ag-sb-llm" title="No LLM configured: answers come from built-in rules and docs">rules only</span>
-      <button class="icon" id="ag-sb-close" aria-label="Close sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    <span class="tag mut ag-llmtag" id="ag-sb-llm" title="No LLM configured: answers come from built-in rules and docs">rules only</span>
+    <div class="agent-drawer-acts">
+      <button type="button" class="btn xs" id="ag-menu-toggle" aria-expanded="false" aria-controls="ag-menu-panel">Actions</button>
+      <button type="button" class="btn xs ghost" id="ag-sb-clear" title="Clear chat">Clear</button>
+      <button class="icon" id="ag-sb-close" aria-label="Close sidebar" title="Close (Esc)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
   </div>
   <div id="ag-menu-panel" class="ag-menu-panel" hidden>
@@ -1395,7 +1396,7 @@
     <div id="ag-menu-acc" class="ag-menu-acc" aria-label="Agent action categories"></div>
   </div>
   <div class="agent-drawer-bd" id="ag-sb-msgs">
-    <div class="agent-msg bot">Pick any workflow from <b>Actions Menu</b> above (quant calculator &amp; downloads, engine optimization, auto-tune, benchmarks, diagnostics, thermal guard, coding-agent sync) or type freely below.</div>
+    <div class="agent-msg bot">Pick any workflow from <b>Actions</b> above (quant calculator &amp; downloads, engine optimization, auto-tune, benchmarks, diagnostics, thermal guard, coding-agent sync) or type freely below.</div>
   </div>
   <div class="agent-drawer-ft">
     <form id="ag-tpl-form" class="ag-tpl-form" hidden>

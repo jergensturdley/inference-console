@@ -114,6 +114,70 @@ def parse_maya_log(lines: list[str]) -> dict:
     return out
 
 
+
+def _maya_load_note(lines) -> str:
+    """The launcher's latest progress line while loading (e.g. "still starting (120 s)")."""
+    for ln in reversed(list(lines or [])):
+        s = re.sub(r"^\d\d:\d\d:\d\d\s*", "", str(ln).strip())
+        if s.startswith("[maya]") and ("start" in s or "load" in s or "reading" in s or "warm" in s):
+            return s.replace("[maya] ", "", 1)[:160]
+    return ""
+
+
+def _maya_exit_reason(lines) -> str:
+    """Last error-looking line of the engine log, for a start that died."""
+    pick = ""
+    for ln in lines or []:
+        s = str(ln).strip()
+        if re.search(r"\berror\b|exited before|out of memory|hipErrorOutOfMemory|failed|Traceback", s, re.I):
+            pick = s
+    if "stopping (SIGTERM)" in " ".join(map(str, (lines or [])[-3:])) and not pick:
+        pick = "stopped (SIGTERM) before it became ready"
+    return pick[:300]
+
+
+def _memory_pressure_note() -> str:
+    """Say so when the box is swapping: a 100B-class load then takes minutes longer."""
+    try:
+        swap_kb = 0
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            k, _, v = ln.partition(":")
+            if k == "SwapTotal":
+                tot = int(v.split()[0])
+            elif k == "SwapFree":
+                swap_kb = tot - int(v.split()[0])
+        some = 0.0
+        p = Path("/proc/pressure/memory")
+        if p.exists():
+            m = re.search(r"some avg10=([0-9.]+)", p.read_text())
+            some = float(m.group(1)) if m else 0.0
+    except (OSError, ValueError, UnboundLocalError):
+        return ""
+    if swap_kb > 2 * 1024 * 1024 and some >= 5.0:
+        return (f"The system is swapping ({swap_kb / 1048576:.1f} GB in swap, memory stalls {some:.0f}%), "
+                "so loading takes several minutes. Close other memory users or lower the model's RAM use.")
+    return ""
+
+
+def _maya_flag_value(args, flag: str):
+    """Value after `flag` (or `flag=value`) in a Maya argv list, else None."""
+    args = [str(a) for a in args or []]
+    for i, a in enumerate(args):
+        if a == flag and i + 1 < len(args) and not args[i + 1].startswith("--"):
+            return args[i + 1]
+        if a.startswith(flag + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def _maya_drafting_on(args) -> bool:
+    """Speculative drafting is on unless `--drafting off` (Maya: auto|on|off|mtp|lookup|mtp+lookup).
+    A config with neither flag drafts with the model's built-in MTP head (`auto`)."""
+    mode = _maya_flag_value(args, "--drafting")
+    if mode is not None:
+        return mode.lower() != "off"
+    return True
+
 class MayaMgr:
     """Manages the local Project Maya server (Hy4-Flash, GLM-5.3-Flash, etc.)."""
 
@@ -258,7 +322,8 @@ class MayaMgr:
             "exe": exe,
             "quant": quant,
             "ctx": self._extract_ctx(raw),
-            "mtp": "--mtp" in args if isinstance(args, list) else ("--mtp" in args_str),
+            "mtp": _maya_drafting_on(args if isinstance(args, list) else args_str.split()),
+            "mtp_file": _maya_flag_value(args if isinstance(args, list) else args_str.split(), "--mtp"),
             "port": port,
             "host": str(raw.get("host") or "127.0.0.1"),
             "log": str(log_path),
@@ -269,6 +334,7 @@ class MayaMgr:
             "dir_size_bytes": size_b,
             "dir_size_h": human_size(size_b) if size_b else "",
             "available": bool(exe) and exe_path.exists(),
+            "missing": "" if (bool(exe) and exe_path.exists()) else (str(exe_path) if exe else "no \"exe\" in the config"),
             "concurrency_note": "1 request at a time" if engine == "hy4" else "",
         }
 
@@ -378,8 +444,11 @@ class MayaMgr:
             ready, alias = self._probe_models(port, key)
             if alive or ready:
                 log_path = Path(st.get("log") or "") if st.get("log") else None
-                tel = parse_maya_log(_tail_file_lines(log_path, 200)) if (log_path and log_path.exists()) else parse_maya_log([])
+                lines = _tail_file_lines(log_path, 200) if (log_path and log_path.exists()) else []
+                tel = parse_maya_log(lines)
+                extra = {} if ready else {"load_note": _maya_load_note(lines), "memory_note": _memory_pressure_note()}
                 return {
+                    **extra,
                     "running": True,
                     "state": "ready" if ready else "loading",
                     "pid": pid if alive else self._find_proc_pid(port),
@@ -399,7 +468,12 @@ class MayaMgr:
                     "adopted": bool(st.get("adopted", False)),
                     "telemetry": tel,
                 }
-            # Tracked process died and port is closed
+            # Tracked process died and port is closed: keep why, so a failed start is not silent
+            log_path = Path(st.get("log") or "") if st.get("log") else None
+            lines = _tail_file_lines(log_path, 60) if (log_path and log_path.exists()) else []
+            self.last_exit = {"model_name": st.get("model_name"), "config_id": st.get("config_id"),
+                              "at": time.time(), "error": _maya_exit_reason(lines),
+                              "uptime": int(time.time() - st.get("started_at", time.time()))}
             self.proc = None
             self.info = {}
             MAYA_STATE_PATH.unlink(missing_ok=True)
@@ -448,7 +522,11 @@ class MayaMgr:
                     "adopted": True,
                     "telemetry": tel,
                 }
-        return {"running": False, "state": "stopped", "telemetry": parse_maya_log([])}
+        out = {"running": False, "state": "stopped", "telemetry": parse_maya_log([])}
+        le = getattr(self, "last_exit", None)
+        if le and time.time() - le["at"] < 3600:
+            out["last_exit"] = le
+        return out
 
     def status(self, refresh: bool = False) -> dict:
         now = time.time()
@@ -540,6 +618,7 @@ class MayaMgr:
         finally:
             log_fh.close()
 
+        self.last_exit = None
         self.info = {
             "pid": self.proc.pid,
             "config_id": pub["id"],

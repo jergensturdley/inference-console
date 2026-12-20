@@ -116,7 +116,7 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
         "engine": "maya",
         "goal": "fastest",
         "builtin": True,
-        "notes": "Enables --mtp speculative drafting and low reasoning effort for peak decode tok/s.",
+        "notes": "Speculative drafting on (--drafting auto) and low reasoning effort for peak decode tok/s.",
         "config": {"mtp": True, "reasoning_effort": "low", "ctx": 32768},
     },
     {
@@ -125,7 +125,7 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
         "engine": "maya",
         "goal": "max_context",
         "builtin": True,
-        "notes": "Targets 131k context with MTP disabled to maximize KV cache headroom in VRAM.",
+        "notes": "Targets 131k context with drafting off to maximize KV cache headroom in VRAM.",
         "config": {"mtp": False, "ctx": 131072},
     },
 ]
