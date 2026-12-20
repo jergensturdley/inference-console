@@ -1,0 +1,17 @@
+# Requests tab and proxy
+
+A second listener (`proxy.py`) gives clients one stable OpenAI-compatible base
+URL, `http://127.0.0.1:8800/v1`, whichever engine is serving. It forwards
+`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`,
+`/v1/models` and Anthropic `/v1/messages`, adds the engine's API key server
+side, routes by the request's `model` field (router mode and remote engines
+included), and queues requests while an engine is still loading. The Requests
+tab shows the queue and an inspector with TTFT, prefill/decode tok/s, cached
+tokens and draft acceptance per request; bodies are captured only when
+`capture_bodies` is on, and only in memory.
+
+Settings live under `proxy` in `config.json`: `enabled` (default on), `port`
+(8800), `bind` (empty = `127.0.0.1`), `require_key`, `queue_timeout_s`,
+`capture_bodies`. To reach it from the LAN or tailnet, set `bind` to `0.0.0.0`
+**and** a `require_key`: without one, anyone who can reach the port can use
+your models, and the Requests tab warns about it.

@@ -1,0 +1,81 @@
+# Engines
+
+Each engine gets its own tab with status, launch controls, presets, and logs.
+Every stopped tab has a one-click way to start: Strata starts its last-used
+preset, Avalon and Maya start the selected profile or config, and the
+llama.cpp tab links into the model library. Whichever engine is serving
+becomes the chat backend and the coding-agent registry target automatically.
+Engines are GPU-exclusive: starting one is refused while another holds VRAM,
+so there is never a silent OOM.
+
+- **llama.cpp**: launches and supervises a `llama-server` child. Presets for
+  dense GPU, MoE CPU/GPU split, vision, and iGPU (Vulkan `--device` resolved
+  via `--list-devices`, with a fit guard against free VRAM).
+- **Strata**: wraps the `strata launch` CLI. A Start button launches the
+  last-used preset with the settings it saved, in one click. The launch form
+  (preset, family, quant, context, KV format, parallel, vision, MTP,
+  drafting, GPU, access mode) pre-fills from that preset; empty fields keep
+  Strata's own defaults. The read-only plan runs before any launch, and the
+  confirm says whether the model files are already local or a download is
+  coming, so nothing implies a download that is not. Preset save/delete,
+  `doctor --live`, `update --check`, masked API key. A failed
+  `--list-presets` run shows its error in the presets card instead of
+  pretending no presets exist.
+- **Avalon**: profiles (`flagship`, `prefast`, `compact`) with fit-aware
+  launches (`-fit on` places dense + KV on the GPU, MoE experts in system
+  memory; no hardcoded full offload), per-profile config optimizer with
+  device/offload/`--n-cpu-moe`/FA/threads switches and recommendation hints,
+  auto-target: newest complete Flash-Next pack enters the tab on its own
+  (selectable from a dropdown, pinnable via `avalon_model`), one-click saved
+  launch snapshots, LAN/API-key access, GPU-conflict guard against the other
+  engines.
+- **Project Maya**: serves GLM and HY4 models from a local Maya checkout
+  (default `~/project-maya`) using its HIP/ROCm build (`maya-rocm`). JSON
+  model configs are discovered automatically (port, quant, context, MTP, dir
+  size, key state shown per config), started through the bundled `maya.py`
+  launcher in its venv, one config at a time, with fast Switch between
+  configs, log-parsed telemetry (prefill/generation tok/s, VRAM, routed
+  experts), masked API key forwarding, and register-in-coding-agents support.
+  Paths are configurable via `maya_dir` / `maya_rocm_path`.
+
+## Servers started outside the panel
+
+A `llama-server` the panel did not launch is picked up and shown on the
+llama.cpp tab with live telemetry when it is the configured build on any port,
+another build on a llama port (`port_base` or `llama_port`), or another build
+on any port that a systemd service runs on a GPU (for example a model's own
+unit). CPU-only helpers and shell-started processes on other ports are left
+alone. The idle watchdog never stops an outside server, and Stop goes through
+`systemctl --user stop` when a unit owns it.
+
+**Launch config deduction.** The panel reads the server's argv, its
+`LLAMA_ARG_*` environment and `/props`, and maps them onto a launch profile:
+preset, context, GPU layers, threads, flash attention, KV types, batches,
+parallel slots, MoE offload, `-ot`, tensor split, draft model and knobs.
+Flags with no form field (samplers, `--chat-template-kwargs`, `--device`)
+travel in extra args unchanged; a custom `--alias` is kept, and a text-only
+server whose model has an mmproj beside it gets `--no-mmproj`. Host, port and
+`--metrics` are left to the panel, and the API key is never copied. A model
+with no saved profile gets the deduced one automatically; **Launch config…** on
+the server card shows each value with the flag it came from, the differences
+from the saved profile, and saves it on request.
+
+## Router mode
+
+The llama.cpp tab has a router mode card (`router_mode.py`): `llama-server`
+runs without `-m`, reads a generated `--models-preset` INI built from your
+saved launch profiles, and loads and unloads models on demand. Chat, bench,
+eval and the proxy route by model name. Settings under `router`: `enabled`,
+`models_max` (1), `memory_margin_mb` (`auto` = fit estimator headroom),
+`autoload`, `stop_timeout`. Needs a build whose `--help` lists
+`--models-preset`.
+
+## Remote engines
+
+The Remote tab (`remote_engines.py`) watches `llama-server` instances on other
+hosts (health, props, slots, metrics), with optional SSH unit control. Healthy
+hosts become chat targets, benchmark targets and proxy backends. Hosts live
+under `remote_engines.hosts` in `config.json` (base URL, API key, priority,
+enabled). A host with an `rpc_endpoint` (a ggml `rpc-server`, `host:port`)
+adds an experimental `--rpc` option to the llama.cpp launch dialog; it is off
+unless ticked per launch, and usually slower than local over a LAN.

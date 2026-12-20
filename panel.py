@@ -27,7 +27,7 @@ import vram_budget
 
 
 # ---------------------------------------------------------------- package + compatibility facade
-# The code lives in the inference_console package (see README, Layout). This file is the entry
+# The code lives in the inference_console package (see docs/architecture.md). This file is the entry
 # point and a compatibility facade: every global of every package module is re-exported here,
 # so `panel.X` keeps working for tests, lastgood/hf_rank/proxy (which read panel at call time)
 # and anyone else. Setting `panel.X` (monkeypatch) also rebinds X in every package module that
