@@ -995,3 +995,57 @@ def test_restart_when_idle_keeps_the_queue(env, monkeypatch):
     js = (REPO / "web" / "static" / "app.js").read_text()
     assert "when_idle:true" in js and "data-igcancel" in js and "'Cancel all jobs'" in js
     assert "force:!!r.busy" not in js
+
+
+VIDEO_API = {
+    "1": {"class_type": "LoadImage", "inputs": {"image": "start.png"}},
+    "2": {"class_type": "LoadVideo", "inputs": {"file": "clip.mp4"}},
+    "3": {"class_type": "WanImageToVideo", "inputs": {"width": 512, "height": 640, "length": 81, "batch_size": 1}},
+    "4": {"class_type": "CreateVideo", "inputs": {"images": ["3", 0], "fps": 24.0}},
+    "5": {"class_type": "SaveVideo", "inputs": {"video": ["4", 0], "filename_prefix": "video/x", "format": "auto", "codec": "auto"}},
+}
+VIDEO_INFO = {
+    "LoadImage": {"input": {"required": {"image": [["start.png"], {"image_upload": True}]}}},
+    "LoadVideo": {"input": {"required": {"file": [["clip.mp4"], {"video_upload": True}]}}},
+    "WanImageToVideo": {"input": {"required": {"width": ["INT", {"min": 16, "max": 4096}], "height": ["INT", {"min": 16, "max": 4096}],
+                                                "length": ["INT", {"min": 1, "max": 1000}], "batch_size": ["INT", {"min": 1}]}}},
+    "CreateVideo": {"input": {"required": {"images": ["IMAGE"], "fps": ["FLOAT", {"min": 1.0, "max": 120.0}]}}},
+    "SaveVideo": {"input": {"required": {"video": ["VIDEO"], "filename_prefix": ["STRING", {}],
+                                         "format": [["auto", "mp4"]], "codec": [["auto", "h264"]]}}},
+}
+
+
+def test_video_fields_outputs_and_upload(env):
+    flds = {f["key"]: f for f in IG.fields(VIDEO_API, VIDEO_INFO)}
+    assert flds["1.image"]["type"] == "image" and flds["2.file"]["type"] == "video" and flds["2.file"]["group"] == "image"
+    assert flds["3.length"]["group"] == "main" and flds["3.length"]["label"] == "Frames"
+    assert flds["4.fps"]["group"] == "main" and flds["4.fps"]["label"] == "FPS"
+    api = IG.apply_values(VIDEO_API, {"2.file": "upload-1.mp4", "3.length": 49}, list(flds.values()))
+    assert api["2"]["inputs"]["file"] == "upload-1.mp4" and api["3"]["inputs"]["length"] == 49
+    # SaveVideo reports its file under "images" with animated; VHS under "gifs"
+    e = {"outputs": {"5": {"images": [{"filename": "x_00001_.mp4", "subfolder": "video", "type": "output"}], "animated": [True]},
+                     "6": {"gifs": [{"filename": "v_00001.webm", "subfolder": "", "type": "output"}]},
+                     "7": {"images": [{"filename": "a.webp", "subfolder": "", "type": "output"}]}}}
+    media = {o["filename"]: o["media"] for o in IG._outputs(e)}
+    assert media == {"x_00001_.mp4": "video", "v_00001.webm": "video", "a.webp": "image"}
+    assert IG.sniff_video(b"\x00\x00\x00\x20ftypisom" + b"\0" * 20) == ("mp4", "video/mp4")
+    assert IG.sniff_video(b"\x00\x00\x00\x14ftypqt  " + b"\0" * 8)[0] == "mov"
+    assert IG.sniff_video(b"\x1a\x45\xdf\xa3" + b"\0" * 20 + b"webm")[0] == "webm"
+    assert IG.sniff_video(PNG) is None
+    c, fake = env
+    hid = _add(c)
+    mp4 = b"\x00\x00\x00\x20ftypisom" + b"\0" * 64
+    r = c.post(f"/api/images/{hid}/upload?filename=clip.mp4", content=mp4, headers={"Content-Type": "video/mp4"})
+    assert r.status_code == 200, r.text
+    assert c.post(f"/api/images/{hid}/upload?filename=fake.mp4", content=PNG).status_code == 415
+    assert c.post(f"/api/images/{hid}/upload?filename=x.exe", content=mp4).status_code == 400
+
+
+def test_video_templates_and_ui():
+    idx = [{"type": "video", "title": "Video", "templates": [{"name": "video_wan_t2v", "mediaType": "image"}]},
+           {"type": "audio", "title": "Audio", "templates": [{"name": "audio_x", "mediaType": "image"}]}]
+    c = IG._template_candidates(idx)
+    assert [(t["name"], t["media"]) for t in c] == [("video_wan_t2v", "video")]
+    js = (REPO / "web" / "static" / "app.js").read_text()
+    for frag in ("f.type==='video'", "igIsVideo(o)", "accept=\"video/*\"", "data-media=", "🎬 "):
+        assert frag in js, frag

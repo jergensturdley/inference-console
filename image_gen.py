@@ -597,6 +597,9 @@ def ui_to_api(ui: dict, info: dict) -> dict:
 SAMPLER_KEYS = ("seed", "noise_seed", "steps", "cfg", "sampler_name", "scheduler", "denoise")
 SIZE_KEYS = ("width", "height", "batch_size")
 MAIN_KEYS = {"seed", "noise_seed", "steps", "width", "height", "batch_size", "aspect_ratio", "megapixels"}
+# video inputs (a file in ComfyUI's input/) and the knobs that set a clip's length and rate
+VIDEO_INPUTS = {("LoadVideo", "file"), ("VHS_LoadVideo", "video"), ("VHS_LoadVideoFFmpeg", "video")}
+VIDEO_KEYS = {"length", "num_frames", "frame_count", "fps", "frame_rate"}
 PRIMITIVE_NODES = {"PrimitiveInt", "PrimitiveFloat", "PrimitiveString", "PrimitiveStringMultiline", "PrimitiveBoolean"}
 
 
@@ -719,6 +722,12 @@ def fields(api: dict, info: dict) -> list[dict]:
                 f["label"] = f"{_title(api, nid)} · {name.replace('_', ' ')}"
             elif node["class_type"] == "LoadImage" and name == "image":
                 f["group"], f["label"], f["type"] = "image", nice or _title(api, nid), "image"
+            elif (node["class_type"], name) in VIDEO_INPUTS:
+                f["group"], f["label"], f["type"] = "image", nice or _title(api, nid), "video"
+            elif role_name in VIDEO_KEYS and f["type"] in ("int", "float"):
+                f["group"] = "main"
+                f["label"] = nice or {"length": "Frames", "num_frames": "Frames", "frame_count": "Frames",
+                                      "fps": "FPS", "frame_rate": "FPS"}.get(role_name, _pretty(role_name))
             elif f["type"] == "text" and (node["class_type"] in PRIMITIVE_NODES or "TextEncode" in node["class_type"]
                                           or name in ("text", "prompt", "positive", "negative")):
                 neg = nid in negs
@@ -776,7 +785,7 @@ def apply_values(api: dict, values: dict, flds: list[dict]) -> dict:
                 val = float(val)
             elif t == "bool":
                 val = bool(val)
-            elif t in ("text", "string", "image"):
+            elif t in ("text", "string", "image", "video"):
                 val = str(val)
             elif t == "combo":
                 if f.get("choices") and val not in f["choices"]:
@@ -824,6 +833,7 @@ def list_workflows(h: dict, refresh_templates: bool = False) -> dict:
                            "status": t.get("status") or ("ready" if t.get("ready") else "download"),
                            "substitutes": t.get("substitutes") or {},
                            "category": t.get("category"), "description": t.get("description"),
+                           "media": t.get("media") or "image",
                            "missing_models": t.get("missing_models") or [], "missing_nodes": t.get("missing_nodes") or []}
                           for t in tpl["items"]],
             "templates_state": tpl["state"], "templates_error": tpl["error"],
@@ -928,7 +938,7 @@ def missing_models(h: dict, ui) -> list[dict]:
 def _template_candidates(index) -> list[dict]:
     out, seen = [], set()
     for cat in index if isinstance(index, list) else []:
-        if not isinstance(cat, dict) or cat.get("type") != "image":
+        if not isinstance(cat, dict) or cat.get("type") not in ("image", "video"):
             continue
         for t in cat.get("templates") or []:
             name = t.get("name") if isinstance(t, dict) else None
@@ -938,7 +948,7 @@ def _template_candidates(index) -> list[dict]:
                 continue
             seen.add(name)
             out.append({"name": name, "title": t.get("title") or name, "description": (t.get("description") or "")[:300],
-                        "category": cat.get("title")})
+                        "category": cat.get("title"), "media": cat.get("type")})
     return out
 
 
@@ -1021,14 +1031,27 @@ def to_api(h: dict, wf) -> tuple[dict, dict]:
 
 
 # ---------------------------------------------------------------- jobs
+VIDEO_EXT_RE = re.compile(r"\.(mp4|webm|mov|mkv|m4v)$", re.I)
+VIDEO_MAX_UPLOAD = 512 * 1024 * 1024
+
+
+def media_of(filename: str) -> str:
+    """'video' for a video file, else 'image' (animated webp/gif/png play in an <img>)."""
+    return "video" if VIDEO_EXT_RE.search(filename or "") else "image"
+
+
 def _outputs(entry: dict) -> list[dict]:
+    """Every saved file of a run. SaveVideo reports videos under "images" (with "animated"),
+    VideoHelperSuite under "gifs": `media` says what the file is, by its extension.
+    `kind` stays "images" for anything viewable so callers that filter on it keep working."""
     files = []
     for nid, out in (entry.get("outputs") or {}).items():
         for kind in ("images", "gifs", "videos"):
             for im in out.get(kind) or []:
                 if isinstance(im, dict) and im.get("filename"):
                     files.append({"node": nid, "filename": im["filename"], "subfolder": im.get("subfolder") or "",
-                                  "type": im.get("type") or "output", "kind": kind})
+                                  "type": im.get("type") or "output", "kind": "images",
+                                  "media": media_of(im["filename"])})
     return files
 
 
@@ -1435,7 +1458,7 @@ def api_history(host_id: str, limit: int = 24):
     base = local_output_dir(h)
     items = []
     for pid, e in (hist or {}).items():
-        outs = [o for o in _outputs(e) if o["type"] == "output" and o["kind"] == "images"
+        outs = [o for o in _outputs(e) if o["type"] == "output"
                 # a deleted image stays in ComfyUI's history while its run has other outputs
                 and (base is None or (base / o["subfolder"] / o["filename"]).is_file())]
         if not outs:
@@ -1449,7 +1472,8 @@ def api_history(host_id: str, limit: int = 24):
 
 
 @router.get("/{host_id}/view")
-def api_view(host_id: str, filename: str, subfolder: str = "", type: str = "output", download: bool = False):
+def api_view(host_id: str, request: Request, filename: str, subfolder: str = "", type: str = "output",
+             download: bool = False):
     h = _host_or_404(host_id)
     disp = f"{'attachment' if download else 'inline'}; filename*=UTF-8''{quote(filename)}"
     if _is_a1(h):
@@ -1462,16 +1486,24 @@ def api_view(host_id: str, filename: str, subfolder: str = "", type: str = "outp
     if not FILE_RE.match(filename) or filename in (".", "..") or not SUBFOLDER_RE.match(subfolder) \
             or subfolder.startswith("/") or type not in VIEW_TYPES:
         raise HTTPException(400, "invalid file reference")
-    r = _req(h, "GET", "/view", params={"filename": filename, "subfolder": subfolder, "type": type}, timeout=60.0)
-    if r.status_code != 200:
+    # videos: pass Range through so the browser can seek without fetching the whole file
+    rng = request.headers.get("range") if media_of(filename) == "video" else None
+    if rng and not re.fullmatch(r"bytes=\d*-\d*", rng):
+        rng = None
+    r = _req(h, "GET", "/view", params={"filename": filename, "subfolder": subfolder, "type": type}, timeout=120.0,
+             headers={"Range": rng} if rng else None)
+    if r.status_code not in (200, 206):
         raise HTTPException(404 if r.status_code == 404 else 502, f"{h['name']}: /view HTTP {r.status_code}")
     ctype = r.headers.get("content-type", "application/octet-stream")
     if not ctype.startswith(("image/", "video/")):
         ctype = "application/octet-stream"
-    return Response(r.content, media_type=ctype, headers={
-        "Cache-Control": "private, max-age=86400",
-        "Content-Disposition": disp,
-        "X-Content-Type-Options": "nosniff"})
+    hdrs = {"Cache-Control": "private, max-age=86400", "Content-Disposition": disp,
+            "X-Content-Type-Options": "nosniff"}
+    if media_of(filename) == "video":
+        hdrs["Accept-Ranges"] = "bytes"
+        if r.status_code == 206 and r.headers.get("content-range"):
+            hdrs["Content-Range"] = r.headers["content-range"]
+    return Response(r.content, status_code=r.status_code, media_type=ctype, headers=hdrs)
 
 
 def _upload_input(h: dict, filename: str, data: bytes, ctype: str) -> str:
@@ -1494,13 +1526,16 @@ async def api_upload(host_id: str, request: Request, filename: str):
     """Raw image body -> ComfyUI input/ (for LoadImage). Returns the stored name."""
     h = _host_or_404(host_id)
     _comfy_only(h, "image inputs")
-    if not FILE_RE.match(filename) or not re.search(r"\.(png|jpe?g|webp|gif|bmp)$", filename, re.I):
-        raise HTTPException(400, "filename must be a png/jpg/webp/gif/bmp file name")
+    video = bool(VIDEO_EXT_RE.search(filename))
+    if not FILE_RE.match(filename) or not (video or re.search(r"\.(png|jpe?g|webp|gif|bmp)$", filename, re.I)):
+        raise HTTPException(400, "filename must be a png/jpg/webp/gif/bmp image or an mp4/webm/mov/mkv video")
     data = await request.body()
     if not data:
         raise HTTPException(400, "empty upload")
-    if len(data) > MAX_UPLOAD:
-        raise HTTPException(413, "image too large (32 MB max)")
+    if len(data) > (VIDEO_MAX_UPLOAD if video else MAX_UPLOAD):
+        raise HTTPException(413, "video too large (512 MB max)" if video else "image too large (32 MB max)")
+    if video and not sniff_video(data):
+        raise HTTPException(415, "that file is not an MP4, MOV, WebM or MKV video")
     ctype = request.headers.get("content-type") or "application/octet-stream"
     return {"name": _upload_input(h, filename, data, ctype)}
 
@@ -1519,9 +1554,18 @@ def sniff_image(data: bytes) -> tuple[str, str] | None:
     return None
 
 
+def sniff_video(data: bytes) -> tuple[str, str] | None:
+    """(extension, mime) of an MP4/MOV (ftyp box) or WebM/MKV (EBML) file; None otherwise."""
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return ("mov", "video/quicktime") if data[8:10] == b"qt" else ("mp4", "video/mp4")
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return ("webm", "video/webm") if b"webm" in data[:64] else ("mkv", "video/x-matroska")
+    return None
+
+
 def _ref_name(stem: str, ext: str) -> str:
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._")[:80] or "ref"
-    stem = re.sub(r"\.(png|jpe?g|webp|gif|bmp)$", "", stem, flags=re.I) or "ref"
+    stem = re.sub(r"\.(png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|m4v)$", "", stem, flags=re.I) or "ref"
     return f"{stem}.{ext}"
 
 
@@ -1586,9 +1630,9 @@ def api_ref(host_id: str, b: RefBody):
         if r.status_code != 200:
             raise HTTPException(404 if r.status_code == 404 else 502, f"{h['name']}: /view HTTP {r.status_code}")
         data = r.content
-        kind = sniff_image(data)
+        kind = sniff_image(data) or sniff_video(data)
         if not kind:
-            raise HTTPException(415, "that output is not an image")
+            raise HTTPException(415, "that output is not an image or a video")
         name, ctype = _ref_name(Path(fn).stem, kind[0]), kind[1]
     return {"name": _upload_input(h, name, data, ctype)}
 
@@ -1694,7 +1738,7 @@ def api_delete_outputs(host_id: str, b: DeleteBody):
                 e = (_json(h, "GET", f"/history/{pid}") or {}).get(pid)
             except HTTPException:
                 continue
-            left = [o for o in _outputs(e or {}) if o["kind"] == "images" and o["type"] == "output"
+            left = [o for o in _outputs(e or {}) if o["type"] == "output"
                     and (base is None or (base / o.get("subfolder", "") / o["filename"]).is_file())]
             if base is None or not left:          # remote: hiding the run is all ComfyUI allows
                 if _req(h, "POST", "/history", json={"delete": [pid]}).status_code < 400:

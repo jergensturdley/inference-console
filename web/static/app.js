@@ -4358,9 +4358,13 @@ const igGiB=b=>b==null?'—':(b/1073741824).toFixed(1)+' GiB';
 const igDev=n=>String(n||'GPU').replace(/^cuda:\d+\s*/,'').replace(/\s*:\s*native$/,'');
 const igViewUrl=o=>igU('/view?filename='+encodeURIComponent(o.filename)+'&subfolder='+encodeURIComponent(o.subfolder||'')+'&type='+encodeURIComponent(o.type||'output'));
 const igViewFor=(host,o,dl)=>'/api/images/'+encodeURIComponent(host)+'/view?filename='+encodeURIComponent(o.filename)+'&subfolder='+encodeURIComponent(o.subfolder||'')+'&type='+encodeURIComponent(o.type||'output')+(dl?'&download=1':'');
+const IG_VIDEO_RE=/\.(mp4|webm|mov|mkv|m4v)$/i;
+const igIsVideo=o=>(o&&o.media==='video')||IG_VIDEO_RE.test((o&&o.filename)||'');
 function igShotHtml(host,o,pid,pick){
-  const u=igViewFor(host,o),d=' data-host="'+esc(host)+'" data-fn="'+esc(o.filename)+'" data-sub="'+esc(o.subfolder||'')+'" data-type="'+esc(o.type||'output')+'" data-pid="'+esc(pid||'')+'"';
-  const img='<img src="'+esc(u)+'" alt="'+esc(o.filename)+'" loading="lazy" data-igcheck="1">';
+  const u=igViewFor(host,o),vid=igIsVideo(o),d=' data-host="'+esc(host)+'" data-fn="'+esc(o.filename)+'" data-sub="'+esc(o.subfolder||'')+'" data-type="'+esc(o.type||'output')+'" data-pid="'+esc(pid||'')+'" data-media="'+(vid?'video':'image')+'"';
+  // videos: first frame as poster, play muted on hover, full player in a new tab
+  const img=vid?'<video src="'+esc(u)+'#t=0.1" muted loop playsinline preload="metadata" aria-label="'+esc(o.filename)+'"></video><span class="ig-vbadge" aria-hidden="true">▶</span>'
+    :'<img src="'+esc(u)+'" alt="'+esc(o.filename)+'" loading="lazy" data-igcheck="1">';
   if(pick)return '<div class="ig-shot" role="button" tabindex="0" data-igpick="1"'+d+' title="'+esc(o.filename)+'">'+img+'</div>';
   return '<div class="ig-shot"'+d+' title="'+esc(o.filename)+'"><a href="'+esc(u)+'" target="_blank" rel="noopener">'+img+'</a>'
     +'<div class="ig-tools"><button type="button" data-igact="save" title="Save as…" aria-label="Save image as">⬇</button>'
@@ -4441,7 +4445,7 @@ async function igOnTab(){
 }
 function igWfOptions(){
   const w=IG.wfs||{},g=(lbl,arr)=>arr.length?'<optgroup label="'+esc(lbl)+'">'+arr.map(x=>'<option value="'+esc(x.id)+'"'+(x.title?' title="'+esc(x.title)+'"':'')+'>'+esc(x.name)+'</option>').join('')+'</optgroup>':'';
-  const tpl=w.templates||[],ready=tpl.filter(t=>t.status==='ready'),subs=tpl.filter(t=>t.status==='subs'),need=tpl.filter(t=>t.status==='download');
+  const tpl=(w.templates||[]).map(t=>t.media==='video'&&!/^🎬/.test(t.name)?Object.assign({},t,{name:'🎬 '+t.name}):t),ready=tpl.filter(t=>t.status==='ready'),subs=tpl.filter(t=>t.status==='subs'),need=tpl.filter(t=>t.status==='download');
   const subsOpts=subs.map(t=>Object.assign({},t,{title:'Uses installed variants: '+Object.entries(t.substitutes||{}).map(x=>x[0]+' → '+x[1]).join(', ')}));
   const needOpts=need.map(t=>Object.assign({},t,{name:t.name+' (needs '+(t.missing_models.length?t.missing_models.length+' model'+(t.missing_models.length>1?'s':''):'nodes')+')',
     title:(t.missing_models.length?'Missing: '+t.missing_models.join(', '):'')+(t.missing_nodes.length?' Missing nodes: '+t.missing_nodes.join(', '):'')}));
@@ -4502,8 +4506,13 @@ function igFieldHtml(f){
     +'<button type="button" class="btn xs" data-igrecent="'+id+'" title="Use one of this server\'s recent outputs">Recent…</button></div>'
     +'<span class="hint">Upload, paste or drop an image, paste a URL, or pick a recent render.</span></div>'
     +'<img class="ig-thumb'+(v?'':' hide')+'" data-igprev="'+id+'" alt=""'+(v?' src="'+esc(igViewUrl({filename:String(v).split('/').pop(),subfolder:String(v).split('/').slice(0,-1).join('/'),type:'input'}))+'"':'')+'>';
+  else if(f.type==='video')inp='<div class="ig-imgfield" data-igimg="'+id+'" data-igvideo="1"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><input type="text"'+attrs+' value="'+esc(v==null?'':v)+'" style="flex:1;min-width:10rem" placeholder="Upload or drop a video" title="Upload or drop an MP4, MOV, WebM or MKV file, or pick a recent video">'
+    +'<label class="btn xs" for="'+id+'-file">Upload…</label><input type="file" id="'+id+'-file" data-igup="'+id+'" accept="video/*" class="hide">'
+    +'<button type="button" class="btn xs" data-igrecent="'+id+'" title="Use one of this server\'s recent videos">Recent…</button></div>'
+    +'<span class="hint">Upload or drop a video (512 MB max), or pick a recent one.</span></div>'
+    +'<video class="ig-thumb'+(v?'':' hide')+'" data-igprev="'+id+'" muted loop playsinline controls preload="metadata"'+(v?' src="'+esc(igViewUrl({filename:String(v).split('/').pop(),subfolder:String(v).split('/').slice(0,-1).join('/'),type:'input'}))+'"':'')+'></video>';
   else inp='<input type="text"'+attrs+' value="'+esc(v==null?'':v)+'">';
-  return '<div class="field"'+(f.type==='text'||f.type==='image'?' style="grid-column:1 / -1"':'')+'>'+lab+inp+'</div>';
+  return '<div class="field"'+(f.type==='text'||f.type==='image'||f.type==='video'?' style="grid-column:1 / -1"':'')+'>'+lab+inp+'</div>';
 }
 async function igLoadForm(refresh){
   const wf=$('#ig-wf').value,box=$('#ig-form');
@@ -4580,6 +4589,9 @@ function igCheckBlank(img){
     if(mx-mn<3){const a=img.closest('.ig-shot');if(a){a.classList.add('blank');a.title='Blank frame: the model likely produced NaNs (try another precision/dtype or sampler)'}}
   }catch(_){}
 }
+// video results: play muted while hovered, back to the first frame on leave
+$('#ig-results').addEventListener('mouseover',e=>{const v=e.target.closest('.ig-shot')&&e.target.closest('.ig-shot').querySelector('video');if(v&&v.paused)v.play().catch(()=>{})});
+$('#ig-results').addEventListener('mouseout',e=>{const s=e.target.closest('.ig-shot');if(!s||s.contains(e.relatedTarget))return;const v=s.querySelector('video');if(v){v.pause();try{v.currentTime=0.1}catch(_){}}});
 $('#ig-results').addEventListener('load',e=>{if(e.target.dataset&&e.target.dataset.igcheck)igCheckBlank(e.target)},true);
 async function igPollJobs(){
   const live=IG.jobs.filter(j=>!j.end);
@@ -4617,12 +4629,17 @@ function igSetImage(id,name){
   if(pv){const parts=String(name).split('/');pv.src=igViewUrl({filename:parts.pop(),subfolder:parts.join('/'),type:'input'});pv.classList.remove('hide')}
   IG.refTarget=id;
 }
+const igFieldIsVideo=id=>!!($('#'+id)&&$('#'+id).dataset.igtype==='video');
 async function igUploadFile(id,f){
-  if(!/^image\//.test(f.type||''))return toast(f.name+' is not an image','err');
-  let name=f.name&&/\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name)?f.name:'pasted-'+Date.now()+'.'+((f.type.split('/')[1]||'png').replace('jpeg','jpg'));
+  const vid=igFieldIsVideo(id);
+  if(vid?!/^video\//.test(f.type||'')&&!IG_VIDEO_RE.test(f.name||''):!/^image\//.test(f.type||''))return toast(f.name+' is not '+(vid?'a video':'an image'),'err');
+  let name=vid?(IG_VIDEO_RE.test(f.name||'')?f.name:'upload-'+Date.now()+'.'+((f.type.split('/')[1]||'mp4').replace('quicktime','mov').replace('x-matroska','mkv')))
+    :(f.name&&/\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name)?f.name:'pasted-'+Date.now()+'.'+((f.type.split('/')[1]||'png').replace('jpeg','jpg')));
+  name=name.replace(/[^A-Za-z0-9 _.()+-]/g,'_');
+  if(vid)toast('Uploading '+name+' ('+(f.size/1048576).toFixed(1)+' MB)…','info');
   try{
     const r=await api(igU('/upload?filename='+encodeURIComponent(name)),{method:'POST',headers:{'Content-Type':f.type||'application/octet-stream'},body:f});
-    igSetImage(id,r.name);toast('Reference image set: '+r.name,'ok');
+    igSetImage(id,r.name);toast((vid?'Input video set: ':'Reference image set: ')+r.name,'ok');
   }catch(err){toast('Upload failed: '+err.message,'err')}
 }
 async function igRefFrom(id,body,what){
@@ -4632,10 +4649,10 @@ async function igRefFrom(id,body,what){
   if(el)el.disabled=false;
 }
 const igIsUrl=s=>/^https?:\/\/\S+$/i.test(String(s||'').trim());
-function igImageFieldIds(){return $$('#ig-form [data-igtype="image"]').map(x=>x.id)}
-function igTargetField(from){
+function igImageFieldIds(vid){return $$('#ig-form [data-igtype="'+(vid?'video':'image')+'"]').map(x=>x.id)}
+function igTargetField(from,vid){
   const box=from&&from.closest&&from.closest('[data-igimg]');if(box)return box.dataset.igimg;
-  const ids=igImageFieldIds();if(IG.refTarget&&ids.includes(IG.refTarget))return IG.refTarget;
+  const ids=igImageFieldIds(vid);if(IG.refTarget&&ids.includes(IG.refTarget))return IG.refTarget;
   return ids[0]||null;
 }
 $('#ig-form').addEventListener('change',async e=>{
@@ -4650,7 +4667,7 @@ $('#ig-form').addEventListener('focusin',e=>{const id=igTargetField(e.target);if
 // Paste an image (or an image URL) anywhere in the form: it goes to the focused image input, else the only/last-used one.
 $('#ig-form').addEventListener('paste',e=>{
   const id=igTargetField(e.target);if(!id)return;
-  const files=[...(e.clipboardData&&e.clipboardData.files||[])].filter(f=>/^image\//.test(f.type));
+  const files=[...(e.clipboardData&&e.clipboardData.files||[])].filter(f=>igFieldIsVideo(id)?/^video\//.test(f.type):/^image\//.test(f.type));
   if(files.length){e.preventDefault();igUploadFile(id,files[0]);return}
   const t=(e.clipboardData&&e.clipboardData.getData('text'))||'';
   const inImg=e.target.dataset&&e.target.dataset.igtype==='image';
@@ -4660,7 +4677,7 @@ $('#ig-form').addEventListener('dragover',e=>{const b=e.target.closest('[data-ig
 $('#ig-form').addEventListener('dragleave',e=>{const b=e.target.closest('[data-igimg]');if(b)b.classList.remove('drop')});
 $('#ig-form').addEventListener('drop',e=>{
   const b=e.target.closest('[data-igimg]');if(!b)return;e.preventDefault();b.classList.remove('drop');
-  const f=[...(e.dataTransfer.files||[])].find(x=>/^image\//.test(x.type));
+  const f=[...(e.dataTransfer.files||[])].find(x=>b.dataset.igvideo?(/^video\//.test(x.type)||IG_VIDEO_RE.test(x.name)):/^image\//.test(x.type));
   if(f)return igUploadFile(b.dataset.igimg,f);
   const u=(e.dataTransfer.getData('text/uri-list')||e.dataTransfer.getData('text/plain')||'').split('\n')[0].trim();
   // dragged from this panel's own gallery: reuse the output directly instead of fetching the URL
@@ -4672,8 +4689,9 @@ $('#ig-form').addEventListener('click',async e=>{
   const b=e.target.closest('[data-igrecent]');if(!b)return;
   IG.pickFor=b.dataset.igrecent;const g=$('#ig-pickgrid');g.innerHTML='<p class="hint">Loading…</p>';$('#ig-pickdlg').showModal();
   try{const r=await api(igU('/history?limit=60'));
-    const shots=(r.items||[]).flatMap(it=>it.outputs.map(o=>igShotHtml(IG.host,o,it.prompt_id,true)));
-    g.innerHTML=shots.length?shots.join(''):'<p class="hint">No outputs on this server yet.</p>';
+    const wantVid=igFieldIsVideo(IG.pickFor);
+    const shots=(r.items||[]).flatMap(it=>it.outputs.filter(o=>igIsVideo(o)===wantVid).map(o=>igShotHtml(IG.host,o,it.prompt_id,true)));
+    g.innerHTML=shots.length?shots.join(''):'<p class="hint">No recent '+(wantVid?'videos':'images')+' on this server.</p>';
   }catch(err){g.innerHTML='<p class="hint" style="color:var(--err)">'+esc(err.message)+'</p>'}
 });
 function igPick(s){
@@ -4720,8 +4738,9 @@ $('#ig-results').addEventListener('click',e=>{
   else if(act==='pbsave')pbRecall(s,true);
   else if(act==='del')igDeleteShot(s);
   else if(act==='ref'){
-    const id=igTargetField(null);
-    if(!id)return toast('This workflow has no image input. Pick an image-to-image or edit workflow first.','warn',8000);
+    const vid=s.dataset.media==='video',id=igTargetField(null,vid);
+    if(!id)return toast(vid?'This workflow has no video input. Pick a video-to-video workflow first.'
+      :'This workflow has no image input. Pick an image-to-image, edit or image-to-video workflow first.','warn',8000);
     if(s.dataset.host!==IG.host)return toast('That image is on another server','warn');
     igRefFrom(id,{output:{filename:s.dataset.fn,subfolder:s.dataset.sub,type:s.dataset.type}},'a recent render');
   }
@@ -4963,7 +4982,7 @@ function pbRowHtml(e,i){
     :'<button type="button" data-pba="ins" title="Insert, replacing the prompt (Enter)">↵</button><button type="button" data-pba="add" title="Append to the prompt (Shift+click)">＋</button><button type="button" data-pba="edit" title="Edit">✎</button><button type="button" data-pba="dup" title="Duplicate">⧉</button><button type="button" class="pb-del" data-pba="del" title="Delete">🗑</button>';
   return '<div class="pb-row'+(i===PB.cur?' sel':'')+'" role="option" data-pbid="'+esc(id)+'" data-pbi="'+i+'">'
     +(rec?'<span></span><span></span>':'<input type="checkbox" data-pbchk aria-label="Select"'+(PB.sel.has(id)?' checked':'')+'><button type="button" class="pb-star'+(e.starred?' on':'')+'" data-pba="star" title="Star">'+(e.starred?'★':'☆')+'</button>')
-    +(th?'<img class="pb-th" src="'+esc(th)+'" alt="" loading="lazy">':'<span class="pb-th none">'+(e.kind==='wildcard'?'__':rec?'⟲':'¶')+'</span>')
+    +(th?(IG_VIDEO_RE.test(e.thumb.filename)?'<video class="pb-th" src="'+esc(th)+'#t=0.1" muted preload="metadata"></video>':'<img class="pb-th" src="'+esc(th)+'" alt="" loading="lazy">'):'<span class="pb-th none">'+(e.kind==='wildcard'?'__':rec?'⟲':'¶')+'</span>')
     +'<span class="pb-name">'+esc(e.kind==='wildcard'?'__'+e.name+'__':e.name)+'</span>'
     +'<span class="pb-body">'+esc(e.kind==='wildcard'?e.body.split('\n').filter(s=>s.trim()).join(' · '):e.body)+'</span>'
     +'<span class="pb-meta">'+tags+(wc?'<span class="pb-chip">'+wc+'</span>':'')+'<span class="pb-uses" title="'+(rec?'generated':'times used')+'">'+(rec?pbAgo(e.ts):(e.uses?e.uses+'×':''))+'</span><span class="pb-act">'+act+'</span></span></div>';
@@ -5117,7 +5136,7 @@ $('#pb-q').addEventListener('keydown',e=>{if(e.key==='ArrowDown'&&(PB.items||[])
 let pbTipT=null;
 function pbTipShow(row,x,y){
   const e=pbEntryOf(row);if(!e)return;const tip=$('#pb-tip'),th=pbThumbUrl(e.thumb);
-  tip.innerHTML=(th?'<img src="'+esc(th)+'" alt="">':'')+'<b>'+esc(e.kind==='wildcard'?'__'+e.name+'__':e.name)+'</b>\n'+esc(e.body)
+  tip.innerHTML=(th?(IG_VIDEO_RE.test(e.thumb.filename)?'<video src="'+esc(th)+'" muted autoplay loop playsinline></video>':'<img src="'+esc(th)+'" alt="">'):'')+'<b>'+esc(e.kind==='wildcard'?'__'+e.name+'__':e.name)+'</b>\n'+esc(e.body)
     +(e.negative?'<div class="neg">Negative: '+esc(e.negative)+'</div>':'')+(e.notes?'<div class="neg">'+esc(e.notes)+'</div>':'')
     +(e.workflow?'<div class="neg">Workflow: '+esc(e.workflow)+'</div>':'');
   tip.classList.remove('hide');
