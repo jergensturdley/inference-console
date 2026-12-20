@@ -301,6 +301,24 @@ def api_recent(b: RecentBody):
     return {"ok": True}
 
 
+class RecentDeleteBody(BaseModel):
+    ts: list[int]
+
+
+@router.post("/recent/delete")
+def api_recent_delete(b: RecentDeleteBody):
+    """Remove the Recent items with these timestamps (their stable key in the list)."""
+    want = set(b.ts)
+    if not want:
+        raise HTTPException(400, "nothing selected")
+    with _lock:
+        d = _load()
+        before = len(d["recent"])
+        d["recent"] = [r for r in d["recent"] if r.get("ts") not in want]
+        _save(d)
+    return {"ok": True, "count": before - len(d["recent"])}
+
+
 @router.delete("/recent/all")
 def api_recent_clear():
     with _lock:

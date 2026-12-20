@@ -1307,13 +1307,16 @@
         </select>
         <button type="button" class="btn xs" id="pb-view" title="Compact list / cards">▦</button>
       </div>
+      <div class="pb-selrow" id="pb-selrow">
+        <label class="pb-selall" title="Select every item shown (search and tag filters apply). Shift+click a box to select a range."><input type="checkbox" id="pb-selall"> <span id="pb-selall-l">Select all</span></label>
+      </div>
       <div class="pb-tags" id="pb-tags"></div>
       <div class="pb-bulk hide" id="pb-bulk">
         <span id="pb-bulkn"></span>
-        <button type="button" class="btn xs" data-pbbulk="star">★ Star</button>
-        <button type="button" class="btn xs" data-pbbulk="unstar">☆ Unstar</button>
-        <button type="button" class="btn xs" data-pbbulk="tag">+ Tag</button>
-        <button type="button" class="btn xs" data-pbbulk="untag">− Tag</button>
+        <button type="button" class="btn xs pb-entonly" data-pbbulk="star">★ Star</button>
+        <button type="button" class="btn xs pb-entonly" data-pbbulk="unstar">☆ Unstar</button>
+        <button type="button" class="btn xs pb-entonly" data-pbbulk="tag">+ Tag</button>
+        <button type="button" class="btn xs pb-entonly" data-pbbulk="untag">− Tag</button>
         <button type="button" class="btn xs danger" data-pbbulk="delete">Delete</button>
         <button type="button" class="btn xs" data-pbbulk="none">Clear selection</button>
       </div>

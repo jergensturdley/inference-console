@@ -5093,6 +5093,8 @@ function pbItems(){
   // name matches first when searching
   return xs.sort((a,b)=>(terms.length?(+b.name.toLowerCase().includes(terms[0]))-(+a.name.toLowerCase().includes(terms[0])):0)||by[PB.sort](a,b));
 }
+// selection key: the entry id, or "r<ts>" for a Recent item (stable while the list shifts)
+const pbSelKey=e=>e.kind==='recent'?'r'+e.ts:e.id;
 function pbRowHtml(e,i){
   const rec=e.kind==='recent',id=rec?'r'+e.rid:e.id,th=pbThumbUrl(e.thumb);
   const tags=(e.tags||[]).slice(0,4).map(t=>'<span class="pb-chip">#'+esc(t)+'</span>').join('');
@@ -5100,8 +5102,10 @@ function pbRowHtml(e,i){
   const act=rec?'<button type="button" data-pba="ins" title="Insert (Enter)">↵</button><button type="button" data-pba="add" title="Append to the prompt (Shift+click)">＋</button><button type="button" data-pba="save" title="Save to the bank">★</button>'
     :e.kind==='wildcard'?'<button type="button" data-pba="token" title="Insert __'+esc(e.name)+'__ at the cursor">↵</button><button type="button" data-pba="edit" title="Edit">✎</button><button type="button" data-pba="dup" title="Duplicate">⧉</button><button type="button" class="pb-del" data-pba="del" title="Delete">🗑</button>'
     :'<button type="button" data-pba="ins" title="Insert, replacing the prompt (Enter)">↵</button><button type="button" data-pba="add" title="Append to the prompt (Shift+click)">＋</button><button type="button" data-pba="edit" title="Edit">✎</button><button type="button" data-pba="dup" title="Duplicate">⧉</button><button type="button" class="pb-del" data-pba="del" title="Delete">🗑</button>';
-  return '<div class="pb-row'+(i===PB.cur?' sel':'')+'" role="option" data-pbid="'+esc(id)+'" data-pbi="'+i+'">'
-    +(rec?'<span></span><span></span>':'<input type="checkbox" data-pbchk aria-label="Select"'+(PB.sel.has(id)?' checked':'')+'><button type="button" class="pb-star'+(e.starred?' on':'')+'" data-pba="star" title="Star">'+(e.starred?'★':'☆')+'</button>')
+  const sk=pbSelKey(e);
+  return '<div class="pb-row'+(i===PB.cur?' sel':'')+(PB.sel.has(sk)?' picked':'')+'" role="option" data-pbid="'+esc(id)+'" data-pbi="'+i+'">'
+    +'<input type="checkbox" data-pbchk aria-label="Select"'+(PB.sel.has(sk)?' checked':'')+'>'
+    +(rec?'<span></span>':'<button type="button" class="pb-star'+(e.starred?' on':'')+'" data-pba="star" title="Star">'+(e.starred?'★':'☆')+'</button>')
     +(th?(IG_VIDEO_RE.test(e.thumb.filename)?'<video class="pb-th" src="'+esc(th)+'#t=0.1" muted preload="metadata"></video>':'<img class="pb-th" src="'+esc(th)+'" alt="" loading="lazy">'):'<span class="pb-th none">'+(e.kind==='wildcard'?'__':rec?'⟲':'¶')+'</span>')
     +'<span class="pb-name">'+esc(e.kind==='wildcard'?'__'+e.name+'__':e.name)+'</span>'
     +'<span class="pb-body">'+esc(e.kind==='wildcard'?e.body.split('\n').filter(s=>s.trim()).join(' · '):e.body)+'</span>'
@@ -5126,7 +5130,12 @@ function pbRender(){
     :PB.tab==='wildcard'?'No wildcards yet. A wildcard is a list (one option per line) used as <code>__name__</code>: every run picks a random line.<br><br><button type="button" class="btn sm" data-pba="new">+ New wildcard</button> <button type="button" class="btn sm" data-pba="starter">Add starter wildcards</button>'
     :PB.q||PB.tagSel.size?'No match.':'No saved prompts yet. Save the current prompt, star one from Recent, or import a JSON file.<br><br><button type="button" class="btn sm" data-pba="new">+ New prompt</button> <button type="button" class="btn sm" data-pba="savecur">Save the current prompt</button>';
   L.innerHTML=items.length?items.map(pbRowHtml).join(''):'<div class="pb-empty">'+empty+'</div>';
-  const n=PB.sel.size;$('#pb-bulk').classList.toggle('hide',!n||PB.tab==='recent');$('#pb-bulkn').textContent=n+' selected';
+  const n=PB.sel.size,rec=PB.tab==='recent';$('#pb-bulk').classList.toggle('hide',!n);$('#pb-bulkn').textContent=n+' selected';
+  $$('#pb-bulk .pb-entonly').forEach(b=>b.classList.toggle('hide',rec));
+  const keys=items.map(pbSelKey),on=keys.filter(k=>PB.sel.has(k)).length,sa=$('#pb-selall');
+  $('#pb-selrow').classList.toggle('hide',!items.length);
+  sa.checked=!!keys.length&&on===keys.length;sa.indeterminate=on>0&&on<keys.length;
+  $('#pb-selall-l').textContent=on&&on===keys.length?'All '+keys.length+' selected':'Select all '+keys.length+(PB.q||PB.tagSel.size?' shown':'');
 }
 function pbResetFilters(){PB.q='';$('#pb-q').value='';PB.tagSel.clear();PB.sel.clear();PB.cur=0}
 async function pbOpen(target){
@@ -5185,7 +5194,12 @@ $('#pb-edit').addEventListener('submit',async ev=>{
 // --- list interactions
 $('#pb-list').addEventListener('click',async ev=>{
   const btn=ev.target.closest('[data-pba]'),row=ev.target.closest('.pb-row');
-  if(ev.target.matches('[data-pbchk]')){const id=row.dataset.pbid;ev.target.checked?PB.sel.add(id):PB.sel.delete(id);pbRender();return}
+  if(ev.target.matches('[data-pbchk]')){
+    const i=+row.dataset.pbi,on=ev.target.checked,its=PB.items||[];
+    // Shift+click: the whole range from the last box clicked takes this box's state
+    const lo=ev.shiftKey&&PB.anchor!=null?Math.min(PB.anchor,i):i,hi=ev.shiftKey&&PB.anchor!=null?Math.max(PB.anchor,i):i;
+    for(let k=lo;k<=hi&&k<its.length;k++){const key=pbSelKey(its[k]);on?PB.sel.add(key):PB.sel.delete(key)}
+    PB.anchor=i;pbRender();return}
   const a=btn?btn.dataset.pba:(row?(ev.shiftKey?'add':'ins'):null);if(!a)return;
   if(a==='new')return pbEditOpen(null);
   if(a==='savecur')return pbSaveCurrent();
@@ -5211,18 +5225,29 @@ function pbInsertToken(tok){
 }
 $('#pb-tags').addEventListener('click',e=>{const b=e.target.closest('[data-pbtag]');if(!b)return;const t=b.dataset.pbtag;
   if(!t)PB.tagSel.clear();else PB.tagSel.has(t)?PB.tagSel.delete(t):PB.tagSel.add(t);PB.cur=0;pbRender()});
-$$('[data-pbtab]').forEach(b=>b.addEventListener('click',()=>{PB.tab=b.dataset.pbtab;PB.tagSel.clear();PB.sel.clear();PB.cur=0;pbShowList();pbRender()}));
+$$('[data-pbtab]').forEach(b=>b.addEventListener('click',()=>{PB.tab=b.dataset.pbtab;PB.tagSel.clear();PB.sel.clear();PB.anchor=null;PB.cur=0;pbShowList();pbRender()}));
 $('#pb-q').addEventListener('input',e=>{PB.q=e.target.value;PB.cur=0;pbRender()});
 $('#pb-sort').addEventListener('change',e=>{PB.sort=e.target.value;localStorage.setItem('ic.pb.sort',PB.sort);pbRender()});
 $('#pb-view').addEventListener('click',()=>{PB.view=PB.view==='cards'?'list':'cards';localStorage.setItem('ic.pb.view',PB.view);pbRender()});
 $('#pb-new').addEventListener('click',()=>pbEditOpen(null,PB.tab==='recent'?{kind:'prompt'}:null));
+$('#pb-selall').addEventListener('change',e=>{
+  const keys=(PB.items||[]).map(pbSelKey);
+  if(e.target.checked)keys.forEach(k=>PB.sel.add(k));else keys.forEach(k=>PB.sel.delete(k));
+  PB.anchor=null;pbRender();
+});
 $('#pb-bulk').addEventListener('click',async e=>{
   const b=e.target.closest('[data-pbbulk]');if(!b)return;const a=b.dataset.pbbulk,ids=[...PB.sel];
-  if(a==='none'){PB.sel.clear();return pbRender()}
+  if(a==='none'){PB.sel.clear();PB.anchor=null;return pbRender()}
+  if(PB.tab==='recent'){
+    if(a!=='delete')return;
+    if(!await confirmDlg('Delete '+ids.length+' recent prompt'+(ids.length>1?'s':''),'Remove them from the Recent list? Saved prompts are not affected.','Delete',true))return;
+    try{const r=await pbApi('/recent/delete','POST',{ts:ids.map(k=>+k.slice(1))});toast(r.count+' removed','ok');PB.sel.clear();PB.anchor=null;await pbLoad();pbRender()}catch(err){toast(err.message,'err')}
+    return;
+  }
   let tag='';
   if(a==='tag'||a==='untag'){tag=await pbAsk(a==='tag'?'Add tag to '+ids.length+' item(s)':'Remove tag from '+ids.length+' item(s)');if(!tag)return}
   if(a==='delete'&&!await confirmDlg('Delete '+ids.length+' item(s)','Delete the selected prompts and wildcards from the bank?','Delete',true))return;
-  try{const r=await pbApi('/bulk','POST',{ids,action:a,tag});toast(r.count+' updated','ok');if(a==='delete')PB.sel.clear();await pbLoad();pbRender()}catch(err){toast(err.message,'err')}
+  try{const r=await pbApi('/bulk','POST',{ids,action:a,tag});toast(r.count+(a==='delete'?' deleted':' updated'),'ok');if(a==='delete'){PB.sel.clear();PB.anchor=null}await pbLoad();pbRender()}catch(err){toast(err.message,'err')}
 });
 function pbAsk(title){
   // tiny inline text box inside the bulk bar (no native browser dialogs)

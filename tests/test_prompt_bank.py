@@ -162,3 +162,26 @@ def test_ui_wiring():
     assert "prompt(" not in re.sub(r"(pb|_)prompt\(|\.prompt\(|Prompt\(", "", js.split("// ==================== prompt bank")[1])
     for frag in ('id="pbdlg"', 'id="pb-list"', 'id="pb-pop"', 'id="pb-tip"', 'data-pbtab="wildcard"', 'id="ig-pbopen"'):
         assert frag in html, frag
+
+
+def test_recent_bulk_delete(c, monkeypatch):
+    import prompt_bank as PBK
+    t = iter(range(1000, 2000))
+    monkeypatch.setattr(PBK.time, "time", lambda: next(t))
+    for s in ("a cat", "a dog", "a fox"):
+        c.post("/api/prompts/recent", json={"body": s})
+    rec = c.get("/api/prompts").json()["recent"]
+    ts = {r["body"]: r["ts"] for r in rec}
+    r = c.post("/api/prompts/recent/delete", json={"ts": [ts["a cat"], ts["a fox"], 1]})
+    assert r.json()["count"] == 2
+    assert [x["body"] for x in c.get("/api/prompts").json()["recent"]] == ["a dog"]
+    assert c.post("/api/prompts/recent/delete", json={"ts": []}).status_code == 400
+
+
+def test_bulk_select_ui():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "web" / "static" / "app.js").read_text()
+    html = (root / "web" / "index.html").read_text()
+    assert 'id="pb-selall"' in html and "pb-entonly" in html
+    assert "'/recent/delete'" in js and "PB.anchor" in js and "pbSelKey" in js

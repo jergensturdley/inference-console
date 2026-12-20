@@ -1438,3 +1438,9 @@ video.ig-thumb.hide { display: none; }
 #lg-build { max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .maya-ab { flex: none; gap: 0.375rem; }
 @media (max-width: 600px) { .maya-cfg { flex-wrap: wrap; } }
+.pb-selrow { display: flex; align-items: center; padding: 0 .5rem; font-size: .8rem; }
+.pb-selrow.hide { display: none; }
+.pb-selall { display: inline-flex; gap: .4rem; align-items: center; cursor: pointer; opacity: .8; }
+.pb-bulk .hide { display: none; }
+.pb-row.picked { background: color-mix(in oklab, var(--primary) 14%, transparent); }
+.pb-bulk .btn.danger { color: var(--error); border-color: color-mix(in oklab, var(--error) 40%, transparent); }
