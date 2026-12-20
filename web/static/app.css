@@ -1436,3 +1436,5 @@ video.ig-thumb.hide { display: none; }
 .mrow .nm > span { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 600px) { .card .hd { flex-wrap: wrap; row-gap: 0.375rem; } .card .hd .meta { flex-wrap: wrap; min-inline-size: 0; max-inline-size: 100%; } }
 #lg-build { max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.maya-ab { flex: none; gap: 0.375rem; }
+@media (max-width: 600px) { .maya-cfg { flex-wrap: wrap; } }

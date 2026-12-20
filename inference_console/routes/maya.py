@@ -29,6 +29,14 @@ def api_maya_start(b: MayaStartBody):
 def api_maya_switch(b: MayaStartBody):
     return MAYA.switch(b.config)
 
+class MayaAblateBody(BaseModel):
+    config: str
+    on: bool
+
+@router.post("/api/maya/ablate")
+def api_maya_ablate(b: MayaAblateBody):
+    return MAYA.set_ablate(b.config, b.on)
+
 @router.post("/api/maya/stop")
 def api_maya_stop():
     return MAYA.stop()

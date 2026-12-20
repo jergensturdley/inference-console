@@ -115,6 +115,32 @@ def parse_maya_log(lines: list[str]) -> dict:
 
 
 
+def _maya_ablate_info(raw: dict, args) -> dict:
+    """Refusal ablation for a config: whether it loads a direction file, and the default for requests that leave
+    `ablate` out (Maya: cfg["ablate"]["default"] or sampling.ablate; per request `ablate: true|false` wins)."""
+    a = raw.get("ablate") if isinstance(raw.get("ablate"), dict) else {}
+    f = a.get("file") or _maya_flag_value(args, "--ablate")
+    has = bool(f) and Path(str(f)).expanduser().is_file()
+    default = a.get("default") is True or (raw.get("sampling") or {}).get("ablate") is True
+    return {"available": has, "default": bool(has and default), "file": str(f or "")}
+
+
+def _maya_set_ablate_default(raw: dict, on: bool) -> dict:
+    """The config with its ablation default set the way Maya's own Models page writes it."""
+    out = json.loads(json.dumps(raw))
+    a = out.get("ablate") if isinstance(out.get("ablate"), dict) else None
+    if on:
+        if a is None:
+            a = out["ablate"] = {}
+        a["default"] = True
+    else:
+        if a is not None:
+            a.pop("default", None)
+        if isinstance(out.get("sampling"), dict):
+            out["sampling"].pop("ablate", None)
+    return out
+
+
 def _maya_load_note(lines) -> str:
     """The launcher's latest progress line while loading (e.g. "still starting (120 s)")."""
     for ln in reversed(list(lines or [])):
@@ -333,6 +359,7 @@ class MayaMgr:
             "key_masked": _mask_secret(key),
             "dir_size_bytes": size_b,
             "dir_size_h": human_size(size_b) if size_b else "",
+            "ablate": _maya_ablate_info(raw, args if isinstance(args, list) else args_str.split()),
             "available": bool(exe) and exe_path.exists(),
             "missing": "" if (bool(exe) and exe_path.exists()) else (str(exe_path) if exe else "no \"exe\" in the config"),
             "concurrency_note": "1 request at a time" if engine == "hy4" else "",
@@ -386,6 +413,16 @@ class MayaMgr:
                 return s.connect_ex(("127.0.0.1", int(port))) == 0
         except Exception:
             return False
+
+    @staticmethod
+    def _live_ablate(port: int, api_key: str) -> dict | None:
+        """{"available", "default"} as the running engine reports it on /health, or None."""
+        try:
+            h = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            a = httpx.get(f"http://127.0.0.1:{port}/health", headers=h, timeout=0.8).json().get("ablate")
+            return {"available": bool(a.get("available")), "default": bool(a.get("default"))} if isinstance(a, dict) else None
+        except Exception:
+            return None
 
     @staticmethod
     def _probe_models(port: int, api_key: str, timeout: float = 0.8) -> tuple[bool, str | None]:
@@ -447,6 +484,8 @@ class MayaMgr:
                 lines = _tail_file_lines(log_path, 200) if (log_path and log_path.exists()) else []
                 tel = parse_maya_log(lines)
                 extra = {} if ready else {"load_note": _maya_load_note(lines), "memory_note": _memory_pressure_note()}
+                if ready:
+                    extra["ablate"] = self._live_ablate(port, key)
                 return {
                     **extra,
                     "running": True,
@@ -565,6 +604,41 @@ class MayaMgr:
         env = dict(os.environ)
         env["ROCM_PATH"] = self._rocm_path()
         return argv, env, base_dir
+
+    def set_ablate(self, config_ref: str, on: bool) -> dict:
+        """Turn the refusal-ablation default on or off for a config. A running, ready Maya gets it live through its
+        own Models API (no restart; it also saves the config); otherwise the config file is edited and the change
+        applies from the next start. Requests can still pass `ablate: true|false` to override."""
+        found = self._find_config(config_ref)
+        if not found:
+            raise HTTPException(404, f"Maya config not found: {config_ref}")
+        cfg_path, raw, pub = found
+        info = pub.get("ablate") or {}
+        if on and not info.get("available"):
+            raise HTTPException(409, "this config has no refusal direction file, so ablation cannot be turned on"
+                                + (f" ({info['file']} is missing)" if info.get("file") else ""))
+        st = self.status(refresh=True)
+        live = bool(st.get("running") and st.get("state") == "ready" and st.get("config_path")
+                    and Path(st["config_path"]).resolve() == cfg_path.resolve())
+        if live:
+            key = str(raw.get("api_key") or "").split(",")[0].strip()
+            try:
+                r = httpx.post(f"http://127.0.0.1:{st['port']}/api/models/settings",
+                               json={"file": cfg_path.name, "settings": {"ablate": bool(on)}},
+                               headers={"Authorization": f"Bearer {key}"} if key else {}, timeout=15)
+            except httpx.HTTPError as e:
+                raise HTTPException(502, f"Maya did not take the change: {e}")
+            if r.status_code >= 400:
+                try:
+                    msg = (r.json().get("error") or {}).get("message") or r.text
+                except ValueError:
+                    msg = r.text
+                raise HTTPException(502, f"Maya refused the change: {str(msg)[:240]}")
+        else:
+            _atomic_write(cfg_path, json.dumps(_maya_set_ablate_default(raw, bool(on)), indent=2) + "\n")
+        self._invalidate()
+        return {"ok": True, "config_id": pub["id"], "ablate": bool(on), "live": live,
+                "note": "applies now" if live else "applies from the next start"}
 
     @_engine_locked
     def start(self, config_ref: str) -> dict:

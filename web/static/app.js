@@ -2202,13 +2202,20 @@ function drawMaya(s,list){
           c.concurrency_note?'<span class="tag warn">'+esc(c.concurrency_note)+'</span>':'',
           isRun?'<span class="tag '+(s.state==='ready'?'ok':'warn')+'">'+(s.state==='ready'?'serving':'loading')+'</span>':'',
         ].filter(Boolean).join(' ');
+        // refusal ablation: the default for requests that leave `ablate` out (live on the running model)
+        const ab=c.ablate||{},abOn=isRun&&s.ablate?s.ablate.default:!!ab.default;
+        const abHtml=ab.available
+          ?'<label class="switch maya-ab" title="Refusal ablation: projects the model\'s refusal direction out of every answer. '
+            +(isRun&&s.state==='ready'?'Applies now, no restart.':'Applies from the next start.')
+            +' A request can still send ablate: true or false to override."><input type="checkbox" data-mablate'+(abOn?' checked':'')+'><span class="track"></span><span class="hint">Ablation</span></label>'
+          :'';
         let act;
         if(isRun)act='<button class="btn sm danger" data-mact="stop">'+(s.state==='ready'?'Stop':'Cancel load')+'</button>';
         else if(!c.available)act='<span class="hint maya-miss" title="'+esc(c.missing||'')+'">Engine not built:<br><span class="mono">'+esc(String(c.missing||'').split('/').pop())+'</span></span>';
         else act='<button class="btn sm '+(s.running?'':'primary')+'" data-mact="'+(s.running?'switch':'start')+'">'+(s.running?'Switch to this':'Start')+'</button>';
         return '<div class="frow maya-cfg'+(isRun?' run':'')+(c.available?'':' off')+'" data-mpath="'+esc(c.path)+'" data-mname="'+esc(c.model_name)+'">'
           +'<span style="flex:1;min-width:0"><b>'+esc(c.model_name)+'</b> <span class="hint mono">'+esc(c.filename)+'</span>'
-          +'<div class="kvs" style="margin-top:4px">'+tags+'</div></span><span class="maya-act">'+act+'</span></div>';
+          +'<div class="kvs" style="margin-top:4px">'+tags+'</div></span>'+abHtml+'<span class="maya-act">'+act+'</span></div>';
       }).join('');
     }
   }
@@ -2238,6 +2245,16 @@ async function refreshMayaLog(){
   }catch(e){}
 }
 $('#mayadetail').addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b)copy(b.dataset.copy,'Base URL')});
+$('#mayaconfigs').addEventListener('change',async e=>{
+  const cb=e.target.closest('[data-mablate]');if(!cb)return;
+  const row=cb.closest('[data-mpath]'),on=cb.checked;
+  cb.disabled=true;
+  try{const r=await post('/api/maya/ablate',{config:row.dataset.mpath,on});
+    toast('Ablation '+(on?'on':'off')+' for '+row.dataset.mname+(r.live?'':' · applies from the next start'),'ok');
+    MLIST=null;await loadMaya()}
+  catch(err){cb.checked=!on;toast('Ablation: '+err.message,'err',9000)}
+  finally{cb.disabled=false}
+});
 $('#mayaconfigs').addEventListener('click',e=>{
   const b=e.target.closest('[data-mact]');if(!b)return;
   const row=b.closest('[data-mpath]');MSEL=row.dataset.mpath;

@@ -73,3 +73,66 @@ def test_maya_rows_have_their_own_actions():
     js = (Path(__file__).resolve().parents[1] / "web" / "static" / "app.js").read_text()
     assert "data-mact=\"'+(s.running?'switch':'start')+'\"" in js and "Engine not built" in js
     assert "#mayaconfigs').addEventListener('click'" in js
+
+
+def test_ablate_info_and_toggle(tmp_path, monkeypatch):
+    import json
+    d = tmp_path / "dir.gguf"
+    d.write_bytes(b"x")
+    raw = {"args": ["--serve", "--ablate", str(d), "--ablate-default", "off"], "ablate": {"file": str(d)},
+           "sampling": {"temperature": 1.0}}
+    assert MY._maya_ablate_info(raw, raw["args"]) == {"available": True, "default": False, "file": str(d)}
+    on = MY._maya_set_ablate_default(raw, True)
+    assert on["ablate"]["default"] is True and on["args"] == raw["args"] and "default" not in raw["ablate"]
+    off = MY._maya_set_ablate_default(dict(on, sampling={"ablate": True}), False)
+    assert "default" not in off["ablate"] and "ablate" not in off["sampling"]
+    assert MY._maya_ablate_info({"args": ["--serve"]}, ["--serve"])["available"] is False
+
+    # stopped config: the file is edited; a config without a direction refuses "on"
+    cfg = tmp_path / "maya-x.json"
+    cfg.write_text(json.dumps(raw))
+    mgr = MY.MayaMgr.__new__(MY.MayaMgr)
+    pub = {"id": "maya-x", "ablate": MY._maya_ablate_info(raw, raw["args"])}
+    monkeypatch.setattr(mgr, "_find_config", lambda ref: (cfg, json.loads(cfg.read_text()), pub), raising=False)
+    monkeypatch.setattr(mgr, "status", lambda refresh=False: {"running": False}, raising=False)
+    monkeypatch.setattr(mgr, "_invalidate", lambda: None, raising=False)
+    out = mgr.set_ablate("maya-x", True)
+    assert out["live"] is False and json.loads(cfg.read_text())["ablate"]["default"] is True
+    mgr.set_ablate("maya-x", False)
+    assert "default" not in json.loads(cfg.read_text())["ablate"]
+    pub["ablate"] = {"available": False, "default": False, "file": ""}
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException):
+        mgr.set_ablate("maya-x", True)
+
+
+def test_ablate_live_goes_through_maya(tmp_path, monkeypatch):
+    import json
+    d = tmp_path / "dir.gguf"
+    d.write_bytes(b"x")
+    raw = {"args": ["--serve"], "ablate": {"file": str(d)}, "api_key": "k1"}
+    cfg = tmp_path / "maya-x.json"
+    cfg.write_text(json.dumps(raw))
+    mgr = MY.MayaMgr.__new__(MY.MayaMgr)
+    pub = {"id": "maya-x", "ablate": MY._maya_ablate_info(raw, raw["args"])}
+    monkeypatch.setattr(mgr, "_find_config", lambda ref: (cfg, raw, pub), raising=False)
+    monkeypatch.setattr(mgr, "status", lambda refresh=False: {"running": True, "state": "ready", "port": 8097,
+                                                             "config_path": str(cfg)}, raising=False)
+    monkeypatch.setattr(mgr, "_invalidate", lambda: None, raising=False)
+    sent = {}
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        sent.update(url=url, body=json, headers=headers)
+        return httpx.Response(202, json={"changed": True})
+    monkeypatch.setattr(MY.httpx, "post", fake_post)
+    out = mgr.set_ablate("maya-x", True)
+    assert out["live"] is True and sent["url"].endswith(":8097/api/models/settings")
+    assert sent["body"] == {"file": "maya-x.json", "settings": {"ablate": True}}
+    assert sent["headers"] == {"Authorization": "Bearer k1"}
+    assert "default" not in json.loads(cfg.read_text())["ablate"]      # Maya saves it itself
+
+
+def test_ablate_switch_wired():
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[1] / "web" / "static" / "app.js").read_text()
+    assert "post('/api/maya/ablate'" in js and "data-mablate" in js
