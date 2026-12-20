@@ -107,7 +107,7 @@ def _groups(argv: list[str]) -> list[tuple[str, list[str]]]:
 
 
 def deduce(argv: list[str], env: dict[str, str] | None = None, props: dict | None = None,
-           igpu_device: str | None = None) -> dict[str, Any]:
+           igpu_device: str | None = None, sibling_mmproj: str | None = None) -> dict[str, Any]:
     """Profile + a per-setting account of where each value came from.
 
     argv[0] is the binary. Returns {"profile", "model", "binary", "sources", "extra",
@@ -122,7 +122,8 @@ def deduce(argv: list[str], env: dict[str, str] | None = None, props: dict | Non
     extra: list[list[str]] = []
     dropped: list[str] = []
     notes: list[str] = []
-    model = mmproj = device = ""
+    model = mmproj = device = alias = ""
+    no_mmproj = False
     ot: list[str] = []
     n_env = len(_groups(env_args))
     for idx, (flag, vals) in enumerate(groups):
@@ -136,6 +137,12 @@ def deduce(argv: list[str], env: dict[str, str] | None = None, props: dict | Non
         if key in _SECRET or flag in ("--api-key", "--api-key-file"):
             dropped.append(flag + " ***")
             notes.append("The API key is not copied into the profile; the panel's own key setting applies.")
+            continue
+        if key == "alias":
+            alias = v
+            continue
+        if flag in ("--no-mmproj", "-nommproj"):
+            no_mmproj = True
             continue
         if key in _PANEL_OWNED:
             dropped.append(" ".join([flag] + vals))
@@ -220,6 +227,20 @@ def deduce(argv: list[str], env: dict[str, str] | None = None, props: dict | Non
         notes.append(f"Pinned to --device {device}; kept in extra args.")
     elif device.lower() == "none" and not gpu_off:
         prof["preset"] = "cpu-only"
+    # clients address the server by its alias: keep a custom one (the panel's default is the
+    # file name), so a panel relaunch answers to the same model name
+    if alias and alias != Path(model).stem:
+        extra.append(["--alias", alias])
+        notes.append(f"Keeps the alias {alias!r} that clients use (the panel would name it "
+                     f"{Path(model).stem!r}).")
+    elif alias:
+        dropped.append("--alias " + alias)
+    # the panel loads an mmproj found beside the weights; this server runs without one
+    if (sibling_mmproj or no_mmproj) and not mmproj:
+        extra.append(["--no-mmproj"])
+        if sibling_mmproj:
+            notes.append("Runs without the mmproj next to the model (text only); --no-mmproj "
+                         "keeps a panel launch from loading it.")
     if mmproj and model and Path(mmproj).parent != Path(model).parent:
         notes.append("The mmproj is not next to the model; the panel looks for one beside the "
                      "weights, so copy or link it there for the vision preset.")

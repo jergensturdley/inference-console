@@ -25,8 +25,9 @@ def test_rpbizkit_unit_command_line():
     assert ex[ex.index("--chat-template-kwargs") + 1] == '{"enable_thinking":false}'
     for f in ("--cont-batching", "--temp", "--dry-allowed-length"):
         assert f in ex
-    for gone in ("--host", "--port", "--alias", "-m", "s3cret", "--api-key"):
+    for gone in ("--host", "--port", "-m", "s3cret", "--api-key", "--no-mmproj"):
         assert gone not in ex
+    assert ex[ex.index("--alias") + 1] == "rp"      # custom alias kept for clients
     assert "s3cret" not in json.dumps(d)
     assert any("API key" in n for n in d["notes"])
     assert d["sources"]["ctx"] == "--ctx-size 65536"
@@ -52,6 +53,31 @@ def test_presets_env_props_and_old_flags():
     assert ig["profile"]["preset"] == "igpu-full" and "--device" not in ig["profile"]["extra_args"]
     # negative numbers stay with their flag
     assert "--top-n-sigma -1" in D.deduce(["s", "--top-n-sigma", "-1", "-c", "8"])["profile"]["extra_args"]
+
+
+def test_alias_and_mmproj():
+    d = D.deduce(["s", "-m", "/m/RP.gguf", "--alias", "RP"], sibling_mmproj="/m/mmproj.gguf")
+    ex = shlex.split(d["profile"]["extra_args"])
+    assert "--alias" not in ex and "--alias RP" in d["dropped"]   # same as the panel's default
+    assert ex == ["--no-mmproj"] and any("mmproj" in n for n in d["notes"])
+    d = D.deduce(["s", "-m", "/m/RP.gguf", "--mmproj", "/m/mmproj.gguf"], sibling_mmproj="/m/mmproj.gguf")
+    assert d["profile"]["preset"] == "vision" and "--no-mmproj" not in d["profile"]["extra_args"]
+
+
+def test_build_args_honours_no_mmproj(tmp_path, monkeypatch):
+    from inference_console.engines import llama as L
+    m = tmp_path / "RP.gguf"
+    m.write_bytes(b"GGUF")
+    mm = tmp_path / "mmproj-RP.gguf"
+    mm.write_bytes(b"GGUF")
+    monkeypatch.setattr(L, "find_mmproj", lambda model: str(mm))
+    monkeypatch.setattr(L, "scan_models", lambda: {"models": []}, raising=False)
+    monkeypatch.setattr(L, "bin_caps", lambda b: {"jinja": True, "metrics": False})
+    monkeypatch.setattr(L.launch_knobs, "knob_caps", lambda b, c: {"lk_exists": False, "lk_flags": {}})
+    a, _, _ = L.MGR.build_args(str(m), preset="dense-gpu", extra_args="--no-mmproj --temp 1.0")
+    assert "--mmproj" not in a and "--no-mmproj" in a
+    a, _, _ = L.MGR.build_args(str(m), preset="dense-gpu", extra_args="--temp 1.0")
+    assert "--mmproj" in a
 
 
 def test_diff():

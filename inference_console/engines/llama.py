@@ -103,6 +103,15 @@ class ServerManager:
                     self.info = {**st, "adopted": True}
                     self.last_active = time.time()
                     self.log("adopted running server pid=%s port=%s" % (pid, port))
+                    if not self.info.get("cmd"):
+                        try:
+                            raw = Path(_PROC_ROOT, str(int(pid)), "cmdline").read_bytes()
+                            self.info["cmd"] = _redact_cmd(shlex.join(
+                                [a.decode(errors="replace") for a in raw.split(b"\0") if a]))
+                        except OSError:
+                            pass
+                    if self.info.get("external") or self.info.get("unit"):
+                        self._remember_deduced({"model": self.info.get("model")})
                     self._follow_adopted()
                 elif pid and not _pid_alive(pid):
                     self.log("discarding stale state: pid %s is gone" % pid)
@@ -262,8 +271,12 @@ class ServerManager:
             igd = igpu_device()[0]
         except Exception:
             igd = None
-        d = launch_deduce.deduce(argv, env, props, igpu_device=igd)
-        model = d["model"] or (props or {}).get("model_path") or i.get("model") or ""
+        model = launch_deduce.deduce(argv, env)["model"] or (props or {}).get("model_path") or i.get("model") or ""
+        try:
+            sib = find_mmproj(model) if model else None
+        except Exception:
+            sib = None
+        d = launch_deduce.deduce(argv, env, props, igpu_device=igd, sibling_mmproj=sib)
         saved = _read_json(LAUNCH_PROFILES_PATH, {}).get(model)
         d.update(model=model, saved=saved, diff=launch_deduce.diff(saved, d["profile"]),
                  unit=i.get("unit"), external=bool(i.get("external")),
@@ -590,6 +603,8 @@ class ServerManager:
                     args += ["--draft-max", str(max(1, int(draft_max))),
                              "--draft-min", str(max(0, int(draft_min)))]
         mm = find_mmproj(model)
+        if mm and re.search(r"(^|\s)--no-mmproj(\s|$)", extra_args or "") and preset not in ("vision", "igpu-vision"):
+            mm = None   # the profile runs text-only on purpose (e.g. deduced from a unit)
         if preset in ("vision", "igpu-vision") and not mm:
             raise HTTPException(400, "vision preset needs an mmproj file next to the model")
         if mm:
