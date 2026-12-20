@@ -37,6 +37,14 @@ class MayaAblateBody(BaseModel):
 def api_maya_ablate(b: MayaAblateBody):
     return MAYA.set_ablate(b.config, b.on)
 
+class MayaThinkBody(BaseModel):
+    config: str
+    budget: int
+
+@router.post("/api/maya/thinking-budget")
+def api_maya_thinking_budget(b: MayaThinkBody):
+    return MAYA.set_think_budget(b.config, b.budget)
+
 @router.post("/api/maya/stop")
 def api_maya_stop():
     return MAYA.stop()

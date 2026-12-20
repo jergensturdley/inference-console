@@ -355,6 +355,7 @@ class MayaMgr:
             "log": str(log_path),
             "sampling": raw.get("sampling") if isinstance(raw.get("sampling"), dict) else {},
             "reasoning_effort": raw.get("reasoning_effort"),
+            "thinking_budget": raw.get("thinking_budget"),
             "key_set": bool(key),
             "key_masked": _mask_secret(key),
             "dir_size_bytes": size_b,
@@ -652,6 +653,42 @@ class MayaMgr:
         return {"ok": True, "config_id": pub["id"], "ablate": bool(on), "live": live,
                 "note": "applies now" if live else ("applies from the next start" + (
                     " (applying it now would restart Maya)" if st.get("running") else ""))}
+
+    def set_think_budget(self, config_ref: str, budget: int) -> dict:
+        """Thinking budget (tokens; 0 = no limit): a reasoning block that reaches it is closed and the model answers.
+        The running, ready Maya takes it live through its /api/thinking-budget (no restart; Maya saves it into the
+        config itself); otherwise the config file is edited and it applies from the next start."""
+        budget = int(budget)
+        if budget and not 256 <= budget <= 262144:
+            raise HTTPException(400, "thinking budget: 0 (no limit) or 256 to 262144 tokens")
+        found = self._find_config(config_ref)
+        if not found:
+            raise HTTPException(404, f"Maya config not found: {config_ref}")
+        cfg_path, raw, pub = found
+        st = self.status(refresh=True)
+        live = bool(st.get("running") and st.get("state") == "ready" and st.get("config_path")
+                    and Path(st["config_path"]).resolve() == cfg_path.resolve())
+        if live:
+            key = str(raw.get("api_key") or "").split(",")[0].strip()
+            try:
+                r = httpx.post(f"http://127.0.0.1:{st['port']}/api/thinking-budget", json={"budget": budget},
+                               headers={"Authorization": f"Bearer {key}"} if key else {}, timeout=15)
+            except httpx.HTTPError as e:
+                raise HTTPException(502, f"Maya did not take the thinking budget: {e}")
+            if r.status_code >= 400:
+                try:
+                    msg = (r.json().get("error") or {}).get("message") or r.text
+                except ValueError:
+                    msg = r.text
+                raise HTTPException(502, f"Maya refused the thinking budget: {str(msg)[:240]}")
+        else:
+            new = json.loads(json.dumps(raw))
+            new["thinking_budget"] = budget
+            new.setdefault("installer", {})["thinking_budget_set"] = True
+            _atomic_write(cfg_path, json.dumps(new, indent=2) + "\n")
+        self._invalidate()
+        return {"ok": True, "config_id": pub["id"], "thinking_budget": budget, "live": live,
+                "note": "applies to the next request" if live else "applies from the next start"}
 
     @_engine_locked
     def start(self, config_ref: str) -> dict:

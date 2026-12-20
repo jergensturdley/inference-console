@@ -3443,6 +3443,13 @@ function appendAgentBubble(role,text,actions){
           }else if(a.type==='heal'){
             const r=await post('/api/agent/heal',{engine:a.engine||currentAgentEngine()});
             toast(r.healed?'Engine healed & relaunched':(r.detail||'No fix applied'),r.healed?'ok':'warn');pollStatus(true);
+          }else if(a.type==='maya_live'||a.type==='maya_think'){
+            const notes=[];
+            for(const s of (a.steps||[a])){
+              if(s.type==='maya_ablate'){const r=await post('/api/maya/ablate',{config:s.config,on:!!s.on});notes.push('ablation '+(s.on?'on':'off')+' ('+r.note+')')}
+              else{const r=await post('/api/maya/thinking-budget',{config:s.config,budget:s.budget|0});notes.push('thinking budget '+(s.budget?s.budget:'off')+' ('+r.note+')')}
+            }
+            toast('Maya: '+notes.join(', '),'ok',6000);if(typeof loadMaya==='function')loadMaya();
           }else if(a.type==='maya_ablate'){
             const r=await post('/api/maya/ablate',{config:a.config,on:!!a.on});
             toast('Ablation '+(a.on?'on':'off')+' · '+r.note,'ok',r.live?4000:8000);if(typeof loadMaya==='function')loadMaya();

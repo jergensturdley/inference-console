@@ -66,6 +66,30 @@ def _net_error(e: Exception, url: str) -> str:
         return f"{host} answered HTTP {code}{hint.get(code, '')}"
     return f"{name}: {e}"
 
+
+def _k_tokens(n: int) -> int:
+    """"65k" / "128k" / "32k" mean the power of two (65,536 / 131,072 / 32,768) when one is that close; otherwise
+    n x 1024 ("100k" -> 102,400)."""
+    for p in (2 ** i for i in range(10, 21)):
+        if abs(p - n * 1000) / p < 0.03 or p == n * 1024:
+            return p
+    return n * 1024
+
+
+def _thinking_budget_in(msg: str) -> int | None:
+    """"thinking budget 8k" -> 8192; "no thinking budget" / "unlimited thinking" -> 0; else None."""
+    low = msg.lower()
+    if not re.search(r"\bthink|reasoning budget|\bbudget\b", low):
+        return None
+    if re.search(r"\b(no|unlimited|remove|disable|without)\b[^.,]{0,20}(think|budget)|(think\w*|budget)[^.,]{0,15}\b(off|unlimited|none)\b", low):
+        return 0
+    m = re.search(r"(?:think\w*|reasoning)(?:\s+(?:budget|limit|cap|tokens?))?\s*(?:to|of|=|at|:)?\s*(\d[\d,]*)\s*(k\b)?", low) \
+        or re.search(r"budget\s*(?:to|of|=|at|:)?\s*(\d[\d,]*)\s*(k\b)?", low)
+    if not m:
+        return None
+    n = int(m.group(1).replace(",", ""))
+    return _k_tokens(n) if m.group(2) else n
+
 class ThermalLockoutError(RuntimeError):
     """Raised when a launch/tune is refused because the thermal killswitch fired."""
 
@@ -1887,6 +1911,9 @@ class OptimizerAgent:
         if isinstance(cfg.get("ablate"), bool):
             from inference_console.engines.maya import _maya_set_ablate_default
             updated = _maya_set_ablate_default(updated, cfg["ablate"])
+        if isinstance(cfg.get("thinking_budget"), int) and not isinstance(cfg.get("thinking_budget"), bool):
+            updated["thinking_budget"] = int(cfg["thinking_budget"])
+            updated.setdefault("installer", {})["thinking_budget_set"] = True
 
         tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
         tmp.write_text(json.dumps(updated, indent=2), encoding="utf-8")
@@ -3795,6 +3822,9 @@ class OptimizerAgent:
                     for i, r in enumerate((last_ctx_summary.get("recommendations") or [])[:6])
                 ]
         system_prompt = (
+            "You cannot change, apply or queue settings yourself: never describe a change as pending, applied or "
+            "dropped. Only the app's own proposal (shown with its button) is pending, and the user changes it by "
+            "stating a new value. "
             "You are the Inference Console Agent assistant in an ongoing multi-turn conversation. "
             "ALWAYS use the prior conversation history and the structured last_action_context below to understand "
             "follow-up references like '#1', '#2', 'for each', 'that one', 'it', 'why', 'what context window', etc. "
@@ -3905,9 +3935,10 @@ class OptimizerAgent:
         # B. "yes" / "do it" / "fix it" carries out what the previous turn proposed (apply, stop).
         #    A yes that also changes something ("yes, but 16k context") is a new request instead.
         pending = next((a for a in (ctx.get("last_actions") or [])
-                        if a.get("type") in ("apply", "stop_engine", "stop_all", "maya_ablate")), None)
+                        if a.get("type") in ("apply", "stop_engine", "stop_all", "maya_ablate", "maya_think", "maya_live")), None)
         if pending and _AFFIRM_RE.search(low) and not low.endswith("?") \
-                and self._explicit_ctx(msg) is None and not re.search(r"\b(but|instead|except)\b", low):
+                and self._explicit_ctx(msg) is None and _thinking_budget_in(msg) is None \
+                and not re.search(r"\b(but|instead|except|just|only|already)\b", low):
             try:
                 return self._run_pending(pending)
             except Exception as e:
@@ -3945,7 +3976,11 @@ class OptimizerAgent:
             if llm_reply:
                 self._note_focus_from_text(msg if self._models_named_in(msg) else llm_reply)
                 # Keep previous turn's actionable buttons handy if relevant
-                carry_acts = [a for a in (ctx.get("last_actions") or []) if a.get("type") in ("hf_pull", "apply", "killswitch")][:3]
+                carry_acts = [a for a in (ctx.get("last_actions") or [])
+                              if a.get("type") in ("hf_pull", "apply", "killswitch", "maya_ablate", "maya_think", "maya_live")][:3]
+                if ctx.get("pending_summary") and carry_acts:
+                    llm_reply += (f"\n\n_Still waiting, unchanged by this answer: {ctx['pending_summary']}. "
+                                  "**yes** applies exactly that; to change it, say the new value._")
                 return {"reply": llm_reply, "actions": carry_acts}
             # If an external LLM is configured but errored, surface the error clearly rather than misrouting
             st = self.llm_status()
@@ -4020,11 +4055,19 @@ class OptimizerAgent:
     @staticmethod
     def _explicit_ctx(msg: str) -> int | None:
         low = msg.lower()
-        m = re.search(r"(\d+)\s*k\b", low)
-        if m and re.search(r"\b(ctx|context|window|tokens?)\b", low):
-            return int(m.group(1)) * 1024
-        m = re.search(r"\b(?:ctx|context)(?:\s+(?:size|window|length))?\s*(?:to|of|=|at)?\s*(\d{3,7})\b", low)
-        return int(m.group(1)) if m else None
+        # the number that belongs to the context, not to another setting in the same sentence
+        # ("max context 65k, thinking budget 8k")
+        m = re.search(r"\b(?:ctx|context|window)\b(?:\s+(?:size|window|length))?\s*(?:to|of|=|at|:)?\s*(\d[\d,]*)\s*(k\b)?", low) \
+            or re.search(r"(\d[\d,]*)\s*(k\b)?\s*(?:tokens?\s+(?:of\s+)?)?(?:ctx|context)\b", low)
+        if not m:
+            m = re.search(r"(\d+)\s*(k)\b", low) if re.search(r"\b(ctx|context|window)\b", low) \
+                and not re.search(r"\b(think|budget|reason)", low) else None
+        if not m:
+            return None
+        n = int(m.group(1).replace(",", ""))
+        if m.group(2):
+            return _k_tokens(n)
+        return n if n >= 256 else None
 
     @staticmethod
     def _cfg_summary(cfg: dict[str, Any]) -> str:
@@ -4122,15 +4165,53 @@ class OptimizerAgent:
             off = re.search(r"\b(off|disable|disabled|turn off|switch off|remove|without|no)\b[^.]{0,25}(ablat|refusal|uncensor)"
                             r"|(ablat\w*|refusal\w*|uncensor\w*)[^.]{0,20}\b(off|disabled?)\b", low)
             ab = not off
+        think = _thinking_budget_in(msg)
         ctx = self._explicit_ctx(msg)
         more = ctx is None and bool(re.search(
             r"\b(more|bigger|larger|longer|increase|double|raise|extend)\b[^.]{0,20}\b(context|ctx)\b"
             r"|\b(context|ctx)\b[^.]{0,15}\b(up|bigger|larger|longer)\b", low))
         less = ctx is None and not more and bool(re.search(
             r"\b(less|smaller|shorter|reduce|lower|decrease|halve|shrink)\b[^.]{0,20}\b(context|ctx)\b", low))
-        if ab is None and ctx is None and not more and not less:
+        if ab is None and ctx is None and not more and not less and think is None:
             return None
-        return {"ablate": ab, "ctx": ctx, "more": more, "less": less}
+        return {"ablate": ab, "ctx": ctx, "more": more, "less": less, "think": think}
+
+    def _maya_followup_intent(self, msg: str) -> dict[str, Any] | None:
+        """Edits to the Maya change proposed last turn: "just the thinking budget", "it's already at 65,536",
+        "leave the context", "65,536 instead". Returns the revised intent, or None when this is not such an edit."""
+        ctx = self._last_context or {}
+        prev = ctx.get("maya_intent")
+        if ctx.get("kind") != "maya_change" or not isinstance(prev, dict):
+            return None
+        low = msg.lower()
+        new = self._maya_intent(msg)
+        out = dict(prev)
+        changed = False
+        if new:                                       # a value stated now replaces the proposed one
+            for k in ("ablate", "think"):
+                if new.get(k) is not None:
+                    out[k] = new[k]
+                    changed = True
+            if new.get("ctx") or new.get("more") or new.get("less"):
+                out.update(ctx=new.get("ctx"), more=new.get("more"), less=new.get("less"))
+                changed = True
+        only = re.search(r"\b(just|only)\b[^.]{0,30}\b(think\w*|budget|ablat\w*|refusal|context|ctx)", low)
+        if only:
+            keep = {"think": "think" in only.group(2) or "budget" in only.group(2),
+                    "ablate": "ablat" in only.group(2) or "refusal" in only.group(2),
+                    "ctx": "context" in only.group(2) or "ctx" in only.group(2)}
+            if not keep["think"]:
+                out["think"] = None
+            if not keep["ablate"]:
+                out["ablate"] = None
+            if not keep["ctx"]:
+                out.update(ctx=None, more=False, less=False)
+            changed = True
+        if re.search(r"\b(already|leave|keep|skip|drop|don'?t change|not change|no change)\b[^.]{0,30}\b(context|ctx)\b"
+                     r"|\b(context|ctx)\b[^.]{0,30}\b(already|as is|alone|unchanged)\b|\balready at\b", low) and not new:
+            out.update(ctx=None, more=False, less=False)
+            changed = True
+        return out if changed else None
 
     def _propose_maya_change(self, intent: dict[str, Any], model: str = "") -> dict[str, Any]:
         """Turn a Maya settings request into a concrete proposal. Ablation alone applies live without a restart;
@@ -4186,23 +4267,46 @@ class OptimizerAgent:
                 lines.append(f"- Refusal ablation: {'off → **on**' if want else 'on → **off**'} as the default for "
                              "requests (each request can still send `ablate: true|false`)"
                              + (". Applies right away, no restart." if running and "ctx" not in cfg else "."))
+        think = intent.get("think")
+        cur_think = pick.get("thinking_budget")
+        think_change = False
+        if think is not None:
+            if cur_think is not None and int(cur_think) == int(think):
+                lines.append(f"- Thinking budget is already **{'no limit' if not think else f'{int(think):,} tokens'}**.")
+            else:
+                think_change = True
+                was = "not set (the model's default)" if cur_think is None else ("no limit" if not cur_think else f"{int(cur_think):,}")
+                lines.append(f"- Thinking budget: {was} → **{'no limit' if not think else f'{int(think):,} tokens'}**"
+                             + (", then the model answers" if think else "")
+                             + (". Applies to the next request, no restart." if running and "ctx" not in cfg else "."))
         acts: list[dict[str, Any]] = []
+        live = []
+        if think_change:
+            live.append({"type": "maya_think", "config": pick["id"], "budget": int(think)})
+        if ab_change:
+            live.append({"type": "maya_ablate", "config": pick["id"], "on": bool(want)})
+        what = " and ".join(("thinking budget " + (f"{int(think):,}" if think else "off")) if a["type"] == "maya_think"
+                            else f"ablation {'on' if want else 'off'}" for a in live)
         if "ctx" in cfg:
+            if think_change:
+                cfg["thinking_budget"] = int(think)
             if ab_change:
                 cfg["ablate"] = bool(want)
-            label = "Apply & restart Maya" if running else "Save & start Maya"
-            acts.append({"label": label, "type": "apply", "engine": "maya", "goal": "balanced", "config": cfg})
-            if ab_change and running:
-                acts.append({"label": f"Only ablation {'on' if want else 'off'} (no restart)", "type": "maya_ablate",
-                             "config": pick["id"], "on": bool(want)})
-        elif ab_change:
-            acts.append({"label": f"Turn ablation {'on' if want else 'off'}", "type": "maya_ablate",
-                         "config": pick["id"], "on": bool(want)})
+            acts.append({"label": "Apply & restart Maya" if running else "Save & start Maya", "type": "apply",
+                         "engine": "maya", "goal": "balanced", "config": cfg})
+            if live and running:          # the part that needs no restart, on its own
+                acts.append({"label": f"Only {what} (no restart)", "type": "maya_live", "steps": live})
+        elif live:
+            acts.append({"label": f"Set {what}", "type": "maya_live", "steps": live})
+        if not lines:
+            lines.append("- Nothing to change.")
         reply = f"**Maya · {name}**" + (" (running)" if running else "") + "\n" + "\n".join(lines)
         if notes:
             reply += "\n\n" + " ".join(notes)
         reply += ("\n\nNothing has changed yet: reply **yes** or use the button." if acts else "")
         self._remember_proposal("maya_change", "maya", pick["id"], acts, reply)
+        self._last_context["maya_intent"] = dict(intent)
+        self._last_context["pending_summary"] = "; ".join(ln.lstrip("- ").split(". ")[0] for ln in lines)
         return {"reply": reply, "actions": acts}
 
     def _propose_stop(self, engine: str | None) -> dict[str, Any]:
@@ -4242,14 +4346,23 @@ class OptimizerAgent:
                                         goal=act.get("goal") or "balanced")
             cfg = act.get("config") or {}
             what = f" `{Path(str(cfg['model'])).stem}`" if cfg.get("model") else ""
-            summary = self._cfg_summary(cfg) + (f", ablation {'on' if cfg['ablate'] else 'off'}" if isinstance(cfg.get("ablate"), bool) else "")
+            summary = self._cfg_summary(cfg) + (f", ablation {'on' if cfg['ablate'] else 'off'}" if isinstance(cfg.get("ablate"), bool) else "") \
+                + (f", thinking budget {cfg['thinking_budget']:,}" if isinstance(cfg.get("thinking_budget"), int) else "")
             reply = (f"Applied & launched **{act['engine']}**{what} with {summary}. "
                      f"Safety checkpoint `{applied.get('checkpoint_id', '')}` holds the previous settings.")
             acts = [{"label": f"Restore checkpoint ({applied.get('checkpoint_id', '')})", "type": "restore_checkpoint",
                      "checkpoint_id": applied.get("checkpoint_id", "")}] if applied.get("checkpoint_id") else []
-        elif typ == "maya_ablate":
-            out = self.host.maya_mgr.set_ablate(act["config"], bool(act.get("on")))
-            reply = f"Refusal ablation is **{'on' if act.get('on') else 'off'}** for `{act['config']}` ({out.get('note')})."
+        elif typ in ("maya_ablate", "maya_think", "maya_live"):
+            done = []
+            for st in (act.get("steps") or [act]):
+                if st["type"] == "maya_ablate":
+                    out = self.host.maya_mgr.set_ablate(st["config"], bool(st.get("on")))
+                    done.append(f"refusal ablation **{'on' if st.get('on') else 'off'}** ({out.get('note')})")
+                else:
+                    out = self.host.maya_mgr.set_think_budget(st["config"], int(st.get("budget") or 0))
+                    b = int(st.get("budget") or 0)
+                    done.append(f"thinking budget **{f'{b:,} tokens' if b else 'no limit'}** ({out.get('note')})")
+            reply = f"Maya `{act.get('config') or (act.get('steps') or [{}])[0].get('config')}`: " + ", ".join(done) + "."
             acts = []
         elif typ == "stop_engine":
             res = self.execute_action("stop_engine", {"engine": act["engine"]}, engine=act["engine"])
@@ -4299,6 +4412,19 @@ class OptimizerAgent:
         else:
             if re.search(r"ablat|refusal direction", low):      # only Maya has refusal ablation
                 engine = "maya"
+            elif (self._last_context or {}).get("kind") == "maya_change" and self._maya_intent(msg):
+                engine = "maya"                                 # still talking about the Maya change
+            elif _thinking_budget_in(msg) is not None and self.host.maya_mgr \
+                    and (self.host.maya_mgr.status() or {}).get("running"):
+                engine = "maya"
+
+        # 0-. Edits to the Maya change proposed last turn ("just the thinking budget", "already at 65,536")
+        mfi = self._maya_followup_intent(msg)
+        if mfi is not None:
+            res = self._propose_maya_change(mfi, model)
+            self._chat_history.append({"ts": time.time(), "user": msg, "reply": res["reply"], "actions": res["actions"]})
+            self._chat_history = self._chat_history[-40:]
+            return {"reply": res["reply"], "actions": res["actions"], "llm": self.llm_status()}
 
         # 0. Contextual follow-ups to the previous action menu item or chat turn
         followup = self._try_contextual_followup(msg, engine, model)
