@@ -111,6 +111,16 @@ def api_models():
             ubatch=int(saved.get("ubatch") or 512),
             vit=host_vit, srv_running=srv_running, own_pids=own_pids,
         )
+    # live swap-to-fit verdict against what is on the GPU right now (not for iGPU presets)
+    try:
+        import vram_stack
+        st = vram_stack.stack()
+        for m in data["models"]:
+            f = m.get("fit")
+            if f and not str(f.get("preset_resolved") or "").startswith("igpu"):
+                f["live"] = vram_stack.fit_plan(f.get("vram_used_mb") or 0, st)
+    except Exception:
+        pass
     data["caps"] = bin_caps(CFG.get("server_binary", BIN))
     data["default_ctx"] = int(CFG.get("ctx", 8192) or 8192)
     return data

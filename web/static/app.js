@@ -266,10 +266,38 @@ function fitMeterHtml(fit){
   const lbl=fit.status==='fit'?'Fits':fit.status==='tight'?'Tight':'Exceeds';
   return '<div class="fitbox" title="Weights: '+n0(fit.weights_vram_mb)+' MB · KV: '+n0(fit.kv_vram_mb)+' MB · Compute: '+n0(fit.compute_mb)+' MB / Budget: '+n0(fit.budget_mb)+' MB ('+esc(fit.budget_source)+')">'
     +'<div class="fit-top"><span>'+(fit.vram_used_mb/1024).toFixed(1)+' / '+((fit.usable_mb||fit.budget_mb)/1024).toFixed(1)+' GB</span>'
-    +'<span class="tag '+tone+'" style="padding:0 6px;font-size:10px">'+lbl+' '+fit.pct+'%</span></div>'
+    +(fit.live!==undefined?'<span class="hint" style="font-size:10px" title="Share of the whole GPU this model needs">'+fit.pct+'% of GPU</span>':'<span class="tag '+tone+'" style="padding:0 6px;font-size:10px">'+lbl+' '+fit.pct+'%</span>')+'</div>'
     +'<div class="meter '+(tone==='ok'?'':tone)+'" style="margin:3px 0"><i style="width:'+wPct+'%"></i><i class="kv" style="width:'+kvPct+'%"></i><i class="cmp" style="width:'+cPct+'%"></i></div>'
-    +'<div class="fit-sub">W '+(fit.weights_vram_mb/1024).toFixed(1)+'G · KV '+n0(fit.kv_vram_mb)+'M'+(fit.ram_offload_mb>0?' · RAM '+(fit.ram_offload_mb/1024).toFixed(1)+'G':'')+'</div></div>';
+    +'<div class="fit-sub">W '+(fit.weights_vram_mb/1024).toFixed(1)+'G · KV '+n0(fit.kv_vram_mb)+'M'+(fit.ram_offload_mb>0?' · RAM '+(fit.ram_offload_mb/1024).toFixed(1)+'G':'')+'</div>'
+    +(fit.live!==undefined?'<div class="fit-live" data-need="'+(fit.vram_used_mb||0)+'">'+fitLiveHtml(fit.live)+'</div>':'')+'</div>';
 }
+// Swap-to-fit: the same verdict as vram_stack.fit_plan, recomputed from the live VRAM stack
+// so the badges follow the GPU without reloading the model list.
+function fitLive(need){
+  const d=typeof VS!=='undefined'&&VS.data,g=d&&d.gpus&&d.gpus[0];
+  if(!g||!(need>0))return null;
+  const segs=g.segments||[],rep=segs.filter(s=>s.evict==='llama');
+  const avail=g.total_mb-(d.reserve_mb||512)-g.used_mb+rep.reduce((a,s)=>a+s.used_mb,0);
+  const out={need_mb:Math.round(need),avail_mb:Math.max(0,Math.round(avail)),gpu:g.name,replaces:rep.map(s=>s.detail||s.label)};
+  if(need<=avail)return Object.assign(out,{status:'now'});
+  let got=avail;const pick=[];
+  for(const s of segs.filter(s=>s.evict&&s.evict!=='llama').sort((a,b)=>b.used_mb-a.used_mb)){if(got>=need)break;pick.push({target:s.evict,label:s.label,mb:s.used_mb});got+=s.used_mb}
+  if(got>=need)return Object.assign(out,{status:'evict',release:pick,short_mb:Math.round(need-avail)});
+  return Object.assign(out,{status:'no',short_mb:Math.round(need-got),max_mb:Math.max(0,Math.round(got))});
+}
+const gbs=mb=>(mb/1024).toFixed(1)+' GB';
+function fitLiveText(l){
+  if(!l)return '';
+  if(l.status==='now')return 'Fits now'+(l.replaces.length?' · replaces '+l.replaces.join(', '):'');
+  if(l.status==='evict')return 'Needs +'+gbs(l.short_mb)+' · releases '+l.release.map(x=>x.label).join(', ');
+  return 'Needs '+gbs(l.short_mb)+' more than this GPU can free';
+}
+function fitLiveHtml(l){
+  if(!l)return '';
+  const tone=l.status==='now'?'ok':l.status==='evict'?'warn':'err';
+  return '<span class="tag '+tone+' fit-livetag" title="'+esc('Needs '+gbs(l.need_mb)+' on '+l.gpu+'; '+gbs(l.avail_mb)+' available now'+(l.status==='evict'?'. Loading releases '+l.release.map(x=>x.label+' ('+gbs(x.mb)+')').join(', ')+' first.':l.status==='no'?'. Lower the context or offload experts in Tune & Launch.':''))+'">'+esc(fitLiveText(l))+'</span>';
+}
+function fitLiveRefresh(){$$('.fit-live[data-need]').forEach(el=>{const l=fitLive(+el.dataset.need);if(l)el.innerHTML=fitLiveHtml(l)})}
 function modelRow(m,i){
   const running=ACTIVE&&ACTIVE.model===m.path;
   const savedP=(m.saved_profile&&m.saved_profile.preset)||'auto';
@@ -394,7 +422,7 @@ $('#modellist').addEventListener('click',async e=>{
 });
 
 /* ---------- Launch & Config Optimizer Modal ---------- */
-let LD_MODEL=null,LD_TIMER=null;
+let LD_MODEL=null,LD_TIMER=null,LD_NEED=0;
 function getLaunchForm(){
   return {
     model:LD_MODEL?LD_MODEL.path:'',
@@ -465,7 +493,7 @@ async function updateLaunchPreview(){
   try{
     const r=await post('/api/models/fit',f);
     if(seq!==LD_SEQ)return;
-    const fit=r.fit||{};
+    const fit=r.fit||{};LD_NEED=fit.vram_used_mb||0;
     const tone=fit.status==='fit'?'ok':fit.status==='tight'?'warn':'err';
     const b=$('#ld-fit-badge');
     b.className='tag '+tone;
@@ -507,7 +535,7 @@ function schedLaunchPreview(){
   LD_TIMER=setTimeout(updateLaunchPreview,90);
 }
 function openLaunchModal(m){
-  LD_MODEL=m;
+  LD_MODEL=m;LD_NEED=0;
   $('#ld-title').textContent='Tune & Launch — '+m.name;
   $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+(m.arch&&m.arch!=='?'?esc(m.arch)+' ':'')+'('+esc(m.size_h)+') model.</span>';
   $$('#ld-opt-btns button').forEach(b=>b.classList.remove('on'));
@@ -548,7 +576,28 @@ async function withConflictRetry(run){
   }
 }
 async function launchWithConflictRetry(body,name){
-  if(ACTIVE&&ACTIVE.model&&ACTIVE.model!==body.model){
+  // swap to fit: release what must go first (ComfyUI keeps queued renders: it restarts after them)
+  const m=(typeof MODELS!=='undefined'?MODELS:[]).find(x=>x.path===body.model);
+  const need=(LD_MODEL&&LD_MODEL.path===body.model&&LD_NEED)||(m&&m.fit&&m.fit.vram_used_mb)||0;
+  const nm=name||String(body.model).split('/').pop();
+  let replaceOk=false;
+  if(need&&!/^igpu/.test(body.preset||(m&&m.fit&&m.fit.preset_resolved)||'')){
+    let l=null;try{l=(await api('/api/vram/fit?need_mb='+Math.round(need))).fit}catch(_){}
+    const rep=ACTIVE&&ACTIVE.model&&ACTIVE.model!==body.model?'<br>It replaces <b>'+esc(ACTIVE.alias||ACTIVE.model)+'</b>.':'';
+    if(l&&l.status==='evict'){
+      if(!await confirmDlg('Make room for '+nm,'<b>'+esc(nm)+'</b> needs '+gbs(l.need_mb)+'; '+gbs(l.avail_mb)+' is available on '+esc(l.gpu)+'.<br>Release '
+        +l.release.map(x=>'<b>'+esc(x.label)+'</b> ('+gbs(x.mb)+')').join(', ')+' first, then load?'+rep,'Release & load',true))throw cancelled();
+      for(const x of l.release){
+        const r=await post('/api/vram/evict',{target:x.target});
+        if(r.scheduled){toast(r.note+'. Load again once it has restarted.','warn',12000);throw cancelled()}
+      }
+      await new Promise(r=>setTimeout(r,1500));vsLoad(true);replaceOk=true;
+    }else if(l&&l.status==='no'){
+      if(!await confirmDlg('Probably too big','<b>'+esc(nm)+'</b> needs '+gbs(l.need_mb)+', but at most '+gbs(l.max_mb)+' can be freed on '+esc(l.gpu)+'.<br>It may fail to load or spill to system RAM. Tune & Launch can lower the context or offload experts.'+rep,'Load anyway',true))throw cancelled();
+      replaceOk=true;
+    }
+  }
+  if(!replaceOk&&ACTIVE&&ACTIVE.model&&ACTIVE.model!==body.model){
     const up=ACTIVE.uptime?' (up '+fmtUp(ACTIVE.uptime)+')':'';
     if(!await confirmDlg('Replace running model','Unload <b>'+esc(ACTIVE.alias||ACTIVE.model)+'</b>'+esc(up)
       +' and load <b>'+esc(name||String(body.model).split('/').pop())+'</b>?<br><br>Requests in flight on the current model are interrupted.','Unload & load',true))throw cancelled();
@@ -2522,7 +2571,7 @@ function buildPaletteItems(){
   MODELS.forEach(m=>{
     items.push({
       label:'Load model: '+m.name,
-      sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+m.fit.label:''),
+      sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+(m.fit.live!==undefined&&fitLive(m.fit.vram_used_mb)?fitLiveText(fitLive(m.fit.vram_used_mb)):m.fit.label):''),
       run:async()=>{
         try{await launchWithConflictRetry(Object.assign({},m.saved_profile||{},{model:m.path}),m.name);
           toast('Loading '+m.name+'…','ok');pollStatus(true)}
@@ -5293,6 +5342,7 @@ function vsDrawPop(){
 async function vsLoad(refresh){
   try{VS.data=await api('/api/vram'+(refresh?'?refresh=1':''))}catch(_){return}
   vsDrawPill();if($('#vrampop').matches(':popover-open'))vsDrawPop();
+  fitLiveRefresh();
 }
 function vsPlace(){
   const r=$('#hdrvram').getBoundingClientRect(),p=$('#vrampop');

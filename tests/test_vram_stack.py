@@ -169,3 +169,42 @@ def test_small_igpu_carveout_is_skipped(amd):
     dev = (amd.drm / "card2" / "device").resolve()
     (dev / "mem_info_vram_total").write_text(str(1024 * MB))
     assert [g["id"] for g in V.amd_gpus(amd.drm)] == [amd.dgpu]
+
+
+def _st(segs, total=20464, used=None):
+    used = sum(s["used_mb"] for s in segs) if used is None else used
+    return {"gpus": [{"id": "g", "name": "RX 7900 XT", "total_mb": total, "used_mb": used, "segments": segs}]}
+
+
+def test_fit_plan_now_evict_no():
+    comfy = {"evict": "comfy:h", "label": "ComfyUI", "detail": "Omarchy", "used_mb": 10000, "kind": "comfy"}
+    strata = {"evict": "strata", "label": "Strata", "detail": "", "used_mb": 3000, "kind": "engine"}
+    llama = {"evict": "llama", "label": "llama.cpp", "detail": "rpbizkit", "used_mb": 6000, "kind": "engine"}
+    other = {"evict": None, "label": "Hyprland", "detail": "", "used_mb": 400, "kind": "other"}
+    st = _st([llama, comfy, strata, other])            # 19.4 GB used, 1064 MB free, reserve 512
+    f = V.fit_plan(6000, st, reserve_mb=512)
+    assert f["status"] == "now" and f["replaces"] == ["rpbizkit"]       # the running model is replaced
+    f = V.fit_plan(9000, st, reserve_mb=512)
+    assert f["status"] == "evict" and [x["target"] for x in f["release"]] == ["comfy:h"]   # largest first, only what is needed
+    assert f["short_mb"] == 9000 - (20464 - 512 - 19400 + 6000)
+    f = V.fit_plan(18000, st, reserve_mb=512)
+    assert f["status"] == "evict" and [x["target"] for x in f["release"]] == ["comfy:h", "strata"]
+    f = V.fit_plan(22000, st, reserve_mb=512)
+    assert f["status"] == "no" and f["max_mb"] == 20464 - 512 - 400
+    assert V.fit_plan(1000, {"gpus": []}) is None
+
+
+def test_fit_endpoint(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    app = FastAPI()
+    app.include_router(V.router)
+    c = TestClient(app)
+    monkeypatch.setattr(V, "stack", lambda refresh=False: _st([{"evict": "comfy:h", "label": "ComfyUI", "detail": "",
+                                                                  "used_mb": 15000, "kind": "comfy"}]))
+    monkeypatch.setattr(V, "_reserve_mb", lambda: 512)
+    assert c.get("/api/vram/fit", params={"need_mb": 9000}).json()["fit"]["status"] == "evict"
+    assert c.get("/api/vram/fit", params={"need_mb": -1}).status_code == 400
+    js = (REPO / "web" / "static" / "app.js").read_text()
+    for frag in ("function fitLive(", "'/api/vram/fit?need_mb='", "'Release & load'", "fitLiveRefresh()", "'Load anyway'"):
+        assert frag in js, frag

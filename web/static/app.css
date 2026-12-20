@@ -1260,3 +1260,7 @@ video.ig-thumb.hide { display: none; }
   .mode-pill { max-inline-size: 9rem; }
 }
 .md-row { align-items: start; } .md-dot { margin-top: 0.45rem; } .md-row select { align-self: center; }
+
+/* swap-to-fit verdict under each model's fit meter */
+.fit-live { margin-top: 4px; min-inline-size: 0; }
+.fit-livetag { display: inline-block; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; font-size: 10.5px; font-family: var(--mono, ui-monospace, monospace); }

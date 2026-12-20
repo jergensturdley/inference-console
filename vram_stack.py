@@ -364,8 +364,48 @@ def stack(refresh: bool = False) -> dict:
     if not refresh and _cache["data"] is not None and now - _cache["ts"] < CACHE_TTL_S:
         return _cache["data"]
     d = build()
+    d["reserve_mb"] = _reserve_mb()
     _cache.update(ts=now, data=d)
     return d
+
+
+# ---------------------------------------------------------------- swap to fit
+def _reserve_mb() -> int:
+    try:
+        return int((P.CFG if P is not None else {}).get("vram_reserve_mb", 512) or 512)
+    except (TypeError, ValueError):
+        return 512
+
+
+def fit_plan(need_mb: float, st: dict | None = None, reserve_mb: int | None = None) -> dict | None:
+    """Whether a llama.cpp launch needing `need_mb` of VRAM fits on the main GPU right now.
+
+    now    fits in free memory (plus the panel's current llama.cpp model, which a launch replaces)
+    evict  fits once the listed holders are released (fewest first: largest first)
+    no     does not fit even with everything the panel manages released
+    None when there is no GPU reading."""
+    st = st if st is not None else stack()
+    gpus = st.get("gpus") or []
+    if not gpus or need_mb <= 0:
+        return None
+    g = gpus[0]
+    reserve = _reserve_mb() if reserve_mb is None else reserve_mb
+    segs = g.get("segments") or []
+    replaced = [s for s in segs if s.get("evict") == "llama"]
+    avail = g["total_mb"] - reserve - g["used_mb"] + sum(s["used_mb"] for s in replaced)
+    out = {"need_mb": round(need_mb), "avail_mb": max(0, round(avail)), "gpu": g["name"],
+           "replaces": [s["detail"] or s["label"] for s in replaced]}
+    if need_mb <= avail:
+        return dict(out, status="now")
+    pick, got = [], avail
+    for s in sorted((s for s in segs if s.get("evict") and s["evict"] != "llama"), key=lambda s: -s["used_mb"]):
+        if got >= need_mb:
+            break
+        pick.append({"target": s["evict"], "label": s["label"], "mb": s["used_mb"]})
+        got += s["used_mb"]
+    if got >= need_mb:
+        return dict(out, status="evict", release=pick, short_mb=round(need_mb - avail))
+    return dict(out, status="no", short_mb=round(need_mb - got), max_mb=max(0, round(got)))
 
 
 # ---------------------------------------------------------------- eviction
@@ -415,6 +455,14 @@ class ReclaimBody(BaseModel):
 @router.get("")
 def api_stack(refresh: bool = False):
     return stack(refresh)
+
+
+@router.get("/fit")
+def api_fit(need_mb: float):
+    """Live swap-to-fit verdict for a launch needing need_mb of VRAM (fresh reading)."""
+    if not 0 < need_mb < 1 << 24:
+        raise HTTPException(400, "need_mb out of range")
+    return {"fit": fit_plan(need_mb, stack(True))}
 
 
 def _gpu_used(st: dict, gpu: str | None) -> int:
