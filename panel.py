@@ -249,6 +249,9 @@ app.include_router(hf_rank.router)
 import vram_stack  # noqa: E402
 vram_stack.bind(sys.modules[__name__])
 app.include_router(vram_stack.router)
+import modes  # noqa: E402
+modes.bind(sys.modules[__name__])
+app.include_router(modes.router)
 app.router.on_startup.append(lastgood.WATCHER.start)
 app.router.on_shutdown.append(lastgood.WATCHER.stop)
 _pages.index_router.register(app)

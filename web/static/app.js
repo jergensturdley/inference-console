@@ -5343,3 +5343,147 @@ document.addEventListener('keydown',e=>{
 window.addEventListener('resize',()=>{if($('#vrampop').matches(':popover-open'))vsPlace()});
 setInterval(()=>{if(!document.hidden)poll('vram',()=>vsLoad(false))},4000);
 vsLoad(false);
+
+// ---------------------------------------------------------------- Work modes (top bar)
+// One click puts this machine's GPU services in a saved state; the backend runs the steps.
+const WM={d:null,edit:null,sel:null,timer:null};
+async function wmLoad(){
+  try{WM.d=await api('/api/modes')}catch(_){return}
+  wmDrawPill();if($('#modepop').matches(':popover-open'))wmDrawPop();
+  const run=WM.d.job&&WM.d.job.running;
+  if(run&&!WM.timer)WM.timer=setInterval(()=>poll('modes',wmLoad),1500);
+  if(!run&&WM.timer){clearInterval(WM.timer);WM.timer=null;
+    const j=WM.d.job;if(j&&WM.wasRunning){toast(j.ok?'Mode ready: '+j.name:'Switching to '+j.name+' failed: '+j.error,j.ok?'ok':'err',j.ok?6000:15000);vsLoad(true);pollStatus&&pollStatus(true)}}
+  WM.wasRunning=run;
+}
+function wmName(id){const m=(WM.d.modes||[]).find(x=>x.id===id);return m?m.name:null}
+function wmDrawPill(){
+  const d=WM.d,p=$('#hdrmode');
+  if(!d||!d.systemd){p.classList.add('hide');return}
+  p.classList.remove('hide');
+  const j=d.job,t=$('#hdrmodetxt');
+  p.classList.toggle('busy',!!(j&&j.running));p.classList.toggle('err',!!(j&&!j.running&&j.ok===false&&j.can_restore));
+  if(j&&j.running){const s=j.steps.find(x=>x.status==='running');t.textContent='→ '+j.name+(s?' · '+s.text+(s.note?' ('+s.note+')':''):'')}
+  else t.textContent=wmName(d.current)||(d.modes.length?'Custom':'Modes');
+  p.title=(j&&j.running?'Switching to '+j.name:'Work mode: '+(wmName(d.current)||'none matches what is running'))+' (M)';
+}
+const WM_ICON={done:'✓',running:'…',failed:'✕',skipped:'–',cancelled:'–',pending:'·'};
+function wmJobHtml(j){
+  return '<div class="md-job"><b>'+(j.running?'Switching to ':j.ok?'Switched to ':'Could not switch to ')+esc(j.name)+'</b>'
+    +'<ol class="md-steps">'+(j.steps.length?j.steps.map(s=>'<li class="st-'+s.status+'"><span aria-hidden="true">'+WM_ICON[s.status]+'</span> '+esc(s.text)+(s.note?' <span class="hint">'+esc(s.note)+'</span>':'')+(s.secs!=null&&s.secs>=1?' <span class="hint">'+Math.round(s.secs)+'s</span>':'')+'</li>').join(''):'<li class="hint">Nothing to change.</li>')+'</ol>'
+    +(!j.running&&j.error?'<p class="md-err">'+esc(j.error)+'</p>':'')
+    +'<div class="md-jobft">'+(j.running?'<button type="button" class="btn xs" data-wmcancel>Stop after this step</button>':'')
+    +(j.can_restore?'<button type="button" class="btn xs primary" data-wmrestore>Restore previous state</button>':'')+'</div></div>';
+}
+function wmDrawPop(){
+  const d=WM.d,b=$('#modepop-body');if(!d)return;
+  const j=d.job,run=j&&j.running;
+  b.innerHTML=(j&&(run||(Date.now()/1000-(j.finished||0)<600))?wmJobHtml(j):'')
+    +(d.modes.length?'<ul class="md-modes">'+d.modes.map(m=>'<li'+(m.id===d.current?' class="cur"':'')+'><span class="md-mname"><b>'+esc(m.name)+'</b>'+(m.id===d.current?' <span class="tag ok">active</span>':'')+'<br><span class="hint">'+esc(wmSummary(m))+'</span></span>'
+      +'<button type="button" class="btn xs'+(m.id===d.current?'':' primary')+'" data-wmapply="'+esc(m.id)+'"'+(run?' disabled':'')+'>'+(m.id===d.current?'Re-apply':'Switch')+'</button></li>').join('')+'</ul>'
+      :'<p class="hint">No modes yet. A mode is a saved set of services to run or stop, like “Image gen: ComfyUI on the 7900 XT, chat model off”.</p>')
+    +'<div class="vram-ft"><button type="button" class="btn sm" data-wmedit>'+(d.modes.length?'Edit modes…':'Create a mode…')+'</button></div>';
+}
+const wmGpuShort=n=>(n||'').replace(/^(AMD )?Radeon (RX )?/,'').replace(/ \(integrated\)/,' (iGPU)');
+function wmSvcLabel(sid){const s=(WM.d.services||[]).find(x=>x.id===sid);return s?s.label:sid.split(':')[1].replace(/\.service$/,'')}
+function wmSummary(m){
+  const on=[],off=[];
+  for(const[sid,w]of Object.entries(m.services)){const g=w.gpu!=null?(WM.d.gpus.find(x=>x.index===w.gpu)||{}).name:null;(w.state==='on'?on:off).push(wmSvcLabel(sid)+(g?' on '+wmGpuShort(g):''))}
+  return (on.length?'Runs '+on.join(', '):'')+(on.length&&off.length?' · ':'')+(off.length?'Stops '+off.join(', '):'')||'Changes nothing';
+}
+function wmPlace(){const r=$('#hdrmode').getBoundingClientRect(),p=$('#modepop');p.style.top=Math.round(r.bottom+6)+'px';p.style.left=Math.round(Math.max(8,Math.min(window.innerWidth-p.offsetWidth-8,r.left)))+'px'}
+function wmToggle(){const p=$('#modepop');if(p.matches(':popover-open')){p.hidePopover();return}wmDrawPop();p.showPopover();wmPlace();wmLoad()}
+$('#hdrmode').addEventListener('click',wmToggle);
+$('#modepop').addEventListener('toggle',e=>$('#hdrmode').setAttribute('aria-expanded',String(e.newState==='open')));
+async function wmApply(id){
+  let pl;try{pl=await api('/api/modes/'+encodeURIComponent(id)+'/plan')}catch(e){return toast('Could not plan the switch: '+e.message,'err')}
+  if(pl.thermal)return toast('Thermal lockout: '+pl.thermal+'. Wait for the GPU to cool.','err',10000);
+  if(!pl.steps.length){toast(pl.mode.name+' is already active','info');return}
+  const stops=pl.steps.filter(s=>s.op==='stop').length;
+  if(!await confirmDlg('Switch to '+pl.mode.name,'<ol class="md-steps">'+pl.steps.map(s=>'<li>'+esc(s.text)+'</li>').join('')+'</ol>'
+    +(pl.comfy_busy?'<p><b>ComfyUI has '+pl.comfy_busy+' job'+(pl.comfy_busy>1?'s':'')+' queued.</b> The switch waits for them to finish; none are dropped.</p>':'')
+    +(stops?'<p class="hint">Anything using a stopped server (chat, the proxy, coding agents) loses it until you switch back.</p>':''),'Switch',false))return;
+  try{await post('/api/modes/'+encodeURIComponent(id)+'/apply',{});WM.wasRunning=true;wmLoad()}catch(e){toast('Could not switch: '+e.message,'err',10000)}
+}
+$('#modepop').addEventListener('click',async e=>{
+  const a=e.target.closest('[data-wmapply]');
+  if(a){$('#modepop').hidePopover();return wmApply(a.dataset.wmapply)}
+  if(e.target.closest('[data-wmedit]')){$('#modepop').hidePopover();return wmEdit()}
+  if(e.target.closest('[data-wmcancel]')){try{await post('/api/modes/cancel',{});toast('Stopping after the current step','info')}catch(err){toast(err.message,'err')}return wmLoad()}
+  if(e.target.closest('[data-wmrestore]')){
+    if(!await confirmDlg('Restore previous state','Put the services the failed switch touched back the way they were?','Restore'))return;
+    try{await post('/api/modes/restore',{});WM.wasRunning=true;wmLoad()}catch(err){toast('Could not restore: '+err.message,'err')}
+  }
+});
+// ---- editor
+function wmEdit(){
+  WM.edit=JSON.parse(JSON.stringify(WM.d.modes));WM.sel=(WM.edit.find(m=>m.id===WM.d.current)||WM.edit[0]||{}).id||null;
+  if(!WM.edit.length)wmNew();else wmDrawEd();
+  $('#modedlg').showModal();
+}
+function wmNew(){
+  const id='n'+Date.now().toString(36).slice(-6);
+  WM.edit.push({id,name:'New mode',services:{}});WM.sel=id;wmDrawEd();
+  setTimeout(()=>{const i=$('#md-name');if(i){i.focus();i.select()}},50);
+}
+function wmSel(){return WM.edit.find(m=>m.id===WM.sel)}
+const WM_KIND={comfy:'ComfyUI',llama:'llama.cpp',avalon:'Avalon',strata:'Strata',panel:'Panel'};
+function wmOpts(s,w){
+  const v=!w?'':w.state==='off'?'off':w.gpu!=null?'gpu:'+w.gpu:'on';
+  const o=[['','Leave as is']];
+  if(s.kind==='panel')o.push(['off','Stop']);
+  else{o.push(['on',s.kind==='comfy'?'Run (current GPU)':'Run']);if(s.kind==='comfy')for(const g of WM.d.gpus)o.push(['gpu:'+g.index,'Run on '+wmGpuShort(g.name)]);o.push(['off','Stop'])}
+  return o.map(([k,l])=>'<option value="'+k+'"'+(k===v?' selected':'')+'>'+esc(l)+'</option>').join('');
+}
+function wmRow(s,m){
+  const w=m.services[s.id];
+  return '<div class="md-row'+(w?' set':'')+'"><span class="md-dot '+(s.active?'on':'')+'" title="'+(s.active?'Running now':'Stopped')+'"></span>'
+    +'<span class="md-lab"><b>'+esc(s.label)+'</b> <span class="tag mut">'+esc(WM_KIND[s.kind]||s.kind)+(s.port?' :'+s.port:'')+'</span>'+(s.description?'<br><span class="hint">'+esc(s.description)+'</span>':'')+'</span>'
+    +'<select data-mdsvc="'+esc(s.id)+'" aria-label="'+esc(s.label)+' in this mode">'+wmOpts(s,w)+'</select></div>';
+}
+function wmDrawEd(){
+  $('#md-list').innerHTML=WM.edit.map(m=>'<button type="button" class="md-li'+(m.id===WM.sel?' sel':'')+'" data-mdsel="'+esc(m.id)+'">'+esc(m.name)+'</button>').join('')||'<p class="hint">No modes.</p>';
+  const m=wmSel(),f=$('#md-form');$('#md-del').disabled=!m;
+  if(!m){f.innerHTML='<p class="hint">Create a mode to start.</p>';return}
+  // what this mode touches first, then what is running, then the rest
+  const rank=s=>(m.services[s.id]?0:2)+(s.active?0:1);
+  const sv=WM.d.services.slice().sort((a,b)=>rank(a)-rank(b)||a.label.localeCompare(b.label)),gpu=sv.filter(s=>!s.cpu&&s.kind!=='panel'),cpu=sv.filter(s=>s.cpu),pan=sv.filter(s=>s.kind==='panel');
+  const known=new Set(sv.map(s=>s.id)),gone=Object.keys(m.services).filter(k=>!known.has(k));
+  f.innerHTML='<label class="field"><span>Name</span><input type="text" id="md-name" maxlength="40" value="'+esc(m.name)+'"></label>'
+    +'<p class="hint">Pick what runs and what stops in this mode. “Leave as is” services are not touched. Stops run first, then starts; each start waits until the server answers.</p>'
+    +'<h3 class="md-h">GPU services</h3>'+gpu.map(s=>wmRow(s,m)).join('')
+    +'<h3 class="md-h">Started from the panel</h3>'+pan.map(s=>wmRow(s,m)).join('')
+    +(cpu.length?'<details class="md-cpu"'+(cpu.some(s=>m.services[s.id])?' open':'')+'><summary>CPU-only services ('+cpu.length+')</summary>'+cpu.map(s=>wmRow(s,m)).join('')+'</details>':'')
+    +(gone.length?'<p class="md-err">This mode lists '+gone.map(g=>esc(g.split(':')[1])).join(', ')+', which no longer exist'+(gone.length>1?'':'s')+' here. Saving drops '+(gone.length>1?'them':'it')+'.</p>':'');
+}
+$('#md-list').addEventListener('click',e=>{const b=e.target.closest('[data-mdsel]');if(b){WM.sel=b.dataset.mdsel;wmDrawEd()}});
+$('#md-form').addEventListener('input',e=>{if(e.target.id==='md-name'){wmSel().name=e.target.value;const b=$('#md-list [data-mdsel="'+WM.sel+'"]');if(b)b.textContent=e.target.value||'(unnamed)'}});
+$('#md-form').addEventListener('change',e=>{
+  const sel=e.target.closest('[data-mdsvc]');if(!sel)return;
+  const m=wmSel(),v=sel.value,id=sel.dataset.mdsvc;
+  if(!v)delete m.services[id];else if(v==='on'||v==='off')m.services[id]={state:v};else m.services[id]={state:'on',gpu:parseInt(v.slice(4),10)};
+  sel.closest('.md-row').classList.toggle('set',!!v);
+});
+$('#md-new').addEventListener('click',wmNew);
+$('#md-cancel').addEventListener('click',()=>$('#modedlg').close());
+$('#md-del').addEventListener('click',async()=>{
+  const m=wmSel();if(!m)return;
+  if(!await confirmDlg('Delete mode','Delete <b>'+esc(m.name)+'</b>? Nothing running is changed.','Delete',true))return;
+  WM.edit=WM.edit.filter(x=>x!==m);WM.sel=(WM.edit[0]||{}).id||null;wmDrawEd();
+});
+$('#md-save').addEventListener('click',async()=>{
+  const known=new Set(WM.d.services.map(s=>s.id));
+  const modes=WM.edit.map(m=>({id:/^n[a-z0-9]+$/.test(m.id)&&m.id.length>8?null:m.id,name:(m.name||'').trim(),services:Object.fromEntries(Object.entries(m.services).filter(([k])=>known.has(k)))}));
+  const empty=modes.find(m=>!Object.keys(m.services).length);
+  if(empty)return toast('“'+(empty.name||'(unnamed)')+'” changes nothing: set at least one service to Run or Stop','warn',8000);
+  try{const r=await api('/api/modes',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({modes})});toast('Saved '+r.modes.length+' mode'+(r.modes.length===1?'':'s'),'ok');$('#modedlg').close();wmLoad()}
+  catch(e){toast('Could not save: '+e.message,'err',10000)}
+});
+document.addEventListener('keydown',e=>{
+  if(e.key!=='m'&&e.key!=='M'||e.metaKey||e.ctrlKey||e.altKey)return;
+  const t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable))return;
+  if($$('dialog[open]').length||$('#hdrmode').classList.contains('hide'))return;
+  e.preventDefault();wmToggle();
+});
+setInterval(()=>{if(!document.hidden&&!WM.timer)poll('modes',wmLoad)},10000);
+wmLoad();
