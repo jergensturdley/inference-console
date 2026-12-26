@@ -105,6 +105,7 @@ _engines_maya = _load("engines.maya")
 _hardware = _load("hardware")
 _engines_strata = _load("engines.strata")
 _engines_targets = _load("engines.targets")
+_engines_match = _load("engines.match")
 _routes_chats = _load("routes.chats")
 
 app = FastAPI(title="Inference Console")

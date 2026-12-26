@@ -11,7 +11,7 @@ from ..routing import RouteTable
 from ..config import _save_config_secure, CFG
 from ..procs import _engine_locked, _lan_ip, _redact_cmd, unit_log_for_port
 from ..library import SPLIT_RE
-from ..engines.avalon import (_avalon_scan, _avalon_target, _avalon_target_invalidate, AVALON_BIN,
+from ..engines.avalon import (_avalon_scan, _clean_tune, _avalon_target, _avalon_target_invalidate, AVALON_BIN,
                               AVALON_PORT, AVALON_PROFILES, SMGR)
 
 router = RouteTable()
@@ -59,8 +59,8 @@ def api_avalon_profiles():
     tgt_label = tgt["base"] if tgt["model"] else "no Flash-Next pack detected"
     for key, p in AVALON_PROFILES.items():
         defs = dict(p.get("defaults", {}))
-        if key in saved_all and isinstance(saved_all[key], dict):
-            defs.update(saved_all[key])
+        saved = _clean_tune(saved_all.get(key)) if isinstance(saved_all.get(key), dict) else {}
+        defs.update(saved)
         cmd_str = shlex.join(SMGR.build_args(key))
         out.append({
             "key": key, "label": p["label"],
@@ -71,7 +71,7 @@ def api_avalon_profiles():
             "defaults": defs,
             # What the user explicitly saved (empty = inherit profile defaults) — the tune
             # form restores this, not `defaults`, so unset fields stay unset.
-            "saved": saved_all.get(key) if isinstance(saved_all.get(key), dict) else {},
+            "saved": saved,
             "cmd": _redact_cmd(cmd_str),
             "cmd_preview": _redact_cmd(cmd_str),
             "available": Path(AVALON_BIN).exists() and bool(tgt.get("model")) and tgt["model"].exists(),
@@ -130,18 +130,11 @@ class AvalonTuneBody(BaseModel):
 def api_avalon_tune(b: AvalonTuneBody):
     if b.profile not in AVALON_PROFILES:
         raise HTTPException(400, "unknown profile")
-    tune_dict = dict(b.tune or {})
     # The select-backed fields use 0 to mean "profile default"; draft_n/ubd are free number
     # inputs where an empty box is unset and a typed 0 means "drafting off" — so 0 is a value.
-    for k in ("ctx", "batch", "ubatch", "ctk", "ctv", "draft_n", "ubd", "parallel",
-              "device", "ngl", "n_cmoe", "fa", "threads", "mlock"):
-        val = getattr(b, k, None)
-        if val is None or val == "":
-            continue
-        # 0 is "unset" for the count fields where 0 equals the default anyway.
-        if k in ("ctx", "parallel", "n_cmoe", "threads") and val == 0:
-            continue
-        tune_dict[k] = val
+    tune_dict = _clean_tune({**(b.tune or {}), **_clean_tune({k: getattr(b, k) for k in (
+        "ctx", "batch", "ubatch", "ctk", "ctv", "draft_n", "ubd", "parallel",
+        "device", "ngl", "n_cmoe", "fa", "threads", "mlock")})})
     cmd_str = shlex.join(SMGR.build_args(b.profile, tune_dict))
     if not b.preview:
         CFG.setdefault("avalon_tune", {})[b.profile] = tune_dict
@@ -182,6 +175,7 @@ def api_avalon_snapshot_save(b: AvalonSnapBody):
     cmd_str = shlex.join(SMGR.build_args(prof, tune))
     snap = {"id": uuid.uuid4().hex[:8], "name": (b.name or "").strip()[:80] or f"{prof} snapshot",
             "profile": prof, "tune": tune, "created": int(time.time()),
+            "model": str(_avalon_target()["model"] or ""),
             "cmd": _redact_cmd(cmd_str)}
     snaps = _snap_list()
     snaps.insert(0, snap)
@@ -194,6 +188,9 @@ def api_avalon_snapshot_launch(b: AvalonSnapLaunchBody):
     snap = next((s for s in _snap_list() if s.get("id") == b.id), None)
     if not snap:
         raise HTTPException(404, "snapshot not found")
+    model = snap.get("model")      # absent in snapshots saved before the pack was recorded
+    if model and str(_avalon_target()["model"] or "") != model:
+        api_avalon_target_set(AvalonTargetBody(model=model))
     return SMGR.start(snap["profile"], snap.get("tune"))
 
 @router.delete("/api/avalon/snapshots/{sid}")

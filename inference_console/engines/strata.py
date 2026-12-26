@@ -266,7 +266,8 @@ def strata_status(refresh: bool = False) -> dict:
     if not refresh and cached is not None and now - _strata_cache["ts"] < _STRATA_TTL:
         out = dict(cached)
         out["health"] = strata_health(out.get("port"))
-        out["running"] = out["running"] and out["health"] in ("ready", "loading")
+        # A loading Strata does not answer on its port yet; that is not a stop.
+        out["running"] = out["running"] and (out["health"] in ("ready", "loading") or out.get("state") == "loading")
         return out
     st = _strata_status_now()
     _strata_cache["ts"] = now
@@ -318,7 +319,7 @@ def _strata_status_now() -> dict:
             except (TypeError, ValueError):
                 pass
             if r0.get("state") in ("ready", "loading"):
-                out["running"] = True
+                out["running"], out["state"] = True, r0["state"]
         serving = j.get("serving")
         if isinstance(serving, bool):
             out["running"] = serving

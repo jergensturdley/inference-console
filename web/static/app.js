@@ -152,12 +152,14 @@ document.addEventListener('click',e=>{
 
 let cfRes=null;
 const cfDlg=$('#confirmdlg');
-cfDlg.addEventListener('close',()=>{if(cfRes){const r=cfRes;cfRes=null;r(false);}});
+// The event comes late: by then a follow-up question may already be open, and must not be cancelled.
+cfDlg.addEventListener('close',()=>{if(cfRes&&!cfDlg.open){const r=cfRes;cfRes=null;r(false);}});
 $('#cf-no').addEventListener('click',()=>{if(cfRes){const r=cfRes;cfRes=null;cfDlg.close();r(false);}});
 $('#cf-yes').addEventListener('click',()=>{if(cfRes){const r=cfRes;cfRes=null;cfDlg.close();r(true);}});
 function confirmDlg(title,msg,okLabel,danger){
   return new Promise(res=>{
     if(cfDlg.open)cfDlg.close();
+    if(cfRes){const r=cfRes;cfRes=null;r(false);}
     $('#cf-title').textContent=title||'Confirm';
     $('#cf-msg').innerHTML=msg||'';
     const yes=$('#cf-yes');
@@ -260,10 +262,83 @@ const SHX=new Set(); // expanded multi-shard groups
 const STAR_ON='<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
 const STAR_OFF='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
 
-async function loadModels(){
+async function loadModels(refresh){
   const d=await api('/api/models');
   MODELS=d.models||[];MMP=d.mmproj||[];CAPS=d.caps||{};DEF_CTX=d.default_ctx||16384;
   renderModels();
+  loadEngineModels(refresh);
+}
+/* ---------- which engine runs what (Strata, Avalon, Maya) ---------- */
+// ENG.by_path[library path] = {llama, engines:[entry]}; ENG.extra = models those engines have
+// outside the library. Loaded after the list, since it asks the Strata CLI.
+let ENG=null,MENGINE='';
+const ENG_NAME={llama:'llama.cpp',strata:'Strata',avalon:'Avalon',maya:'Maya'};
+async function loadEngineModels(refresh){
+  try{ENG=await api('/api/models/engines'+(refresh===true?'?refresh=1':''))}
+  catch(e){ENG=ENG||{by_path:{},extra:[],engines:{}};ENG.error=e.message}
+  renderModels();
+}
+const engOf=m=>(ENG&&ENG.by_path&&ENG.by_path[m.path])||{llama:null,engines:[]};
+const engRunning=x=>!!(x.engine==='maya'&&x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config);
+function engBtnText(x){return engRunning(x)?'Running in Maya':x.state==='setup'?'Set up for '+ENG_NAME[x.engine]+'…':'Load in '+ENG_NAME[x.engine]}
+// ref: "path|index" for a library row, "extra|index" for the list below it
+function engBtnHtml(x,ref,primary){
+  if(x.state==='off')return '<span class="mt eng-off">'+ENG_NAME[x.engine]+': '+esc(x.reason||'not available')+'</span>';
+  const tip=x.config?' title="Config '+esc(x.detail||'')+(x.ctx?' · '+n0(x.ctx)+' ctx':'')+'"':'';
+  return '<button type="button" class="btn xs'+(primary?' primary':' eng-btn')+'" data-act="eng" data-eng="'+esc(ref)+'"'+tip+(engRunning(x)?' disabled':'')+'>'+esc(engBtnText(x))+'</button>';
+}
+function renderEngineExtras(q){
+  const all=(ENG&&ENG.extra)||[],st=(ENG&&ENG.engines&&ENG.engines.strata)||{};
+  const list=all.map((x,i)=>({x,i})).filter(({x})=>(!MENGINE||x.engine===MENGINE)&&(!q||(x.name+' '+x.detail+' '+x.engine).toLowerCase().includes(q)));
+  const errs=[ENG&&ENG.error?'Could not check which engines can run these models: '+ENG.error:'',st.error?'Strata could not list its models: '+st.error:''].filter(Boolean);
+  $('#enginecard').classList.toggle('hide',!all.length&&!errs.length);
+  $('#engineerr').textContent=errs.join(' ');$('#engineerr').classList.toggle('hide',!errs.length);
+  $('#engineinfo').textContent=all.length+' model'+(all.length===1?'':'s');
+  $('#enginelist').innerHTML=list.map(({x,i})=>'<div class="frow eng-row"><span class="eng-main"><b>'+esc(x.name)+'</b> <span class="tag">'+ENG_NAME[x.engine]+'</span>'
+    +'<br><span class="hint">'+[esc(x.detail),x.size_h?esc(x.size_h):'',x.ctx?n0(x.ctx)+' ctx':''].filter(Boolean).join(' · ')+'</span></span>'
+    +engBtnHtml(x,'extra|'+i,true)+'</div>').join('')||(all.length?'<div class="empty">None match this filter.</div>':'');
+}
+function engFind(ref){
+  const k=ref.lastIndexOf('|'),key=ref.slice(0,k),i=+ref.slice(k+1);
+  if(key==='extra'){const x=ENG.extra[i];return x&&{x,name:x.name}}
+  const m=MODELS.find(y=>y.path===key),x=m&&engOf(m).engines[i];
+  return x&&{x,name:m.name};
+}
+let ENG_SETUP=null;   // {path,name} of the Maya setup started from here, to offer Load when it ends
+async function engLaunch(x,name,btn){
+  if(btn){btn.disabled=true;btn.textContent='Starting…'}
+  try{
+    if(x.state==='setup'){
+      if(!await confirmDlg('Set up for Maya','Maya prepares <b>'+esc(name)+'</b> once before it can load it: it builds its engine if needed and writes its own files next to the model. '
+        +'This can take a few minutes or much longer. It does not download a model.<br><br>You can follow or cancel it in Settings › Engine setup.','Start setup',false))throw cancelled();
+      await withConflictRetry(()=>post('/api/maya/setup',{path:x.path,confirm:true}));
+      ENG_SETUP={path:x.path,name};
+      toast('Setting up '+name+' for Maya','ok',8000,{actions:[{label:'Follow',run:()=>setTab('settings')}]});
+      await loadSetup();
+    }else if(x.engine==='strata')await stLaunchConfirm(x.form,null,name);
+    else if(x.engine==='avalon')await avLaunchPack(x.path,name);
+    else await mayaLaunch(x.config,name);
+  }catch(e){if(!e.cancelled)toast((x.state==='setup'?'Maya setup':ENG_NAME[x.engine]+' start')+' failed: '+e.message,'err',15000)}
+  await pollEngines(true);renderModels();   // redraws the button too
+}
+async function avLaunchPack(path,name){
+  if(AV&&AV.running&&!await confirmDlg('Replace the Avalon model','Stop Avalon'+(AV.model?' (<b>'+esc(String(AV.model).split('/').pop())+'</b>)':'')+' and load <b>'+esc(name)+'</b>?<br><br>Requests in flight are interrupted.','Stop & load',true))throw cancelled();
+  const t=await api('/api/avalon/targets'),was=((t.targets||[]).find(z=>z.current)||{}).path||'';
+  await post('/api/avalon/target',{model:path});
+  const prof=ASEL||'flagship';
+  try{await withConflictRetry(()=>post('/api/avalon/start',{profile:prof}))}
+  catch(e){await post('/api/avalon/target',{model:was}).catch(()=>{});throw e}
+  AV_TGT_SIG='';
+  toast('Avalon is loading '+name+' ('+((ALIST||[]).find(p=>p.key===prof)||{label:prof}).label+')','ok',6000,{actions:[{label:'Open Avalon',run:()=>setTab('avalon')}]});
+}
+async function mayaLaunch(config,name){
+  const sw=!!(MAYA&&MAYA.running);
+  if(sw){
+    if(!await confirmDlg('Switch Maya','Stop <b>'+esc(MAYA.model_name||'the running model')+'</b> and start <b>'+esc(name)+'</b>?','Switch',true))throw cancelled();
+    USER_STOP_AT=Date.now();
+  }
+  await withConflictRetry(()=>post(sw?'/api/maya/switch':'/api/maya/start',{config}));
+  toast('Maya is loading '+name+'. Large models take a few minutes.','ok',6000,{actions:[{label:'Open Maya',run:()=>setTab('maya')}]});
 }
 // Swap-to-fit: the same verdict as vram_stack.fit_plan, recomputed from the live VRAM stack
 // so the badges follow the GPU without reloading the model list.
@@ -326,6 +401,10 @@ function modelRow(m,i){
   const chev=SHX.has(m.path)
     ?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M6 9l6 6 6-6"/></svg>'
     :'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M9 6l6 6-6 6"/></svg>';
+  // other engines: the first one that can start leads when this llama.cpp build cannot read the model
+  const eng=engOf(m),can=st=>eng.engines.findIndex(x=>x.state===st),lead=eng.llama!==false?-1:can('ready')>=0?can('ready'):can('setup');
+  if(eng.llama===false)tags.push('<span class="tag warn" title="The configured llama-server does not list the architecture '+esc(m.arch)+'. A newer build may.">not in this llama.cpp build</span>');
+  eng.engines.forEach((x,k)=>{if(k!==lead&&(x.state!=='off'||eng.llama===false||x.config))tags.push(engBtnHtml(x,m.path+'|'+k))});
   if(sh)tags.push('<button class="btn xs ghost" data-act="shards" title="Show individual shard files">'+chev+' '+m.shards.length+' shards</button>');
   const tps=m.bench&&m.bench.gen_tps;
   return '<div class="mrow'+(running?' run':'')+'" data-i="'+i+'" data-path="'+esc(m.path)+'" data-name="'+esc(m.name)+'" data-size="'+esc(m.size_h)+'"'+(sh?' data-shards="'+m.shards.length+'"':'')+'>'
@@ -337,7 +416,8 @@ function modelRow(m,i){
     +fitCellHtml(m.fit)
     +'<span class="num mspd" title="'+(tps?'Last benchmark':'Not benchmarked yet')+'">'+(tps?esc(tps)+' t/s':'—')+'</span>'
     +'<div class="acts">'
-    +'<button class="btn primary xs" data-act="start">'+(running?'Reload':'Load')+'</button>'
+    +(lead>=0?engBtnHtml(eng.engines[lead],m.path+'|'+lead,true)
+      :'<button class="btn primary xs" data-act="start">'+(running?'Reload':'Load')+'</button>')
     +'<button class="btn xs" data-act="tune" title="Open Launch &amp; Config Optimizer">Tune…</button>'
     +'<details class="rowmenu"><summary class="btn xs ghost" title="More" aria-label="More actions for '+esc(m.name)+'">⋯</summary><div class="rowmenu-pop">'
     +'<label class="rm-lbl">Load preset<select data-preset aria-label="Preset for '+esc(m.name)+'">'
@@ -362,7 +442,8 @@ function renderModels(){
     if(FILTER==='fit'&&(!m.fit||m.fit.status==='overflow'))return false;
     if(FILTER==='moe'&&!m.moe)return false;
     if(FILTER==='vl'&&!m.vl)return false;
-    if(FILTER==='run'&&!(ACTIVE&&ACTIVE.model===m.path))return false;
+    if(FILTER==='run'&&!(ACTIVE&&ACTIVE.model===m.path)&&!engOf(m).engines.some(engRunning))return false;
+    if(MENGINE&&(MENGINE==='llama'?engOf(m).llama===false:!engOf(m).engines.some(x=>x.engine===MENGINE)))return false;
     if(q&&!(m.name+' '+m.arch+' '+m.quant+' '+(m.params||'')).toLowerCase().includes(q))return false;
     return true;
   });
@@ -375,6 +456,7 @@ function renderModels(){
     arch:(a,b)=>a.arch.localeCompare(b.arch)||a.name.localeCompare(b.name)
   }[SORT]||((a,b)=>a.name.localeCompare(b.name));
   list=list.slice().sort(by);
+  renderEngineExtras(q);
   const bytes=MODELS.reduce((s,m)=>s+m.size,0);
   $('#libinfo').textContent=MODELS.length+' models · '+gib(bytes)+(MMP.length?' · '+MMP.length+' mmproj':'');
   if($('#nb-models'))$('#nb-models').textContent=String(MODELS.length);
@@ -391,11 +473,13 @@ function renderModels(){
 }
 $('#msearch').addEventListener('input',renderModels);
 $('#msort').addEventListener('change',e=>{SORT=e.target.value;renderModels()});
+$('#mengine').addEventListener('change',e=>{MENGINE=e.target.value;renderModels()});
+$('#enginelist').addEventListener('click',e=>{const b=e.target.closest('[data-eng]'),f=b&&engFind(b.dataset.eng);if(f)engLaunch(f.x,f.name,b)});
 $$('#mfilter button').forEach(b=>b.addEventListener('click',()=>{
   $$('#mfilter button').forEach(x=>x.classList.toggle('on',x===b));FILTER=b.dataset.f;renderModels()}));
 $('#rescan').addEventListener('click',async()=>{
   const b=$('#rescan');b.disabled=true;
-  try{await loadModels();toast('Library rescanned — '+MODELS.length+' models','ok',2200)}
+  try{await loadModels(true);toast('Library rescanned — '+MODELS.length+' models','ok',2200)}
   catch(e){toast('Scan failed: '+e.message,'err')}
   b.disabled=false;
 });
@@ -419,6 +503,7 @@ $('#modellist').addEventListener('click',async e=>{
     return;
   }
   if(b.dataset.act==='copy')return copy(path,'Path');
+  if(b.dataset.act==='eng'){const f=engFind(b.dataset.eng);if(f)engLaunch(f.x,f.name,b);return}
   if(b.dataset.act==='tune'){if(m)openLaunchModal(m);return;}
   if(b.dataset.act==='del'){
     const ns=row.dataset.shards;
@@ -586,6 +671,7 @@ function cancelled(){const e=new Error('cancelled');e.cancelled=true;return e}
 async function withConflictRetry(run){
   try{return await run()}
   catch(e){
+    if(/^GPU memory is held by/i.test(e.message||''))return releaseAndRetry(e,run);
     const c=CONFLICT_STOPS.find(x=>x[0].test(e.message||''));
     if(!c)throw e;
     if(!await confirmDlg('GPU in use',esc(e.message)+'<br><br>Stop '+esc(c[1])+' and retry?','Stop '+c[1]+' & retry',true))throw cancelled();
@@ -594,6 +680,18 @@ async function withConflictRetry(run){
     await new Promise(r=>setTimeout(r,1500));  // let the engine release VRAM before retrying
     return await run();
   }
+}
+// Held by something other than an engine (ComfyUI): release what the panel can, then retry.
+async function releaseAndRetry(err,run){
+  let segs=[];try{const g=(await api('/api/vram?refresh=1')).gpus[0];segs=(g&&g.segments||[]).filter(s=>s.evict)}catch(_){}
+  if(!segs.length)throw err;
+  if(!await confirmDlg('GPU in use',esc(err.message)+'<br><br>Release '+segs.map(s=>'<b>'+esc(s.label)+'</b> ('+gbs(s.used_mb)+')').join(', ')+' and retry?','Release & retry',true))throw cancelled();
+  for(const s of segs){
+    const r=await post('/api/vram/evict',{target:s.evict});
+    if(r.scheduled){toast(r.note+'. Try again once it has restarted.','warn',12000);throw cancelled()}
+  }
+  await new Promise(r=>setTimeout(r,1500));vsLoad(true);
+  return run();
 }
 async function launchWithConflictRetry(body,name){
   // swap to fit: release what must go first (ComfyUI keeps queued renders: it restarts after them)
@@ -823,6 +921,7 @@ function drawHeader(){
     t.textContent='no server running';
     document.title='Inference Console — Local Inference Manager';
   }
+  noteEngineStates();
   const setDot=(id,st)=>{const d=$(id);if(d)d.className='ndot'+(st==='ok'?' ok':st==='warn'?' warn':'');};
   const ap=(AV&&AV.port)||8086;
   setDot('#nd-server',(ACTIVE&&ACTIVE.port!==ap)?(ACTIVE.ready?'ok':'warn'):'');
@@ -837,6 +936,32 @@ function drawHeader(){
     srvIdle.textContent=txt;srvIdle.classList.remove('hide');
   }else{
     idleChip.classList.add('hide');srvIdle.classList.add('hide');
+  }
+}
+// Strata, Avalon and Maya refresh on their own tab; elsewhere this keeps the header, the chat
+// target and the engines table true, so a load can be left alone and announces itself.
+async function pollEngines(force){
+  const get=(t,u,set)=>force||tab!==t?api(u).then(set).catch(()=>{}):null;
+  await Promise.all([get('strata','/api/strata/status',s=>{STRATA=s}),get('avalon','/api/avalon/status',s=>{AV=s}),get('maya','/api/maya/status',s=>{MAYA=s})]);
+  drawHeader();drawChatTarget();
+  const run=(MAYA&&MAYA.running&&MAYA.config_path)||'';   // library rows show which Maya config runs
+  if(run!==ENG_ROW){ENG_ROW=run;renderModels()}
+}
+let ENG_ROW='';
+const engLoading=()=>!!(AV&&AV.running&&AV.state!=='ready'||STRATA&&STRATA.running&&STRATA.health!=='ready'||MAYA&&MAYA.running&&MAYA.state!=='ready');
+const ENG_PREV={};
+function noteEngineStates(){
+  for(const [t,s,ready,name] of [['strata',STRATA,STRATA&&STRATA.health==='ready',STRATA&&STRATA.model],
+    ['avalon',AV,AV&&AV.state==='ready',AV&&String(AV.model||'').split('/').pop()],
+    ['maya',MAYA,MAYA&&MAYA.state==='ready',MAYA&&(MAYA.alias||MAYA.model_name)]]){
+    if(!s)continue;
+    const now=s.running?(ready?'ready':'loading'):'stopped',was=ENG_PREV[t];ENG_PREV[t]=now;
+    if(was!=='loading'||now==='loading')continue;
+    if(now==='ready'){playReadyChime();toast(ENG_NAME[t]+' ready'+(name?': '+name:'')+(s.port?' on :'+s.port:''),'ok',4500)}
+    else if(Date.now()-USER_STOP_AT>20000){   // a stop we asked for is not a crash
+      const le=s.last_exit||{},why=le.error||exitHeadline(le);
+      toast(ENG_NAME[t]+' stopped while loading'+(why?': '+String(why).slice(0,220):''),'err',0,{sticky:true,actions:[{label:'Open log',run:()=>setTab(t)}]});
+    }
   }
 }
 let PREV_SRV=null,LAST_EXIT_TS=null,LAST_EXIT_SEEDED=false,USER_STOP_AT=0;
@@ -1768,7 +1893,8 @@ async function loadStrataPresets(){
       +' <button class="btn xs danger" data-stp="'+esc(p.name)+'" data-act="del" title="Delete preset" aria-label="Delete preset">'+xSvg+'</button></span>').join('')
       :'<span class="hint">'+(d.error?(/not found/i.test(d.error)?'Install Strata to see its presets here.':'Could not list Strata presets: '+esc(d.error)):'No saved presets yet. Name one in the launch form to save this exact configuration.')+'</span>';
     const sel=$('#st-preset'),cur=sel.value;
-    sel.value=cur;
+    sel.innerHTML='<option value="">(none)</option>'+ps.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join('');
+    if(ps.some(p=>p.name===cur))sel.value=cur;
     if(STRATA)drawStrata(STRATA);
   }catch(e){}
 }
@@ -1791,30 +1917,41 @@ $('#st-plan').addEventListener('click',async()=>{
   }catch(e){stOut('Plan failed: '+e.message)}
   b.disabled=false;b.textContent='Preview plan (read-only)';
 });
-async function stLaunchConfirm(form,btn){
-  const old=btn.textContent;
-  // Read-only plan first, so the confirm states what strata will actually do with the
-  // files on this machine instead of warning about a download that is not coming.
-  btn.disabled=true;btn.textContent='Checking plan…';
-  let msg='Strata may download model files (tens of GB) and load a server into memory. Continue?';
-  let local=false;
+// What Strata's read-only plan says about a launch: {refuse} | {local} | {msg}.
+function stPlanVerdict(r){
+  const j=r.json||{},e=j.error;
+  if(r.ok===false&&e)return {refuse:typeof e==='string'?e:(e.message||'Strata refused this model')};
+  if(r.ok===false)return {msg:'Strata could not check this launch first: '+(r.error||r.raw||'no answer')+'. Launch anyway?'};
+  const p=j.plan||{},m=p.model||{},d=p.download||{};
+  if(m.own_files||d.gb===0)return {local:true};
+  const gb=d.gb!=null?d.gb:m.model_gb;
+  return {msg:(m.title||'The model')+' is not complete on this machine, so Strata will download '+(gb!=null?gb+' GB':'what is missing')+'. Download it and load the server?'};
+}
+async function stLaunchConfirm(form,btn,name){
+  const old=btn&&btn.textContent,say=t=>{if(btn)btn.textContent=t};
+  if(btn)btn.disabled=true;
   try{
-    const r=await post('/api/strata/launch',Object.assign({},form,{plan:true}));
-    const m=r.json&&r.json.plan&&r.json.plan.model;
-    if(m&&m.own_files)local=true;   // nothing to fetch: no download warning, just launch
-    else if(m)msg=esc(m.title||'The model')+' is not on this machine, so Strata will download '
-      +(m.model_gb!=null?m.model_gb+' GB':'it')+'. Load the server into memory?';
-  }catch(e){}
-  btn.disabled=false;btn.textContent=old;
-  if(!local&&!await confirmDlg('Launch Strata',msg,'Launch',true))return;
-  btn.disabled=true;btn.textContent='Launching…';
-  try{
-    const r=await post('/api/strata/launch',form);
-    toast('Strata launch accepted — loading…','ok',4000);
+    // Read-only plan first: it names a refusal or a download before anything is stopped or loaded.
+    say('Checking plan…');
+    const v=stPlanVerdict(await post('/api/strata/launch',Object.assign({},form,{plan:true})));
+    if(v.refuse)throw new Error(v.refuse);
+    if(v.msg&&!await confirmDlg('Launch Strata',esc(v.msg),'Launch',true))throw cancelled();
+    let body=form;
+    if(STRATA&&STRATA.running&&!form.restart&&!form.port){
+      if(!await confirmDlg('Replace the Strata model','Stop <b>'+esc(STRATA.model||'the running model')+'</b> and load <b>'+esc(name||form.preset||form.model||'the new one')+'</b>?<br><br>Requests in flight are interrupted.','Stop & load',true))throw cancelled();
+      body=Object.assign({},form,{restart:true});
+    }
+    say('Launching…');
+    // The call returns when Strata serves; say so if it is taking a while (a refusal comes at once).
+    const r=await withConflictRetry(()=>{
+      const t=setTimeout(()=>toast('Strata is loading '+(name||form.preset||'the model')+'. This can take a few minutes.','ok',6000),1500);
+      return post('/api/strata/launch',body).finally(()=>clearTimeout(t));
+    });
     if(r.state){STRATA=r.state;drawStrata(STRATA)}
+    toast('Strata launched'+(name||form.preset?': '+(name||form.preset):''),'ok');
     pollStatus(true);loadStrataPresets();
-  }catch(e){toast('Strata launch failed: '+e.message,'err',15000)}
-  btn.disabled=false;btn.textContent=old;
+  }catch(e){if(!btn)throw e;if(!e.cancelled)toast('Strata launch failed: '+e.message,'err',15000)}
+  finally{if(btn){btn.disabled=false;btn.textContent=old}}
 }
 $('#st-launch').addEventListener('click',()=>stLaunchConfirm(stForm(),$('#st-launch')));
 $('#st-start').addEventListener('click',()=>{
@@ -1823,6 +1960,7 @@ $('#st-start').addEventListener('click',()=>{
 });
 $('#stratastopbtn').addEventListener('click',async()=>{
   if(!await confirmDlg('Stop Strata','Unload the Strata model?','Stop',true))return;
+  USER_STOP_AT=Date.now();
   try{const r=await post('/api/strata/stop');STRATA=r.state;drawStrata(STRATA);pollStatus(true);toast('Strata stopped','ok')}
   catch(e){toast('Stop failed: '+e.message,'err',8000)}
 });
@@ -1902,7 +2040,7 @@ async function loadAvalon(forceAux){
         +(AV.running&&AV.profile===p.key?' <span class="tag ok">running</span>':'')
         +(p.available?'':' <span class="tag err">config missing</span>')
         +'<br><span class="hint">'+esc(p.desc)+'</span><br><span class="tag ok" style="margin-top:4px">'+esc(p.speed)+'</span></span></label>').join('');
-      $$('#avalonprofiles input[name=sprof]').forEach(r=>r.addEventListener('change',()=>{ASEL=r.value;loadAvalon();previewAvalonTune()}));
+      $$('#avalonprofiles input[name=sprof]').forEach(r=>r.addEventListener('change',async()=>{ASEL=r.value;delete $('#avalontunebox').dataset.loaded;await loadAvalon();previewAvalonTune()}));
     }
     const c=$('#avalonchip');
     c.textContent=AV.running?(AV.state==='ready'?'avalon · ready':'avalon · loading'):'avalon · stopped';
@@ -2037,8 +2175,9 @@ async function loadAvalonSnaps(){
       +'<button class="btn xs danger" data-snapdel="'+esc(s.id)+'" title="Delete snapshot" aria-label="Delete snapshot">'+xSvg+'</button></div>').join('');
     $$('[data-snaplaunch]').forEach(b=>b.addEventListener('click',async()=>{
       b.disabled=true;
-      try{await post('/api/avalon/snapshots/launch',{id:b.dataset.snaplaunch});toast('Avalon starting (125B load takes a while)','ok');loadAvalon();}
-      catch(e){toast('Launch failed: '+e.message,'err',12000);b.disabled=false;}
+      try{await withConflictRetry(()=>post('/api/avalon/snapshots/launch',{id:b.dataset.snaplaunch}));toast('Avalon starting (125B load takes a while)','ok');AV_TGT_SIG='';loadAvalon();}
+      catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',12000)}
+      b.disabled=false;
     }));
     $$('[data-snapdel]').forEach(b=>b.addEventListener('click',async()=>{
       const sn=AVSNAPS.find(x=>x.id===b.dataset.snapdel);
@@ -2075,19 +2214,13 @@ $('#avlogauto').addEventListener('change',()=>{if($('#avlogauto').checked)$('#av
 $('#avlogcopy').addEventListener('click',()=>copy(AVLOGTEXT,'Avalon log'));
 $('#avalonstart').addEventListener('click',async()=>{
   $('#avalonstart').disabled=true;
-  try{await post('/api/avalon/start',{profile:ASEL,tune:getAvalonTuneForm()});toast('Avalon starting — a 125B load takes a while','ok')}
-  catch(e){
-    const t=e.message;
-    if(t.indexOf('Stop the llama.cpp server')>=0){
-      if(await confirmDlg('VRAM conflict','This profile needs the VRAM the llama.cpp server is holding.<br><br>Stop the llama.cpp server and start Avalon?','Stop llama.cpp & start Avalon',true)){
-        try{await post('/api/server/stop');pollStatus(true);$('#avalonstart').click()}
-        catch(e2){toast('Could not stop the llama.cpp server: '+e2.message,'err')}}
-    }else toast('Start failed: '+t,'err',12000);
-  }
+  try{await withConflictRetry(()=>post('/api/avalon/start',{profile:ASEL,tune:getAvalonTuneForm()}));toast('Avalon starting. A 125B load takes a while.','ok')}
+  catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err',12000)}
   loadAvalon();
 });
 $('#avalonstop').addEventListener('click',async()=>{
   if(!await confirmDlg('Stop Avalon','Stop the Avalon server? Running requests will be interrupted.','Stop',true))return;
+  USER_STOP_AT=Date.now();
   $('#avalonstop').disabled=true;
   try{const r=await post('/api/avalon/stop');toast(r.stopped?'Avalon stopped':'Stop requested — port still busy, check the log',r.stopped?'ok':'warn')}
   catch(e){toast('Stop failed: '+e.message,'err')}
@@ -2186,7 +2319,7 @@ function drawMaya(s,list){
     if(!MSEL||!list.some(c=>c.path===MSEL))MSEL=(s.running&&s.config_path)||'';
     if(!MSEL&&list.length)MSEL=(list.find(c=>c.available)||list[0]).path;
     if(!list.length){
-      $('#mayaconfigs').innerHTML='<div class="empty"><b>No Project Maya configs found</b>Expected JSON configs in <code>~/project-maya/</code> (e.g. <code>maya-hy4-flash-maya-xs.json</code>).</div>';
+      $('#mayaconfigs').innerHTML='<div class="empty"><b>No Project Maya configs found</b>Models on disk that Maya can run have a <b>Set up for Maya</b> button in the library.<br><button type="button" class="btn sm" data-goto="models" style="margin-top:8px">Open Models</button></div>';
     }else{
       $('#mayaconfigs').innerHTML=list.map(c=>{
         const isRun=s.running&&(s.config_path===c.path||s.config_id===c.id);
@@ -2256,6 +2389,7 @@ $('#mayaconfigs').addEventListener('change',async e=>{
   finally{cb.disabled=false}
 });
 $('#mayaconfigs').addEventListener('click',e=>{
+  const g=e.target.closest('[data-goto]');if(g)return setTab(g.dataset.goto);
   const b=e.target.closest('[data-mact]');if(!b)return;
   const row=b.closest('[data-mpath]');MSEL=row.dataset.mpath;
   ({start:'#mayastart',switch:'#mayaswitch',stop:'#mayastop'})[b.dataset.mact]&&$(({start:'#mayastart',switch:'#mayaswitch',stop:'#mayastop'})[b.dataset.mact]).click();
@@ -2269,9 +2403,9 @@ $('#mayastart').addEventListener('click',async()=>{
   if(!MSEL)return;
   $('#mayastart').disabled=true;
   try{
-    await post('/api/maya/start',{config:MSEL,switch:false});
+    await withConflictRetry(()=>post('/api/maya/start',{config:MSEL,switch:false}));
     toast('Maya starting. Large models take a few minutes; progress shows at the top of this page','ok',6000);
-  }catch(e){toast('Start failed: '+e.message,'err',12000)}
+  }catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err',12000)}
   loadMaya();refreshMayaLog();
 });
 $('#mayaswitch').addEventListener('click',async()=>{
@@ -2288,6 +2422,7 @@ $('#mayaswitch').addEventListener('click',async()=>{
 $('#mayastop').addEventListener('click',async()=>{
   const loading=MAYA&&MAYA.running&&MAYA.state!=='ready';
   if(!await confirmDlg(loading?'Cancel Maya load':'Stop Maya',(loading?'Stop loading ':'Stop ')+'<b>'+esc(MAYA&&MAYA.model_name||'Maya')+'</b> and release its GPU memory?',loading?'Cancel load':'Stop',true))return;
+  USER_STOP_AT=Date.now();
   $('#mayastop').disabled=true;
   try{
     const r=await post('/api/maya/stop');
@@ -2444,6 +2579,7 @@ function drawSetup(){
   const box=$('#setuplog');
   if(J.log&&J.log.length){box.classList.remove('hide');paintInto(box,J.log.join('\n'))}
   const running=J.state==='running';
+  $('#setup-cancel').classList.toggle('hide',!(running&&J.cancellable));
   $$('#t-settings button[id^="setup-"][id$="-btn"]').forEach(b=>b.disabled=running);
   if(!A.source_exists)$('#setup-avalon-btn').disabled=true;
   if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{if(!document.hidden)poll('setup',loadSetup);if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
@@ -2454,11 +2590,25 @@ function drawSetup(){
   if(SETUP_SEEN===null)SETUP_SEEN=jk;
   else if(jk!==SETUP_SEEN){
     SETUP_SEEN=jk;
-    if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
-    if(J.state==='failed')toast('Engine setup failed. See the log in Settings.','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
+    if(J.state==='done'&&J.name==='Maya setup')engSetupDone();
+    else if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
+    if(J.state==='failed'&&(J.log||[]).slice(-1)[0]==='failed: cancelled')toast('Setup cancelled','ok');
+    else if(J.state==='failed')toast('Engine setup failed. See the log in Settings.','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
   }
   drawJobs();
 }
+async function engSetupDone(){
+  const w=ENG_SETUP;ENG_SETUP=null;
+  await loadEngineModels();
+  const x=w&&engOf(w).engines.find(y=>y.engine==='maya'&&y.state==='ready');
+  if(x)toast(w.name+' is ready for Maya','ok',0,{sticky:true,actions:[{label:'Load now',run:()=>engLaunch(x,w.name)}]});
+  else toast('Maya setup finished. If the model is not startable yet, the setup log says what is missing.','warn',0,{sticky:true,
+    actions:[{label:'Open log',run:()=>setTab('settings')},{label:'Open Maya',run:()=>setTab('maya')}]});
+}
+$('#setup-cancel').addEventListener('click',async()=>{
+  if(!await confirmDlg('Cancel setup','Stop the running setup? You can start it again later.','Stop setup',true))return;
+  try{await post('/api/setup/cancel');loadSetup()}catch(e){toast('Cancel failed: '+e.message,'err')}
+});
 async function setupInstall(engine,variant,msg){
   if(!await confirmDlg('Engine setup',msg,'Install',false))return;
   try{await post('/api/setup/install',{engine,variant,confirm:true});toast('Setup started: '+engine,'ok');loadSetup()}
@@ -2604,8 +2754,8 @@ function buildPaletteItems(){
   }
   (AVSNAPS||[]).forEach(s=>{
     items.push({label:'Launch Avalon snapshot: '+s.name,sub:s.profile||'snapshot',run:async()=>{
-      try{await post('/api/avalon/snapshots/launch',{id:s.id});toast('Avalon starting: '+s.name,'ok');setTab('avalon');loadAvalon();}
-      catch(e){toast('Launch failed: '+e.message,'err',10000)}
+      try{await withConflictRetry(()=>post('/api/avalon/snapshots/launch',{id:s.id}));toast('Avalon starting: '+s.name,'ok');setTab('avalon');loadAvalon();}
+      catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',10000)}
     }});
   });
   if(STRATA&&STRATA.running){
@@ -2624,8 +2774,11 @@ function buildPaletteItems(){
   });
   items.push({label:'Toggle light / dark theme',sub:'Appearance',run:()=>$('#theme').click()});
   items.push({label:'Rescan model directories',sub:'Models',run:()=>$('#rescan').click()});
+  const engItem=(x,name)=>{if(x.state!=='off'&&!engRunning(x))items.push({label:engBtnText(x)+': '+name,sub:x.detail||x.size_h||ENG_NAME[x.engine],run:()=>engLaunch(x,name)})};
+  ((ENG&&ENG.extra)||[]).forEach(x=>engItem(x,x.name));
   MODELS.forEach(m=>{
-    items.push({
+    engOf(m).engines.forEach(x=>engItem(x,m.name));
+    if(engOf(m).llama!==false)items.push({
       label:'Load model: '+m.name,
       sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+(m.fit.live!==undefined&&fitLive(m.fit.vram_used_mb)?fitLiveText(fitLive(m.fit.vram_used_mb)):m.fit.label):''),
       run:async()=>{
@@ -3531,6 +3684,7 @@ function tick(){
   if(tab==='agent')poll('agent',loadAgentStatus);
   if(tab==='maya')poll('maya',loadMaya);
   if(TICKS%2===0)poll('jobs',pollJobs);
+  if(TICKS%(engLoading()?2:4)===0)poll('engines',()=>pollEngines());
 }
 setInterval(tick,2500);
 // One vitals timer: 2 s while the Vitals tab is open, 5 s otherwise (feeds the rail meter).
