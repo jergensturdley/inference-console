@@ -71,6 +71,9 @@ PERSIST_EVERY = 20
 BODY_CAP = 64 * 1024
 PARSE_CAP = 8 * 1024 * 1024   # non-SSE bodies larger than this are passed through unparsed
 SNAPSHOT_TTL = 1.0
+KEY_RETRY_S = 30.0       # how long "Strata reports no key" is believed before asking again
+KEY_REFRESH_MIN_S = 5.0  # a refused key is asked for again at most this often
+ENGINE_NAMES = {"llama": "llama.cpp", "avalon": "Avalon", "strata": "Strata", "maya": "Maya"}
 QUEUE_POLL_S = 0.5
 
 V1_ROUTES = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses", "/v1/messages")
@@ -381,6 +384,8 @@ class ProxyService:
         self.atomic_write = None
         self.store_path: Path | None = None
         self.default_target = None
+        self.strata_key = None       # () -> {"key": ...}: the running Strata's own key
+        self._strata_key: dict | None = None      # {"port", "key", "ts"}, memory only
         self.bind_default = lambda: "127.0.0.1"
         self.panel_port = None
         self._server = None
@@ -409,6 +414,7 @@ class ProxyService:
             self._local_provider = make_local_provider(panel)
             self._providers.insert(0, self._local_provider)
             self.default_target = getattr(panel, "_chat_target", None)
+            self.strata_key = lambda: panel._strata_server_key()
         return self
 
     def register_backend_provider(self, fn):
@@ -458,6 +464,61 @@ class ProxyService:
     def invalidate(self):
         self._snap_ts = 0.0
 
+    def protected(self, s=None) -> bool:
+        """Whether strangers are kept out: clients need a key, or only this machine can connect.
+        The listener's own address counts too, since a changed bind applies after its restart."""
+        s = s or self.settings()
+        return bool(s["require_key"]) or (_is_loopback(s["bind"])
+                                          and (not self.listening or _is_loopback(self.listening[0])))
+
+    def _fill_strata_key(self, backends: list) -> None:
+        """Strata makes its own API key on launch. Add it for a running local Strata, so clients need
+        only the proxy's key. Never when anyone could use the proxy: that would open Strata to them.
+        A key saved in Settings is already on the backend and wins."""
+        b = next((b for b in backends if b["name"] == "strata" and b["kind"] == "local" and b["ready"]), None)
+        if b is None or b["api_key"] or self.strata_key is None or not self.protected():
+            return
+        c, now = self._strata_key, time.monotonic()
+        if not (c and c["port"] == b["port"] and (c["key"] or now - c["ts"] < KEY_RETRY_S)):
+            try:
+                key = (self.strata_key() or {}).get("key") or ""
+            except Exception:
+                key = ""
+            c = self._strata_key = {"port": b["port"], "key": key, "ts": now}
+        if c["key"]:
+            b["api_key"], b["key_from"] = c["key"], "strata"
+
+    async def _refreshed(self, backend: dict) -> dict | None:
+        """The same Strata with a newer key, after it refused the one we had (it was relaunched)."""
+        c = self._strata_key
+        if backend["name"] != "strata" or not c or time.monotonic() - c["ts"] < KEY_REFRESH_MIN_S \
+                or (backend.get("api_key") and backend.get("key_from") != "strata"):
+            return None
+        self._strata_key = None
+        self.invalidate()
+        b = next((b for b in (await self.snapshot())["backends"] if b["name"] == "strata" and b["ready"]), None)
+        return b if b and b["api_key"] and b["api_key"] != backend.get("api_key") else None
+
+    def _refused_message(self, backend: dict, said: str) -> str:
+        """A 401 from behind the proxy, worded so nobody goes looking for a mistake in their own key."""
+        name, s = backend["name"], self.settings()
+        who = ENGINE_NAMES.get(name, name) if backend["kind"] == "local" else f"remote host {name!r}"
+        msg = f"{who} refused this request, not the proxy" + (": your proxy key is correct. " if s["require_key"] else ". ")
+        if backend.get("api_key"):
+            msg += "It did not accept the API key the proxy has for it."
+            if name == "strata" and backend.get("key_from") != "strata":
+                msg += " Check the Strata API key in the panel's Settings, or clear it to use Strata's own."
+        elif name == "strata" and not self.protected(s):
+            msg += ("The proxy did not add Strata's key, because anyone on your network can use this proxy without a key. "
+                    "Set a key on the panel's Proxy page.")
+        else:
+            where = "under Engines, Remote" if backend["kind"] == "remote" else "in the panel's Settings" if name == "strata" \
+                else f"on the panel's {who} page"
+            msg += f"It wants an API key and the proxy has none for it. Set one {where}."
+        if said:
+            msg += f" ({who} said: {said})"
+        return msg
+
     def _collect(self) -> dict:
         with self._snap_lock:
             if self._snap is not None and time.monotonic() - self._snap_ts < SNAPSHOT_TTL:
@@ -473,6 +534,7 @@ class ProxyService:
                     if b and b["name"] not in seen:
                         seen.add(b["name"])
                         backends.append(b)
+            self._fill_strata_key(backends)
             default_port = None
             if self.default_target is not None:
                 try:
@@ -708,6 +770,12 @@ class ProxyService:
         return bool(got) and secrets.compare_digest(got.encode(), key.encode())
 
     @staticmethod
+    def _denied_message(request: Request) -> str:
+        sent = request.headers.get("authorization") or request.headers.get("x-api-key")
+        return ("The proxy refused this request: " + ("wrong proxy key" if sent else "missing proxy key")
+                + ". Use the key from the panel's Proxy page.")
+
+    @staticmethod
     def error_response(path: str, status: int, message: str, code: str = "proxy_error", extra=None):
         if path.startswith("/v1/messages"):
             body = {"type": "error", "error": {"type": "overloaded_error" if status == 503 else
@@ -740,7 +808,7 @@ class ProxyService:
         if path not in ("/health",) and not self.check_key(request):
             rec.update(status=401, error="missing or wrong proxy key")
             self._finish(rec, t0)
-            return self.error_response(path, 401, "missing or wrong proxy key (CFG proxy.require_key)",
+            return self.error_response(path, 401, self._denied_message(request),
                                        "invalid_api_key")
         backend, err = await self.resolve(model, rec, queue=not passthrough)
         if backend is None:
@@ -752,22 +820,46 @@ class ProxyService:
         self._phase(rec["id"], "forwarding", engine=backend["name"])
         headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP}
         headers["accept-encoding"] = "identity"
-        if backend.get("api_key"):
-            headers["authorization"] = f"Bearer {backend['api_key']}"
-            headers["x-api-key"] = backend["api_key"]
-        url = backend["base_url"] + path
         client = self._client()
-        req = client.build_request(request.method, url, content=body if body else None,
-                                   headers=headers, params=list(request.query_params.multi_items()))
+
+        async def send(b):
+            h = dict(headers)
+            if b.get("api_key"):
+                h.update({"authorization": f"Bearer {b['api_key']}", "x-api-key": b["api_key"]})
+            return await client.send(client.build_request(
+                request.method, b["base_url"] + path, content=body if body else None, headers=h,
+                params=list(request.query_params.multi_items())), stream=True)
+
         t_sent = time.monotonic()
         try:
-            resp = await client.send(req, stream=True)
+            resp = await send(backend)
+            if resp.status_code == 401:
+                newer = await self._refreshed(backend)
+                if newer:
+                    await resp.aclose()
+                    backend, t_sent = newer, time.monotonic()
+                    resp = await send(backend)
         except httpx.HTTPError as e:
             self.invalidate()
             msg = f"engine {backend['name']!r} at {backend['base_url']} is unreachable: {type(e).__name__}: {e}"
             rec.update(status=502, error=msg)
             self._finish(rec, t0)
             return self.error_response(path, 502, msg, "engine_unreachable")
+        if resp.status_code == 401:
+            said = ""
+            with contextlib.suppress(Exception):
+                err = json.loads((await resp.aread())[:PARSE_CAP]).get("error")
+                said = str(err.get("message") if isinstance(err, dict) else err or "")[:200]
+            with contextlib.suppress(Exception):
+                await resp.aclose()
+            if backend.get("api_key"):
+                said = said.replace(backend["api_key"], "***")
+            msg = self._refused_message(backend, said)
+            rec.update(status=401, error=msg[:500])
+            self._finish(rec, t0)
+            out = self.error_response(path, 401, msg, "engine_auth_error")
+            out.headers["x-proxy-engine"] = backend["name"]
+            return out
         ctype = resp.headers.get("content-type", "")
         sse = "text/event-stream" in ctype
         rec["stream"] = sse
@@ -809,7 +901,7 @@ class ProxyService:
 
     async def models(self, request: Request):
         if not self.check_key(request):
-            return self.error_response("/v1/models", 401, "missing or wrong proxy key", "invalid_api_key")
+            return self.error_response("/v1/models", 401, self._denied_message(request), "invalid_api_key")
         snap = await self.snapshot()
         ready = sorted([b for b in snap["backends"] if b["ready"]], key=lambda b: -b["priority"])
         client = self._client()
@@ -1068,6 +1160,7 @@ class ProxyService:
         if patch.get("capture_bodies") is not None:
             new["capture_bodies"] = bool(patch["capture_bodies"])
         cfg["proxy"] = new
+        self.invalidate()            # what the proxy may add to a request depends on these settings
         if self.save_cfg:
             self.save_cfg()
         return new

@@ -22,3 +22,13 @@ Settings live under `proxy` in `config.json`: `enabled` (default on), `port`
 `capture_bodies`. To reach it from the LAN or tailnet, set `bind` to `0.0.0.0`
 **and** a `require_key`: without one, anyone who can reach the port can use
 your models, and the Proxy page warns about it.
+
+**Strata's key.** Strata makes its own API key. The proxy asks for
+it and adds it, so clients need only the proxy's key, and picks up a changed one after
+a relaunch. It does this only while strangers are kept out: with a `require_key`, or
+bound to this machine. A key saved in **Settings › Strata API key** wins.
+
+**A 401 says who refused.** "The proxy refused this request" (`invalid_api_key`)
+means the client's key is wrong or missing. "Strata refused this request, not the
+proxy" (`engine_auth_error`) means the client's key was fine and the engine behind
+the proxy wants another one.
