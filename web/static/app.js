@@ -280,9 +280,11 @@ async function loadEngineModels(refresh){
 }
 const engOf=m=>(ENG&&ENG.by_path&&ENG.by_path[m.path])||{llama:null,engines:[]};
 const engRunning=x=>!!(x.engine==='maya'&&x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config);
-function engBtnText(x){return engRunning(x)?'Running in Maya':x.state==='setup'?'Set up for '+ENG_NAME[x.engine]+'…':'Load in '+ENG_NAME[x.engine]}
+function engBtnText(x){return engRunning(x)?(MAYA.state==='ready'?'Running in Maya':'Loading in Maya…'):x.state==='setup'?'Set up for '+ENG_NAME[x.engine]+'…':'Load in '+ENG_NAME[x.engine]}
 // ref: "path|index" for a library row, "extra|index" for the list below it
 function engBtnHtml(x,ref,primary){
+  // a library row has no room for the reason: the button shows it
+  if(x.refused&&!primary)return '<button type="button" class="btn xs ghost eng-btn" data-act="eng" data-eng="'+esc(ref)+'" title="Show why">'+ENG_NAME[x.engine]+' can\'t run this</button>';
   if(x.state==='off')return '<span class="mt eng-off">'+ENG_NAME[x.engine]+': '+esc(x.reason||'not available')+'</span>';
   const tip=x.config?' title="Config '+esc(x.detail||'')+(x.ctx?' · '+n0(x.ctx)+' ctx':'')+'"':'';
   return '<button type="button" class="btn xs'+(primary?' primary':' eng-btn')+'" data-act="eng" data-eng="'+esc(ref)+'"'+tip+(engRunning(x)?' disabled':'')+'>'+esc(engBtnText(x))+'</button>';
@@ -401,7 +403,7 @@ function modelRow(m,i){
   // other engines: the first one that can start leads when this llama.cpp build cannot read the model
   const eng=engOf(m),can=st=>eng.engines.findIndex(x=>x.state===st),lead=eng.llama!==false?-1:can('ready')>=0?can('ready'):can('setup');
   if(eng.llama===false)tags.push('<span class="tag warn" title="The configured llama-server does not list the architecture '+esc(m.arch)+'. A newer build may.">not in this llama.cpp build</span>');
-  eng.engines.forEach((x,k)=>{if(k!==lead&&(x.state!=='off'||eng.llama===false||x.config))tags.push(engBtnHtml(x,m.path+'|'+k))});
+  eng.engines.forEach((x,k)=>{if(k!==lead&&(x.state!=='off'||eng.llama===false||x.config||x.refused))tags.push(engBtnHtml(x,m.path+'|'+k))});
   if(sh)tags.push('<button class="btn xs ghost" data-act="shards" title="Show individual shard files">'+chev+' '+m.shards.length+' shards</button>');
   const tps=m.bench&&m.bench.gen_tps;
   return '<div class="mrow'+(running?' run':'')+'" data-i="'+i+'" data-path="'+esc(m.path)+'" data-name="'+esc(m.name)+'" data-size="'+esc(m.size_h)+'"'+(sh?' data-shards="'+m.shards.length+'"':'')+'>'
@@ -440,7 +442,7 @@ function renderModels(){
     if(FILTER==='moe'&&!m.moe)return false;
     if(FILTER==='vl'&&!m.vl)return false;
     if(FILTER==='run'&&!(ACTIVE&&ACTIVE.model===m.path)&&!engOf(m).engines.some(engRunning))return false;
-    if(MENGINE&&(MENGINE==='llama'?engOf(m).llama===false:!engOf(m).engines.some(x=>x.engine===MENGINE)))return false;
+    if(MENGINE&&(MENGINE==='llama'?engOf(m).llama===false:!engOf(m).engines.some(x=>x.engine===MENGINE&&!x.refused)))return false;
     if(q&&!(m.name+' '+m.arch+' '+m.quant+' '+(m.params||'')).toLowerCase().includes(q))return false;
     return true;
   });
@@ -500,7 +502,10 @@ $('#modellist').addEventListener('click',async e=>{
     return;
   }
   if(b.dataset.act==='copy')return copy(path,'Path');
-  if(b.dataset.act==='eng'){const f=engFind(b.dataset.eng);if(f)engLaunch(f.x,f.name,b);return}
+  if(b.dataset.act==='eng'){const f=engFind(b.dataset.eng);
+    if(f&&f.x.refused)toast(ENG_NAME[f.x.engine]+' can\'t run '+f.name+': '+f.x.reason,'warn',15000);
+    else if(f)engLaunch(f.x,f.name,b);
+    return}
   if(b.dataset.act==='tune'){if(m)openLaunchModal(m);return;}
   if(b.dataset.act==='del'){
     const ns=row.dataset.shards;
@@ -941,7 +946,7 @@ async function pollEngines(force){
   const get=(t,u,set)=>force||tab!==t?api(u).then(set).catch(()=>{}):null;
   await Promise.all([get('strata','/api/strata/status',s=>{STRATA=s}),get('avalon','/api/avalon/status',s=>{AV=s}),get('maya','/api/maya/status',s=>{MAYA=s})]);
   drawHeader();drawChatTarget();
-  const run=(MAYA&&MAYA.running&&MAYA.config_path)||'';   // library rows show which Maya config runs
+  const run=MAYA&&MAYA.running&&MAYA.config_path?MAYA.config_path+'|'+MAYA.state:'';   // library rows show which Maya config loads or runs
   if(run!==ENG_ROW){ENG_ROW=run;renderModels()}
 }
 let ENG_ROW='';

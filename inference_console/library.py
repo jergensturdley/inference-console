@@ -88,7 +88,8 @@ def bin_caps(binary: str) -> dict:
 GTYPES = {0:1,1:1,2:1,3:1,4:4,5:4,6:4,7:1,8:None,9:None,10:8,11:8,12:8}  # value sizes; None=var
 NAMES = {0:"u8",1:"i8",2:"u16",3:"i16",4:"u32",5:"i32",6:"f32",7:"bool",8:"str",9:"arr",10:"u64",11:"i64",12:"f64"}
 FMT = {0:("<B",1),1:("<b",1),2:("<H",2),3:("<h",2),4:("<I",4),5:("<i",4),6:("<f",4),7:("<?",1),10:("<Q",8),11:("<q",8),12:("<d",8)}
-WANT_GENERIC = {"general.architecture","general.name","general.file_type","general.size_label","general.quantization_imatrix"}
+WANT_GENERIC = {"general.architecture","general.name","general.file_type","general.size_label","general.quantization_imatrix",
+                "general.type"}
 
 def gguf_metadata(path: Path, limit_mb: int = 64):
     """Parse GGUF header KVs. Returns dict of interesting keys. Raises on bad magic."""
@@ -303,6 +304,7 @@ def scan_models():
                 "experts": expert_count, "experts_used": expert_used,
                 "imatrix": bool(md.get("general.quantization_imatrix", False)),
                 "mmproj": mmproj,
+                "adapter": md.get("general.type") == "adapter",   # a LoRA, not a model
             }
             if sm:
                 m["shards"] = [{"path": str(f), "size": st.st_size, "name": f.name}]

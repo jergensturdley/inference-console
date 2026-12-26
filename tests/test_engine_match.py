@@ -26,7 +26,10 @@ FAKE_STRATA = """#!/bin/sh
 echo "$@" >> "{log}"
 case "$*" in
   *"models list"*) cat "{rows}" ;;
-  *--plan*) echo '{{"ok": false, "error": {{"code": 5, "message": "not a model Strata runs"}}}}'; exit 5 ;;
+  *--plan*Refused*|*Refused*--plan*) echo '{{"ok": false, "error": {{"code": 5, "message": "These files cannot be used as they are (not a model size Strata knows (yet)). Choose the matching model in the list."}}}}'; exit 5 ;;
+  *--plan*nosuch*|*nosuch*--plan*) echo '{{"ok": false, "error": {{"code": 2, "message": "There is no model called nosuch. Models: Q2_0, IQ2_XS"}}}}'; exit 2 ;;
+  *--plan*Flaky*|*Flaky*--plan*) echo '{{"ok": false, "error": {{"code": 6, "message": "the graphics card did not answer"}}}}'; exit 6 ;;
+  *--plan*) echo '{{"ok": true, "plan": {{}}}}' ;;
 esac
 """
 # Stands in for maya.py --setup: records its arguments and writes a config the way Maya names it.
@@ -45,10 +48,12 @@ src = a[a.index("--gguf-dir") + 1] if "--gguf-dir" in a else a[a.index("--model-
 """
 
 
-def gguf(path: Path, arch: str) -> Path:
+def gguf(path: Path, arch: str, **general) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     s = lambda t: struct.pack("<Q", len(t)) + t.encode()  # noqa: E731
-    head = b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + s("general.architecture") + struct.pack("<I", 8) + s(arch)
+    kv = {**general, "architecture": arch}
+    head = b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + b"".join(
+        s("general." + k) + struct.pack("<I", 8) + s(v) for k, v in kv.items())
     path.write_bytes(head + b"\0" * 1_100_000)
     return path
 
@@ -73,6 +78,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(panel, "_gpu_busy", lambda *a: None)
     monkeypatch.setattr(panel, "_latest_llama_release", lambda: None)
     panel._strata_list_cache.update(ts=0.0, bin=None, rows=[], error="")
+    panel._strata_plan_cache.clear()
     panel._avalon_target_invalidate()
     panel.MAYA._invalidate()
     panel._sessions["match"] = time.time() + 600
@@ -174,8 +180,56 @@ def test_strata_installed_models_and_failures(env):
 
 
 def test_strata_plan_refusal_reaches_the_ui(env):
-    r = env.c.post("/api/strata/launch", json={"model_path": "/x.gguf", "plan": True}).json()
-    assert r["ok"] is False and r["json"]["error"]["message"] == "not a model Strata runs"
+    r = env.c.post("/api/strata/launch", json={"model_path": "/Refused.gguf", "plan": True}).json()
+    assert r["ok"] is False and "not a model size Strata knows" in r["json"]["error"]["message"]
+
+
+def plans(env):
+    return [x for x in env.log.read_text().splitlines() if "--plan" in x]
+
+
+def test_strata_has_the_last_word_on_a_model(env):
+    good = gguf(env.lib / "a/Qwen4-Good.gguf", "qwen4exp")
+    bad = gguf(env.lib / "b/Qwen4-Refused.gguf", "qwen4exp")
+    flaky = gguf(env.lib / "c/Qwen4-Flaky.gguf", "qwen4exp")
+    plain = gguf(env.lib / "d/Llama-3-8B.gguf", "llama")
+    env.rows.write_text(json.dumps({"ok": True, "models": [
+        {"id": "glimmer-gsq-rco-iq3_xxs", "component_status": "present"},
+        {"id": "nosuch-32k", "component_status": "present"}]}))
+    d = get(env)
+    assert engines(d, good)["strata"]["state"] == "ready"
+    e = engines(d, bad)["strata"]
+    assert (e["state"], e["refused"], e["reason"]) == ("off", True, "not a model size Strata knows (yet)")
+    assert engines(d, flaky)["strata"]["state"] == "ready", "an unrelated failure is not a refusal"
+    by = {x["detail"]: x for x in d["extra"]}
+    assert by["glimmer-gsq-rco-iq3_xxs"]["form"] == {"family": "glimmer", "model": "gsq-rco-iq3_xxs"}
+    assert by["glimmer-gsq-rco-iq3_xxs"]["state"] == "ready"
+    assert by["nosuch-32k"]["state"] == "off" and by["nosuch-32k"]["reason"] == "There is no model called nosuch."
+    assert len(plans(env)) == 5 and not any(str(plain) in x for x in plans(env))
+
+
+def test_strata_answers_are_kept_until_the_file_changes(env):
+    p = gguf(env.lib / "b/Qwen4-Refused.gguf", "qwen4exp")
+
+    def ask(q=""):
+        return env.c.get("/api/models/engines" + q).json()
+    ask()
+    ask()
+    assert len(plans(env)) == 1
+    os.utime(p, (1, 1))
+    assert engines(ask(), p)["strata"]["state"] == "off" and len(plans(env)) == 2
+    ask("?refresh=1")
+    assert len(plans(env)) == 3
+
+
+def test_a_lora_is_not_offered_to_an_engine(env):
+    glm = gguf(env.lib / "g/glm-lora.gguf", "glm5-next", type="adapter")
+    q4 = gguf(env.lib / "q/Qwen4-35B-A3B-lora.gguf", "qwen4exp", type="adapter")
+    d = get(env)
+    assert engines(d, glm) == {} == engines(d, q4)
+    assert env.c.post("/api/maya/setup", json={"path": str(glm), "confirm": True}).status_code == 400
+    full = gguf(env.lib / "f/GLM-5.3-Flash.gguf", "glm5-next", type="model")
+    assert engines(get(env), full)["maya"]["state"] == "setup"
 
 
 # ---------------------------------------------------------------- Maya setup

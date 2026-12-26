@@ -19,8 +19,11 @@ A model the configured llama.cpp build does not know is marked, and the engine
 that can run it takes the place of Load. **Any engine** in the toolbar filters
 by engine, and the command palette has the same launches.
 
-- **Strata** uses the file where it is (`--model-path`). Its read-only plan runs
-  first, so a refusal shows Strata's own reason and a download is asked about.
+- **Strata** uses the file where it is (`--model-path`). Its read-only plan decides
+  whether the button is offered: a refused model says **Strata can't run this**,
+  and clicking that shows Strata's own reason. The answer is kept for an hour or
+  until the file changes; Rescan asks again. The plan runs once more before a
+  launch, so a download is asked about.
 - **Avalon** pins the pack as its target and starts the selected profile. If the
   load fails, the previous target is selected again (it is not restarted).
 - **Maya** starts the config that uses the model. If there is none, **Set up for
