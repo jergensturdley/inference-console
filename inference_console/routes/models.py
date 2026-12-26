@@ -11,12 +11,15 @@ from ..routing import RouteTable
 from ..config import _read_json, _write_json, BIN, CFG
 from ..procs import _redact_cmd
 from ..library import (_model_cache, _own_engine_pids, BENCHMARKS_PATH, bin_caps, estimate_vram,
-                       human_size, LAUNCH_PROFILES_PATH, MODEL_META_PATH, recommend_model_config,
-                       scan_models, SPLIT_RE)
+                       human_size, LAUNCH_PROFILES_PATH, MODEL_META_PATH, scan_models, SPLIT_RE)
 from ..engines.llama import MGR
 from ..engines.avalon import SMGR
 from ..engines.match import engine_matches
 from ..hardware import vitals
+
+# Defined in routes.agent, which loads after this module; panel.py binds it (_late_bind).
+_LATE = ("OPT_AGENT",)
+OPT_AGENT = None
 
 router = RouteTable()
 
@@ -187,7 +190,7 @@ def api_model_fit(b: FitQueryBody):
         meta, ctx=b.ctx, ngl=b.ngl, ctk=b.ctk, ctv=b.ctv,
         parallel=b.parallel, preset=b.preset, ncmoe=b.ncmoe,
         no_kv_offload=bool((b.knobs or {}).get("no_kv_offload")),
-        ubatch=int(b.ubatch or 512),
+        ubatch=int(b.ubatch or 512), swa_full=bool((b.knobs or {}).get("swa_full")),
     )
     try:
         args, resolved_preset, eff_ctx = MGR.build_args(
@@ -208,7 +211,9 @@ def api_model_fit(b: FitQueryBody):
 class OptimizeBody(BaseModel):
     model: str = ""
     path: str = ""
-    target: str = "balanced"   # speed | balanced | max_ctx | low_vram
+    target: str = "balanced"   # an agent goal, or the short names speed | max_ctx
+
+_TARGET_GOAL = {"speed": "fastest", "max_ctx": "max_context"}
 
 @router.post("/api/models/optimize")
 def api_model_optimize(b: OptimizeBody):
@@ -216,18 +221,14 @@ def api_model_optimize(b: OptimizeBody):
     meta = next((m for m in scan_models()["models"] if m["path"] == target_path), None)
     if not meta:
         raise HTTPException(404, "model not found")
-    rec = recommend_model_config(meta, b.target)
     try:
-        args, _, _ = MGR.build_args(
-            target_path, preset=rec["preset"], extra_args=rec["extra_args"],
-            ctx=rec["ctx"], ngl=rec["ngl"], threads=rec["threads"],
-            fa=rec["fa"], ctk=rec["ctk"], ctv=rec["ctv"],
-            parallel=rec["parallel"], batch=rec["batch"], ubatch=rec["ubatch"],
-            ncmoe=rec["ncmoe"], draft=rec.get("draft", ""), draft_max=rec.get("draft_max", 16),
-            jinja=rec.get("jinja", "on"), port=int(CFG.get("port_base", 8830) or 8830),
-        )
-        rec["cmd"] = _redact_cmd(shlex.join(args))
+        adv = OPT_AGENT.advise(engine="llama", goal=_TARGET_GOAL.get(b.target, b.target), model=target_path, use_llm=False)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    rec = {k: v for k, v in adv["config"].items() if k != "model"}
+    try:
+        args, _, _ = MGR.build_args(target_path, port=int(CFG.get("port_base", 8830) or 8830), **rec)
+        cmd = _redact_cmd(shlex.join(args))
     except Exception:
-        rec["cmd"] = ""
-    rec["recommended"] = dict(rec)
-    return rec
+        cmd = ""
+    return {**rec, "recommended": rec, "cmd": cmd, "fit": adv["fit"], "notes": adv["notes"], "plain": adv["plain"]}

@@ -212,14 +212,14 @@ const TAB_PARENT={server:'engines',strata:'engines',avalon:'engines',maya:'engin
 // 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
 const tabKey=i=>TABS[i]==='settings'?'0':i<RAIL_N?String(i+1):'';
 const TAB_TITLES={chat:'Chat',images:'Images',engines:'Engines',models:'Models',requests:'Proxy',agent:'Optimizer',vitals:'Vitals',settings:'Settings',
-  server:'llama.cpp',strata:'Strata',avalon:'Avalon',maya:'Maya',remote:'Remote engines',hf:'Downloads'};
+  server:'llama.cpp',strata:'Strata',avalon:'Avalon',maya:'Maya',remote:'Remote engines',hf:'Downloads',home:'Home'};
 let tab='models';
 function closeNav(){document.body.classList.remove('nav-open')}
 $('#mobmenu').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
 $('#railbackdrop').addEventListener('click',closeNav);
 $('#railvitals').addEventListener('click',()=>setTab('vitals'));
 function setTab(t){
-  if(TABS.indexOf(t)<0)t='models';
+  if(TABS.indexOf(t)<0)t='home';
   tab=t;localStorage.setItem('ic.tab',t);
   closeNav();
   $('#viewtitle').textContent=TAB_TITLES[t]||t;
@@ -230,6 +230,7 @@ function setTab(t){
   $$('#subtabs .subgrp').forEach(g=>g.classList.toggle('hide',g!==grp));
   $('#subtabs').classList.toggle('hide',!grp);
   $$('main section').forEach(s=>s.classList.toggle('hide',s.id!=='t-'+t));
+  if(t==='home')setTimeout(loadHome,0);
   if(t==='engines')setTimeout(()=>enDraw(true),0);   // after the whole script has run
   if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
   if(t==='strata'){loadStrata();loadStrataProfiles();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
@@ -246,6 +247,12 @@ $$('.nav button').forEach(b=>{
   if(i>=0&&tabKey(i)){const k=tabKey(i),nl=b.querySelector('.nl');
     b.title=(nl?nl.textContent:b.dataset.t)+' (press '+k+')';b.setAttribute('aria-keyshortcuts',k);}
 });
+// Open a folded section of a page and bring it into view.
+function openSection(t,id){
+  setTab(t);
+  setTimeout(()=>{const el=$('#'+id);if(!el)return;for(let d=el;d;d=d.parentElement)if(d.tagName==='DETAILS')d.open=true;
+    el.scrollIntoView({block:'start',behavior:'smooth'})},120);
+}
 $('#hdrstatus').addEventListener('click',()=>{
   const ct=chatTarget();
   if(ct)setTab(ct.src==='avalon'?'avalon':ct.src==='strata'?'strata':ct.src==='maya'?'maya':'server');
@@ -366,7 +373,7 @@ function fitLiveText(l){
 function fitLiveHtml(l){
   if(!l)return '';
   const tone=l.status==='now'?'ok':l.status==='evict'?'warn':'err';
-  return '<span class="tag '+tone+' fit-livetag" title="'+esc('Needs '+gbs(l.need_mb)+' on '+l.gpu+'; '+gbs(l.avail_mb)+' available now'+(l.replaces.length?' (replacing '+l.replaces.join(', ')+')':'')+(l.status==='evict'?'. Loading releases '+l.release.map(x=>x.label+' ('+gbs(x.mb)+')').join(', ')+' first.':l.status==='no'?'. Lower the context or offload experts in Tune & Launch.':''))+'">'+esc(fitLiveText(l))+'</span>';
+  return '<span class="tag '+tone+' fit-livetag" title="'+esc('Needs '+gbs(l.need_mb)+' on '+l.gpu+'; '+gbs(l.avail_mb)+' available now'+(l.replaces.length?' (replacing '+l.replaces.join(', ')+')':'')+(l.status==='evict'?'. Loading releases '+l.release.map(x=>x.label+' ('+gbs(x.mb)+')').join(', ')+' first.':l.status==='no'?'. Choose a shorter conversation length under Tune.':''))+'">'+esc(fitLiveText(l))+'</span>';
 }
 function fitLiveRefresh(){$$('.fit-live[data-need]').forEach(el=>{const l=fitLive(+el.dataset.need);if(l)el.innerHTML=fitLiveHtml(l)})}
 function fitCellHtml(fit){
@@ -393,7 +400,7 @@ function modelRow(m,i){
   meta.push(m.arch&&m.arch!=='?'?esc(m.arch):'<span title="Architecture not found in the GGUF header">unknown arch</span>');
   if(m.params)meta.push(esc(m.params));
   if(m.moe)meta.push('MoE'+(m.experts?' '+m.experts+'×':''));
-  if(m.vl)meta.push('vision');
+  if(m.vl||m.mmproj)meta.push('<span title="Can look at images">vision</span>');
   if(m.ctx_len)meta.push(n0(m.ctx_len)+' ctx');
   if(m.imatrix)meta.push('imatrix');
   const tags=meta.map(x=>'<span class="mt">'+x+'</span>');
@@ -420,11 +427,11 @@ function modelRow(m,i){
     +'<div class="acts">'
     +(lead>=0?engBtnHtml(eng.engines[lead],m.path+'|'+lead,true)
       :'<button class="btn primary xs" data-act="start">'+(running?'Reload':'Load')+'</button>')
-    +'<button class="btn xs" data-act="tune" title="Open Launch &amp; Config Optimizer">Tune…</button>'
+    +'<button class="btn xs" data-act="tune" title="See and change the settings before starting">Tune…</button>'
     +'<details class="rowmenu"><summary class="btn xs ghost" title="More" aria-label="More actions for '+esc(m.name)+'">⋯</summary><div class="rowmenu-pop">'
-    +'<label class="rm-lbl">Load preset<select data-preset aria-label="Preset for '+esc(m.name)+'">'
-    +['auto|auto preset','dense-gpu|dense · full offload','moe-split|MoE · split experts','vision|vision + mmproj',
-      'igpu-full|iGPU full (780M)','igpu-vision|iGPU vision (780M)']
+    +'<label class="rm-lbl">Where it runs<select data-preset aria-label="Preset for '+esc(m.name)+'">'
+    +['auto|Automatic','dense-gpu|Graphics card','moe-split|Graphics card + normal memory','vision|Graphics card, with images',
+      'igpu-full|Integrated graphics','igpu-vision|Integrated graphics, with images','cpu-only|Processor only']
       .map(o=>{const p=o.split('|');return '<option value="'+p[0]+'"'+(p[0]===savedP?' selected':'')+'>'+p[1]+'</option>'}).join('')
     +'</select></label>'
     +'<button class="btn xs" data-act="copy" title="'+esc(m.path)+'">Copy path</button>'
@@ -443,7 +450,7 @@ function renderModels(){
     if(FILTER==='recent'&&!m.last_used)return false;
     if(FILTER==='fit'&&(!m.fit||m.fit.status==='overflow'))return false;
     if(FILTER==='moe'&&!m.moe)return false;
-    if(FILTER==='vl'&&!m.vl)return false;
+    if(FILTER==='vl'&&!m.vl&&!m.mmproj)return false;
     if(FILTER==='run'&&!(ACTIVE&&ACTIVE.model===m.path)&&!engOf(m).engines.some(engRunning))return false;
     if(MENGINE&&(MENGINE==='llama'?engOf(m).llama===false:!engOf(m).engines.some(x=>x.engine===MENGINE&&!x.refused)))return false;
     if(q&&!(m.name+' '+m.arch+' '+m.quant+' '+(m.params||'')).toLowerCase().includes(q))return false;
@@ -468,7 +475,7 @@ function renderModels(){
   }
   if(!list.length){
     $('#modellist').innerHTML='<div class="empty"><b>'+(MODELS.length?'No model matches this filter':'No GGUF models found')+'</b>'
-      +(MODELS.length?'Clear the filter or press Rescan.':'Add files under a configured model dir in Settings, or use the Downloads tab.')+'</div>';
+      +(MODELS.length?'Clear the filter or press Rescan.':'<p>Quick setup finds one that suits this computer.</p><button type="button" class="btn primary sm" data-goto="home">Set one up for me</button> <button type="button" class="btn sm" data-goto="hf">Search Hugging Face</button>')+'</div>';
     return;
   }
   $('#modellist').innerHTML=MCOLS+list.map(m=>modelRow(m,MODELS.indexOf(m))+shardListHtml(m)).join('');
@@ -477,8 +484,7 @@ $('#msearch').addEventListener('input',renderModels);
 $('#msort').addEventListener('change',e=>{SORT=e.target.value;renderModels()});
 $('#mengine').addEventListener('change',e=>{MENGINE=e.target.value;renderModels()});
 $('#enginelist').addEventListener('click',e=>{const b=e.target.closest('[data-eng]'),f=b&&engFind(b.dataset.eng);if(f)engLaunch(f.x,f.name,b)});
-$$('#mfilter button').forEach(b=>b.addEventListener('click',()=>{
-  $$('#mfilter button').forEach(x=>x.classList.toggle('on',x===b));FILTER=b.dataset.f;renderModels()}));
+$('#mfilter').addEventListener('change',e=>{FILTER=e.target.value;renderModels()});
 $('#rescan').addEventListener('click',async()=>{
   const b=$('#rescan');b.disabled=true;
   try{await loadModels(true);toast('Library rescanned — '+MODELS.length+' models','ok',2200)}
@@ -486,10 +492,11 @@ $('#rescan').addEventListener('click',async()=>{
   b.disabled=false;
 });
 // row "⋯" menus: one open at a time, closed by an outside click, Esc or an action
-document.addEventListener('click',e=>{$$('details.rowmenu[open]').forEach(d=>{if(!d.contains(e.target)||e.target.closest('.rowmenu-pop [data-act]'))d.open=false})});
+document.addEventListener('click',e=>{$$('details.rowmenu[open]').forEach(d=>{if(!d.contains(e.target)||e.target.closest('.rowmenu-pop button'))d.open=false})});
 $('#modellist').addEventListener('keydown',e=>{if(e.key==='Escape')$$('#modellist details.rowmenu[open]').forEach(d=>{d.open=false;d.querySelector('summary').focus()})});
 $('#modellist').addEventListener('toggle',e=>{if(e.target.open)$$('#modellist details.rowmenu[open]').forEach(d=>{if(d!==e.target)d.open=false})},true);
 $('#modellist').addEventListener('click',async e=>{
+  const go=e.target.closest('[data-goto]');if(go)return setTab(go.dataset.goto);
   const shr=e.target.closest('.shrow');
   if(shr)return copy(shr.dataset.shardpath,'Shard path');
   const b=e.target.closest('[data-act]');if(!b)return;
@@ -522,8 +529,7 @@ $('#modellist').addEventListener('click',async e=>{
     return;
   }
   const sel=row.querySelector('[data-preset]');
-  const saved=(m&&m.saved_profile)||{};
-  const body=Object.assign({},saved,{model:path,preset:sel?sel.value:(saved.preset||'auto')});
+  const body=launchBody(m||{path},sel?sel.value:'');
   b.disabled=true;const old=b.textContent;b.textContent='Starting…';
   try{await launchWithConflictRetry(body,row.dataset.name);
     toast('Loading '+row.dataset.name+'…','ok');await pollStatus(true);await loadModels()}
@@ -616,10 +622,10 @@ async function updateLaunchPreview(){
     m.className='meter '+(tone==='ok'?'':tone);
     m.innerHTML='<i style="width:'+wPct+'%"></i><i class="kv" style="width:'+kvPct+'%"></i><i class="cmp" style="width:'+cPct+'%"></i>';
     $('#ld-fit-breakdown').innerHTML=[
-      '<span class="tag">Weights VRAM: <b>'+n0(fit.weights_vram_mb)+' MB</b></span>',
-      '<span class="tag warn">KV Cache ('+esc(f.ctk)+'/'+esc(f.ctv)+'): <b>'+n0(fit.kv_vram_mb)+' MB</b></span>',
-      '<span class="tag ok">Compute: <b>'+n0(fit.compute_mb)+' MB</b></span>',
-      fit.ram_offload_mb>0?'<span class="tag mut">CPU/RAM offload: <b>'+n0(fit.ram_offload_mb)+' MB</b></span>':''
+      '<span class="tag">Model: <b>'+n0(fit.weights_vram_mb)+' MB</b></span>',
+      '<span class="tag warn">Conversation: <b>'+n0(fit.kv_vram_mb)+' MB</b></span>',
+      '<span class="tag ok">Working space: <b>'+n0(fit.compute_mb)+' MB</b></span>',
+      fit.ram_offload_mb>0?'<span class="tag mut">In normal memory: <b>'+n0(fit.ram_offload_mb)+' MB</b></span>':''
     ].filter(Boolean).join('');
     $('#ld-cmd').textContent=r.cmd||'';
   }catch(e){
@@ -646,9 +652,8 @@ function schedLaunchPreview(){
 }
 function openLaunchModal(m){
   LD_MODEL=m;LD_NEED=0;
-  $('#ld-title').textContent='Tune & Launch — '+m.name;
-  $('#ld-opt-notes').innerHTML='<span class="hint">Choose an optimization target above to auto-calculate flags for this '+(m.arch&&m.arch!=='?'?esc(m.arch)+' ':'')+'('+esc(m.size_h)+') model.</span>';
-  $$('#ld-opt-btns button').forEach(b=>b.classList.remove('on'));
+  $('#ld-title').textContent=m.name;
+  $('#ld-opt').value='';$('#ld-opt-notes').innerHTML='<span class="hint">These are the settings you last used with this model. Pick what matters most to have new ones worked out.</span>';
   const draft=loadLaunchDraft(m.path);
   const base=draft||m.saved_profile||{preset:'auto',ctx:DEF_CTX,ngl:99,fa:'auto',ctk:'f16',ctv:'f16',parallel:1,batch:2048,ubatch:512};
   applyLaunchForm(base);
@@ -659,12 +664,10 @@ function openLaunchModal(m){
   $('#draftlist').innerHTML=cands.map(x=>'<option value="'+esc(x.path)+'">'+esc(x.name)+'</option>').join('');
   if(!$('#ld-draft').value&&CAPS.draft&&cands.length)$('#ld-draft').value=cands[0].path;
   $('#launchdlg').showModal();
-  updateLaunchPreview();
+  if(!draft&&!m.saved_profile)ldOptimize('balanced');   // first time: start from good settings
+  else updateLaunchPreview();
 }
 $$('#launchdlg input, #launchdlg select').forEach(el=>el.addEventListener('input',schedLaunchPreview));
-$$('#launchdlg [data-ctx]').forEach(b=>b.addEventListener('click',()=>{
-  $('#ld-ctx').value=b.dataset.ctx;schedLaunchPreview();
-}));
 /* ---------- load guards: confirm replacing a running model, stop-and-retry on VRAM conflicts ---------- */
 const CONFLICT_STOPS=[
   [/stop maya first/i,'Maya','/api/maya/stop'],
@@ -698,6 +701,17 @@ async function releaseAndRetry(err,run){
   await new Promise(r=>setTimeout(r,1500));vsLoad(true);
   return run();
 }
+// Saved settings win. A model without any gets the advisor's: `auto` is resolved right before the
+// launch, once anything that had to release memory has done so.
+function launchBody(m,preset){
+  const saved=m.saved_profile;
+  if(saved)return Object.assign({},saved,{model:m.path,preset:preset||saved.preset||'auto'});
+  return {model:m.path,preset:preset||'auto',auto:!preset||preset==='auto'};
+}
+async function resolveAuto(body){
+  try{const r=await post('/api/models/optimize',{path:body.model,target:'balanced'});return Object.assign({},r.recommended,{model:body.model})}
+  catch(e){return {model:body.model,preset:'auto'}}
+}
 async function launchWithConflictRetry(body,name){
   // swap to fit: release what must go first (ComfyUI keeps queued renders: it restarts after them)
   const m=(typeof MODELS!=='undefined'?MODELS:[]).find(x=>x.path===body.model);
@@ -716,7 +730,7 @@ async function launchWithConflictRetry(body,name){
       }
       await new Promise(r=>setTimeout(r,1500));vsLoad(true);replaceOk=true;
     }else if(l&&l.status==='no'){
-      if(!await confirmDlg('Probably too big','<b>'+esc(nm)+'</b> needs '+gbs(l.need_mb)+', but at most '+gbs(l.max_mb)+' can be freed on '+esc(l.gpu)+'.<br>It may fail to load or spill to system RAM. Tune & Launch can lower the context or offload experts.'+rep,'Load anyway',true))throw cancelled();
+      if(!await confirmDlg('Probably too big','<b>'+esc(nm)+'</b> needs '+gbs(l.need_mb)+', but at most '+gbs(l.max_mb)+' can be freed on '+esc(l.gpu)+'.<br>It may fail to load or spill to system RAM. Under Tune you can choose a shorter conversation length.'+rep,'Load anyway',true))throw cancelled();
       replaceOk=true;
     }
   }
@@ -725,19 +739,25 @@ async function launchWithConflictRetry(body,name){
     if(!await confirmDlg('Replace running model','Unload <b>'+esc(ACTIVE.alias||ACTIVE.model)+'</b>'+esc(up)
       +' and load <b>'+esc(name||String(body.model).split('/').pop())+'</b>?<br><br>Requests in flight on the current model are interrupted.','Unload & load',true))throw cancelled();
   }
+  if(body.auto)body=await resolveAuto(body);
   return withConflictRetry(()=>post('/api/server/start',body));
 }
-$$('#ld-opt-btns button').forEach(b=>b.addEventListener('click',async()=>{
+async function ldOptimize(target){
   if(!LD_MODEL)return;
-  $$('#ld-opt-btns button').forEach(x=>x.classList.toggle('on',x===b));
+  const m=LD_MODEL;
+  $('#ld-opt').value=target;$('#ld-opt-notes').innerHTML='<span class="hint">Working out the best settings…</span>';
   try{
-    const r=await post('/api/models/optimize',{path:LD_MODEL.path,target:b.dataset.opt});
-    applyLaunchForm(r.recommended||{});saveLaunchDraft();
-    $('#ld-opt-notes').innerHTML=(r.notes||[]).map(n=>'<span class="tag acc">'+esc(n)+'</span>').join('');
+    const r=await post('/api/models/optimize',{path:m.path,target});
+    if(LD_MODEL!==m)return;
+    applyLaunchForm(r.recommended||{});
+    saveLaunchDraft();
+    $('#ld-opt-notes').innerHTML=plainAdviceHtml(r.plain)+techHtml(r.notes);
     $('#ld-cmd').textContent=r.cmd||'';
     updateLaunchPreview();
-  }catch(e){toast('Optimize failed: '+e.message,'err')}
-}));
+  }catch(e){$('#ld-opt').value='';$('#ld-opt-notes').innerHTML='';updateLaunchPreview();toast('Could not work out settings: '+e.message,'err')}
+}
+$('#ld-opt').addEventListener('change',e=>{if(e.target.value)ldOptimize(e.target.value)});
+$('#ld-ctxpick').addEventListener('change',e=>{if(e.target.value){$('#ld-ctx').value=e.target.value;e.target.value='';schedLaunchPreview()}});
 $('#ld-copycmd').addEventListener('click',()=>copy($('#ld-cmd').textContent,'CLI command'));
 $('#ld-opt-notes').addEventListener('click',e=>{
   if(!e.target.closest('#ld-discard')||!LD_MODEL)return;
@@ -753,7 +773,7 @@ $('#ld-launch').addEventListener('click',async()=>{
     toast('Launching '+LD_MODEL.name+'…','ok');
     await pollStatus(true);await loadModels();
   }catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',10000)}
-  btn.disabled=false;btn.textContent='Save & Launch';
+  btn.disabled=false;btn.textContent='Save and start';
 });
 $('#srvtune').addEventListener('click',()=>{
   const m=ACTIVE&&MODELS.find(x=>x.path===ACTIVE.model);
@@ -769,37 +789,38 @@ function drawModelHost(){
   const host=MODEL_HOST_STATE.host||'127.0.0.1';
   const ip=MODEL_HOST_STATE.ip||'127.0.0.1';
   const tip=on
-    ?('llama.cpp, Avalon and Strata bind 0.0.0.0 (LAN: '+ip+'). Click to go back to 127.0.0.1 (this machine only).')
-    :'llama.cpp, Avalon and Strata bind 127.0.0.1 (this machine only). Click to bind 0.0.0.0 (LAN/tailnet).';
+    ?('Other devices on your network can use your models (0.0.0.0, LAN address '+ip+'). Click to allow only this computer (127.0.0.1).')
+    :'Only this computer can use your models (127.0.0.1). Click to let other devices on your network use them (0.0.0.0).';
   for(const [id,wrap] of [['#hdrhost','#hdrhostwrap'],['#srvhost','#srvhostwrap'],['#stratahost','#stratahostwrap']]){
     const inp=$(id),w=$(wrap);
     if(inp)inp.checked=on;
     if(w){w.classList.toggle('on',on);w.title=tip;}
   }
+  $('#hdrhostlbl').textContent=on?'Shared':'Private';
   const setInp=$('#set-modelhost'),setWrap=$('#sethostwrap'),setHint=$('#set-modelhost-hint');
   if(setInp){setInp.checked=on;}
   if(setWrap){setWrap.classList.toggle('on',on);}
   if(setHint){
     setHint.textContent=on
-      ?('Binds 0.0.0.0 · reachable on LAN at '+ip)
-      :'Binds 127.0.0.1 (this machine only)';
+      ?('Other devices can connect at '+ip)
+      :'Only this computer can connect';
   }
   const stDef=$('#st-access-def');
-  if(stDef)stDef.textContent=on?'default (0.0.0.0 / lan)':'default (127.0.0.1 / local)';
+  if(stDef)stDef.textContent=on?'default (your network)':'default (this computer)';
   const note=$('#srvhostnote');
   if(note){
     const runningHost=ACTIVE&&ACTIVE.host?ACTIVE.host:null;
     const mismatch=!!(ACTIVE&&ACTIVE.port!==((AV&&AV.port)||8086)&&runningHost&&runningHost!==host);
     if(mismatch){
-      note.innerHTML='<span class="tag warn">running on '+esc(runningHost)+' · restart to bind '+esc(host)+'</span> '
+      note.innerHTML='<span class="tag warn">running on '+esc(runningHost)+' · restart to change to '+esc(host)+'</span> '
         +'<button type="button" class="btn xs primary" id="srvhostrestart">Restart now</button>';
     }else if(on){
       const port=(ACTIVE&&ACTIVE.port)||'port';
       note.textContent=ip&&ip!=='127.0.0.1'
-        ?('Binds 0.0.0.0 · LAN http://'+ip+':'+port+'/v1')
-        :'Binds 0.0.0.0 (all interfaces)';
+        ?('Other devices can connect at http://'+ip+':'+port+'/v1')
+        :'Other devices on your network can connect';
     }else{
-      note.textContent='Binds 127.0.0.1 (this machine only)';
+      note.textContent='Only this computer can connect';
     }
   }
   if(typeof stPreview==='function'&&$('#st-cmd'))stPreview();
@@ -923,7 +944,7 @@ function drawHeader(){
     document.title='◌ Loading Maya — Inference Console';
   }else{
     p.className='pill';
-    t.textContent='no server running';
+    t.textContent='No model running';
     document.title='Inference Console — Local Inference Manager';
   }
   noteEngineStates();
@@ -1314,11 +1335,14 @@ function card(o){
 function drawVitals(){
   if(!VIT){$('#vitals').innerHTML='<div class="empty"><b>No vitals yet</b>Sensors unreadable on this host.</div>';return}
   const v=VIT;let out='';
-  if(v.gpu){
+  const live=v.gpu&&v.gpu.source!=='llama-devices';
+  if(v.gpu&&!live)out+='<div class="card" style="margin:0"><div class="hd" style="margin-bottom:8px"><h2 style="color:var(--on-surface-variant);font-size:13px">Graphics</h2></div><div class="stat">'
+    +esc(v.gpu.name)+'</div><p class="hint" style="margin:8px 0 0">Models can use up to '+gbs(v.gpu.total_mb)+(v.gpu.unified?', shared with the rest of the system':'')+'. It has no sensors the panel can read.</p></div>';
+  if(live){
     const g=v.gpu,pct=Math.round(100*(g.used_mb||0)/(g.total_mb||1)),idle=g.util===0;
     const bits=[g.power_w!=null?g.power_w+' W':null,idle?null:(g.fan_rpm?g.fan_rpm+' RPM':null),
       idle?null:(g.sclk_mhz?g.sclk_mhz+' MHz':null),g.mclk_mhz?g.mclk_mhz+' MHz mem':null].filter(Boolean);
-    out+=card({title:'dGPU VRAM'+(g.stale?' · cached':''),tone:idle?'mut':'primary',pct:pct,
+    out+=card({title:'Graphics memory'+(g.stale?' · cached':''),tone:idle?'mut':'primary',pct:pct,
       badge:(idle?'idle':(g.temp!=null?g.temp+'°C jct':'')+(g.temp_mem!=null?' · '+g.temp_mem+'°C mem':''))+(g.stale?' · stale':'')+' · '+(g.util||0)+'% util',
       big:n0(g.used_mb)+' <small>/ '+n0(g.total_mb)+' MB</small>',hist:VH.gpu});
     if(bits.length)out+='<div class="card" style="margin:0"><div class="hd" style="margin-bottom:8px"><h2 style="color:var(--on-surface-variant);font-size:13px">GPU clocks &amp; power</h2></div>'
@@ -1334,7 +1358,7 @@ function drawVitals(){
   if(!out)out='<div class="empty"><b>No vitals yet</b>Sensors unreadable on this host.</div>';
   $('#vitals').innerHTML=out;
   $('#vupdatetime').textContent='updated '+Math.max(0,Math.round((Date.now()-VT)/1000))+'s ago';
-  if(v.gpu&&v.gpu.total_mb){
+  if(live&&v.gpu.total_mb){
     const gp=Math.round(100*(v.gpu.used_mb||0)/v.gpu.total_mb);
     $('#rv-mem-lbl').textContent='VRAM';
     $('#rv-mem-val').textContent=(v.gpu.used_mb/1024).toFixed(1)+'/'+(v.gpu.total_mb/1024).toFixed(0)+'G';
@@ -2057,7 +2081,7 @@ async function loadAvalon(forceAux){
         ['ctx',AV.max_context?n0(AV.max_context):'…'],['port',':'+(AV.port||8086)]]
         .filter(Boolean).map(kv=>'<span class="tag">'+esc(kv[0])+' <b>'+esc(kv[1])+'</b></span>').join('')
         +(AV.model?'<span class="tag mut">'+esc(AV.model)+'</span>':'')
-      :'<span class="hint">Avalon is stopped. Choose a profile below or open Config Optimizer &amp; Tuning.</span>';
+      :'<span class="hint">Avalon is stopped. Choose a profile below and press Start.</span>';
     $('#avalonstart').disabled=!ASEL||!ALIST.some(p=>p.key===ASEL&&p.available);
     $('#avalonstop').disabled=!AV.running;
     const tp=ALIST.find(p=>p.key===ASEL);
@@ -2126,14 +2150,14 @@ $('#avalontunebtn').addEventListener('click',()=>{
   if(!box.classList.contains('hide'))previewAvalonTune();
 });
 $$('#avalontunebox input, #avalontunebox select').forEach(el=>el.addEventListener('change',previewAvalonTune));
-$$('#avalontunebox [data-avopt]').forEach(b=>b.addEventListener('click',()=>{
-  const k=b.dataset.avopt;
+$('#av-optpick').addEventListener('change',e=>{
+  const k=e.target.value;if(!k)return;
   if(k==='speed'){ASEL='prefast';setAvalonTuneForm({ctx:65536,batch:2048,ubatch:512,ctk:'q8_0',ctv:'q8_0',draft_n:4,ubd:512,parallel:1});}
   else if(k==='balanced'){ASEL='compact';setAvalonTuneForm({ctx:65536,batch:2048,ubatch:512,ctk:'q8_0',ctv:'q8_0',draft_n:3,ubd:512,parallel:1});}
   else if(k==='max_ctx'){ASEL='flagship';setAvalonTuneForm({ctx:131072,batch:2048,ubatch:512,ctk:'q8_0',ctv:'q8_0',draft_n:0,ubd:0,parallel:1});}
   else{setAvalonTuneForm({});}
-  previewAvalonTune();loadAvalon();
-}));
+  e.target.value='';previewAvalonTune();loadAvalon();
+});
 $('#avcopycmd').addEventListener('click',()=>copy($('#avcmdpreview').textContent,'Avalon command'));
 $('#avsavetune').addEventListener('click',async()=>{
   try{await post('/api/avalon/tune',getAvalonTuneForm());toast('Avalon tuning saved','ok');loadAvalon();}
@@ -2598,7 +2622,7 @@ function drawSetup(){
   else if(jk!==SETUP_SEEN){
     SETUP_SEEN=jk;
     if(J.state==='done'&&J.name==='Maya setup')engSetupDone();
-    else if(J.state==='done'){toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
+    else if(J.state==='done'){if(!qsOwns(J.started))toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
     if(J.state==='failed'&&(J.log||[]).slice(-1)[0]==='failed: cancelled')toast('Setup cancelled','ok');
     else if(J.state==='failed')toast('Engine setup failed. See the log in Settings.','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
   }
@@ -2643,8 +2667,8 @@ async function loadSettings(){
     $('#set-modelhost').checked=mLan;
     $('#sethostwrap').classList.toggle('on',mLan);
     $('#set-modelhost-hint').textContent=mLan
-      ?('Binds 0.0.0.0 · reachable on LAN at '+(s.lan_ip||'127.0.0.1'))
-      :'Binds 127.0.0.1 (this machine only)';
+      ?('Other devices can connect at '+(s.lan_ip||'127.0.0.1'))
+      :'Only this computer can connect';
     $('#set-idle').value=s.idle_unload_min||0;
     $('#set-reserve').value=s.vram_reserve_mb!=null?s.vram_reserve_mb:512;
     $('#set-hftok').value='';
@@ -2654,11 +2678,6 @@ async function loadSettings(){
     $('#set-strataalias').value=s.strata_alias||'';
     $('#set-stratakey').value='';
     $('#set-stratakey-status').textContent=s.strata_api_key_set?'overridden ('+s.strata_api_key_masked+')':'not set (Strata owns its key)';
-    if($('#set-agenturl')){$('#set-agenturl').value=s.agent_llm_url||'';}
-    if($('#set-agentmodel')){$('#set-agentmodel').value=s.agent_llm_model||'';}
-    if($('#set-agentkey')){$('#set-agentkey').value='';}
-    if($('#set-agentkey-status')){$('#set-agentkey-status').textContent=s.agent_llm_key_set?'saved ('+s.agent_llm_key_masked+')':'not set';}
-    if($('#set-agentfallback')){$('#set-agentfallback').checked=s.agent_llm_fallback_local!==false;}
     const c=s.caps||{};
     $('#set-caps-badge').textContent=c.exists?'binary verified':'binary missing';
     $('#set-caps-badge').className='tag '+(c.exists?'ok':'err');
@@ -2677,10 +2696,11 @@ $('#set-modelhost').addEventListener('change',e=>{
   const on=e.target.checked;
   $('#sethostwrap').classList.toggle('on',on);
   $('#set-modelhost-hint').textContent=on
-    ?('Will bind 0.0.0.0 (LAN: '+(MODEL_HOST_STATE.ip||'127.0.0.1')+'). Click Save settings to apply.')
-    :'Will bind 127.0.0.1 (this machine only). Click Save settings to apply.';
+    ?('Other devices will be able to connect at '+(MODEL_HOST_STATE.ip||'127.0.0.1')+'. Press Save settings to apply.')
+    :'Only this computer will be able to connect. Press Save settings to apply.';
 });
 $('#set-reload').addEventListener('click',loadSettings);
+$('#set-agentbrain').addEventListener('click',()=>openSection('agent','ag-brain'));
 $('#set-save').addEventListener('click',async()=>{
   const btn=$('#set-save');btn.disabled=true;
   try{
@@ -2696,11 +2716,7 @@ $('#set-save').addEventListener('click',async()=>{
       hf_token:$('#set-hftok').value.trim(),
       strata_bin:$('#set-stratabin').value.trim(),
       strata_alias:$('#set-strataalias').value.trim(),
-      strata_api_key:$('#set-stratakey').value.trim(),
-      agent_llm_url:$('#set-agenturl')?$('#set-agenturl').value.trim():undefined,
-      agent_llm_model:$('#set-agentmodel')?$('#set-agentmodel').value.trim():undefined,
-      agent_llm_key:$('#set-agentkey')?$('#set-agentkey').value.trim():undefined,
-      agent_llm_fallback_local:$('#set-agentfallback')?$('#set-agentfallback').checked:undefined
+      strata_api_key:$('#set-stratakey').value.trim()
     });
     toast('Settings saved','ok');
     await Promise.all([loadSettings(),loadModels(),loadModelHost(),loadAvalonAccess(),loadAvalon(),pollStatus(true),loadAgentProvider(),loadAgentStatus()]);
@@ -2749,6 +2765,7 @@ $('#panelrestart').addEventListener('click',async()=>{
 let PAL_ITEMS=[],PAL_IDX=0;
 function buildPaletteItems(){
   const items=[];
+  items.push({label:'Go to Home',sub:'Quick setup and checkup',run:()=>setTab('home')});
   TABS.forEach((t,i)=>items.push({label:'Go to '+(TAB_TITLES[t]||t),sub:tabKey(i)?'Shortcut '+tabKey(i):'',run:()=>setTab(t)}));
   items.push({label:'Run one-click benchmark on active server',sub:'llama.cpp',run:()=>{setTab('server');$('#benchrun').click()}});
   if(ACTIVE&&ACTIVE.running){
@@ -2789,7 +2806,7 @@ function buildPaletteItems(){
       label:'Load model: '+m.name,
       sub:m.arch+' · '+m.quant+' · '+m.size_h+(m.fit?' · '+(m.fit.live!==undefined&&fitLive(m.fit.vram_used_mb)?fitLiveText(fitLive(m.fit.vram_used_mb)):m.fit.label):''),
       run:async()=>{
-        try{await launchWithConflictRetry(Object.assign({},m.saved_profile||{},{model:m.path}),m.name);
+        try{await launchWithConflictRetry(launchBody(m),m.name);
           toast('Loading '+m.name+'…','ok');pollStatus(true)}
         catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err')}
       }
@@ -2841,16 +2858,16 @@ async function syncAgentModelOptions(){
   const sel=$('#ag-model');if(!sel)return;
   const eng=$('#ag-engine').value;
   if(eng==='llama'){
-    sel.innerHTML='<option value="">(auto-select active / pinned)</option>'
+    sel.innerHTML='<option value="">The running or pinned model</option>'
       +MODELS.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+' ('+esc(m.quant)+(m.moe?' · MoE':'')+')</option>').join('');
   }else if(eng==='avalon'){
     sel.innerHTML='<option value="flagship">flagship</option><option value="prefast">prefast</option><option value="compact">compact</option>';
   }else if(eng==='maya'){
     try{const d=await api('/api/maya/configs');AG_MAYA_CFGS=d.configs||[];}catch(e){}
-    sel.innerHTML='<option value="">(auto-select best Maya config)</option>'
+    sel.innerHTML='<option value="">Best Maya config</option>'
       +AG_MAYA_CFGS.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.model_name)+' ('+esc(c.engine)+(c.quant?' · '+esc(c.quant):'')+(c.mtp?' · MTP':'')+')</option>').join('');
   }else{
-    sel.innerHTML='<option value="">(Strata default / active)</option>'
+    sel.innerHTML='<option value="">Chosen by Strata</option>'
       +MODELS.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+'</option>').join('');
   }
 }
@@ -2924,9 +2941,6 @@ $('#ag-prov-save')?.addEventListener('click',async()=>{
       headers:$('#ag-prov-headers').value.trim(),
       fallback_local:fallback
     });
-    if($('#set-agenturl'))$('#set-agenturl').value=res.url||'';
-    if($('#set-agentmodel'))$('#set-agentmodel').value=res.model||'';
-    if($('#set-agentfallback'))$('#set-agentfallback').checked=res.fallback_local!==false;
     if(res.status)renderAgentLlmChip(res.status);
     if(prov!=='local_fallback'&&!model){
       toast('Saved, but Model ID is empty — pick or enter a model to enable LLM mode','warn',8000);
@@ -2959,14 +2973,38 @@ function buildAgentPayload(){
     profile:eng==='avalon'?($('#ag-model').value||'flagship'):'flagship',
     constraints,
     user_prompt:$('#ag-prompt').value.trim(),
-    max_trials:Number($('#ag-trials').value)||5
+    max_trials:Number($('#ag-trials').value)||5,
+    max_seconds:Number($('#ag-trials').value)>5?900:600
   };
 }
 
+/* The one way settings and results are shown: a verdict, then what each setting means. */
+const TONE={ok:'ok',warn:'warn',err:'err'};
+function settingsHtml(list){
+  return list&&list.length?'<dl class="plain">'+list.map(x=>'<dt>'+esc(x.label)+'</dt><dd><b>'+esc(x.value)+'</b><span class="hint">'+esc(x.why)+'</span></dd>').join('')+'</dl>':'';
+}
+function plainAdviceHtml(p){
+  return p?'<p class="verdict '+(TONE[p.tone]||'')+'">'+esc(p.verdict)+'.</p>'+settingsHtml(p.settings):'';
+}
+const techHtml=notes=>notes&&notes.length?'<details class="more"><summary>Technical details</summary><ul>'+notes.map(n=>'<li>'+esc(n)+'</li>').join('')+'</ul></details>':'';
+const titled=(t,html)=>html?'<h3>'+t+'</h3>'+html:'';
+function tuneReportHtml(rep){
+  const li=a=>a.length?'<ul>'+a.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>':'';
+  return '<p class="verdict '+({improved:'ok',tuned:'ok',already_best:'ok',failed:'err'}[rep.verdict]||'')+'">'+esc(rep.sentence)+'</p>'
+    +titled('What you get',li(rep.gains))
+    +(rep.changes.length?titled('What changed','<dl class="plain">'+rep.changes.map(c=>'<dt>'+esc(c.label)+'</dt><dd><s>'+esc(c.from)+'</s> → <b>'+esc(c.to)+'</b><span class="hint">'+esc(c.why)+'</span></dd>').join('')+'</dl>')
+      :titled('Your settings now',settingsHtml(rep.settings)))
+    +(rep.tried.length?titled('What was tested','<table class="tried"><tbody>'+rep.tried.map(t=>'<tr'+(t.winner?' class="win"':'')+'><td>'+esc(t.name)+'<span class="hint">'+esc(t.what)+'</span></td><td>'+esc(t.result)+'</td></tr>').join('')+'</tbody></table>'):'')
+    +titled('Next',li(rep.next));
+}
 function renderAgentResult(title,data){
   AG_LAST_RESULT=data;
   $('#ag-result-card').classList.remove('hide');
   $('#ag-result-title').textContent=title;
+  const p=data.plain||{};
+  $('#ag-result-plain').innerHTML=data.pattern_id!==undefined
+    ?'<p class="verdict '+(data.pattern_id==='unknown'?'':'err')+'"><b>'+esc(p.what)+'.</b> '+esc(p.todo)+'.</p>'+titled('Settings with the fix',settingsHtml(data.fix_settings))
+    :plainAdviceHtml(p);
   const moe=data.moe;
   $('#ag-result-moe').innerHTML=moe
     ?('<span class="tag '+(moe.feasible?'ok':'err')+'">'+(moe.is_moe?'MoE · '+esc(moe.strategy):esc(moe.strategy))+'</span>'
@@ -2974,21 +3012,23 @@ function renderAgentResult(title,data){
       +(moe.cpu_cold_experts_mb?'<span class="tag mut">CPU experts: '+moe.cpu_cold_experts_mb+' MB</span>':'')
       +(data.fit?'<span class="tag '+(data.fit.status==='fit'?'ok':data.fit.status==='tight'?'warn':'err')+'">'+esc(data.fit.badge)+' ('+data.fit.pct+'%)</span>':''))
     :'';
-  const notes=data.notes||data.remediation_steps||[];
   const extra=data.llm_analysis||data.llm_diagnosis||'';
-  $('#ag-result-notes').innerHTML=(notes.map(n=>'<div>• '+esc(n)+'</div>').join(''))
-    +(extra?'<div style="margin-top:8px;padding:8px;border-left:2px solid var(--acc);background:var(--bg-2)">'+esc(extra)+'</div>':'');
+  if(extra)$('#ag-result-plain').insertAdjacentHTML('beforeend',titled('From the connected AI model','<div class="hint">'+md(extra)+'</div>'));
+  $('#ag-result-notes').innerHTML=(data.cause?'<div><b>'+esc(data.title||'')+'</b>: '+esc(data.cause)+'</div>':'')
+    +(data.notes||data.remediation_steps||[]).map(n=>'<div>• '+esc(n)+'</div>').join('');
   const cfg=data.config||data.fix_config;
-  $('#ag-result-cfg').textContent=cfg?JSON.stringify(cfg,null,2):(data.cause||'No config changes proposed.');
+  $('#ag-result-cfg').textContent=cfg?JSON.stringify(cfg,null,2):'No settings to change.';
+  $('#ag-apply-btn').textContent=data.fix_config?'Apply the fix and restart':'Use these settings';
   $('#ag-apply-btn').classList.toggle('hide',!cfg);
   $('#ag-save-preset-btn').classList.toggle('hide',!cfg);
+  $('#ag-result-card').scrollIntoView({block:'nearest',behavior:'smooth'});
 }
 
 function renderAgentLlmChip(lm){
   lm=lm||{};
   const bad=lm.mode==='external'&&lm.last_error;
-  const ltxt=lm.mode==='external'?lm.model+(bad?' · unreachable':''):(lm.mode==='local_fallback'?'local engine':'rules only');
-  const tip=lm.mode==='external'?('Agent LLM: '+lm.model+' at '+(lm.url||'')+(bad?'\nLast call failed: '+lm.last_error:'')+'\nChange it under Optimizer › Agent LLM Provider')
+  const ltxt=lm.mode==='external'?lm.model+(bad?' · unreachable':''):(lm.mode==='local_fallback'?'uses your model':'built-in rules');
+  const tip=lm.mode==='external'?('Agent LLM: '+lm.model+' at '+(lm.url||'')+(bad?'\nLast call failed: '+lm.last_error:'')+'\nChange it under Optimizer › Agent brain')
     :lm.mode==='local_fallback'?'Agent LLM: the model this panel is serving':'No LLM configured: answers come from built-in rules and docs';
   for(const id of ['#ag-llm-chip','#ag-sb-llm']){const el=$(id);if(!el)continue;
     el.textContent=ltxt;el.title=tip;el.className='tag ag-llmtag '+(bad?'warn':lm.available?'ok':'mut');}
@@ -3002,21 +3042,32 @@ async function loadAgentStatus(){
   }catch(e){}
 }
 
+let TUNE_SEEN=null;
 function renderTuneStatus(t){
   TUNE_ST=t||null;drawJobs();
-  const running=!!(t&&t.running);
-  if($('#ag-tune-chip')){$('#ag-tune-chip').textContent=running?'tuning…':(t&&t.session?t.session.state:'idle');$('#ag-tune-chip').className='tag '+(running?'acc':'mut');}
-  if(!t||!t.session){$('#ag-tune-card')?.classList.add('hide');return;}
-  const s=t.session;
-  $('#ag-tune-card').classList.remove('hide');
-  $('#ag-tune-state').textContent=s.state+' · '+s.completed_trials+'/'+s.max_trials+' trials';
-  $('#ag-tune-trials').innerHTML=(s.trials||[]).map(tr=>
-    '<div class="kvs" style="margin-bottom:4px">'
-    +'<span class="tag '+(tr.ok?'ok':'err')+'">#'+tr.index+' '+esc(tr.label)+'</span>'
-    +(tr.ok?'<span class="tag acc">'+tr.metrics.tok_s+' tok/s</span><span class="tag mut">TTFT '+tr.metrics.ttft_ms+'ms</span><span class="tag mut">VRAM '+tr.metrics.vram_mb+' MB</span><span class="tag mut">score '+tr.score+'</span>'
-      :'<span class="hint">'+esc(tr.error||'failed')+'</span>')
-    +'</div>'
-  ).join('')||'<span class="hint">Starting first trial…</span>';
+  const running=!!(t&&t.running),s=t&&t.session,rep=s&&s.report;
+  $('#ag-tune-chip').textContent=running?'testing…':'idle';$('#ag-tune-chip').className='tag '+(running?'acc':'mut');
+  const sig=s?s.id+':'+s.state:'';
+  if(TUNE_SEEN&&TUNE_SEEN!==sig&&TUNE_SEEN.endsWith(':running')&&rep){   // finished while this page was open
+    if(!qsOwns(s.started_ts))toast(rep.headline,rep.verdict==='failed'?'err':'ok',12000,{actions:[{label:'See the result',run:()=>openSection('agent','ag-tune-card')}]});
+    loadAgentCheckpoints();loadAgentMemory();pollStatus(true);if(tab==='home')loadHome();
+  }
+  TUNE_SEEN=sig;
+  $('#ag-tune-card').classList.toggle('hide',!s);
+  if(!s)return;
+  $('#ag-tune-title').textContent=running?'Auto-tune is running':rep.headline;
+  $('#ag-tune-state').textContent=running?s.completed_trials+' of '+s.max_trials+' tested':({done:'finished',cancelled:'stopped',failed:'nothing changed'}[s.state]||s.state);
+  $('#ag-tune-state').className='tag '+(running?'acc':s.state==='done'?'ok':'mut');
+  $('#ag-tune-meter').classList.toggle('hide',!running);
+  $('#ag-tune-meter i').style.width=Math.round(100*s.completed_trials/Math.max(1,s.max_trials))+'%';
+  $('#ag-tune-stop').classList.toggle('hide',!running);
+  $('#ag-tune-rollback').classList.toggle('hide',running||!rep.undo_checkpoint);
+  const html=running?'<p class="verdict">'+esc(s.progress)+'</p><p class="hint">The model restarts for each test, so it can\'t be used until this is done. You can leave this page.</p>':tuneReportHtml(rep);
+  const box=$('#ag-tune-report');if(box._h!==html){box._h=html;box.innerHTML=html}
+  $('#ag-tune-trials').innerHTML=(s.trials||[]).map(tr=>{const m=tr.metrics||tr;return '<div class="kvs" style="margin-bottom:4px">'
+    +'<span class="tag '+(tr.ok?'ok':'err')+'">'+esc(tr.label)+'</span>'
+    +(tr.ok?'<span class="tag acc">'+esc(m.tok_s)+' tok/s</span><span class="tag mut">TTFT '+esc(m.ttft_ms)+' ms</span>'+(m.vram_mb?'<span class="tag mut">VRAM '+n0(m.vram_mb)+' MB</span>':'')+(tr.score!=null?'<span class="tag mut">score '+esc(tr.score)+'</span>':'')
+      :'<span class="hint">'+esc(tr.error||'failed')+'</span>')+'</div>'}).join('');
   $('#ag-tune-log').textContent=(s.log||[]).join('\n');
 }
 
@@ -3026,12 +3077,12 @@ async function loadAgentCheckpoints(){
     const cps=d.checkpoints||[];
     $('#ag-checkpoints').innerHTML=cps.length?cps.map(c=>
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--bd)">'
-      +'<div><div style="font-weight:600;font-size:12.5px">'+esc(c.label)+'</div><div class="hint">'+esc(c.id)+' · '+esc(c.engine)+' · '+new Date(c.ts*1000).toLocaleString()+'</div></div>'
+      +'<div><div style="font-weight:600;font-size:12.5px">'+esc(c.label)+'</div><div class="hint" title="'+esc(c.id)+'">'+esc(engName(c.engine))+' · '+new Date(c.ts*1000).toLocaleString()+'</div></div>'
       +'<div style="display:flex;gap:4px">'
-      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'" data-cp-engine="'+esc(c.engine)+'">Restore</button>'
+      +'<button class="btn xs" data-cp-restore="'+esc(c.id)+'" data-cp-engine="'+esc(c.engine)+'">Go back to this</button>'
       +'<button class="btn xs danger" data-cp-del="'+esc(c.id)+'" aria-label="Delete checkpoint">×</button>'
       +'</div></div>'
-    ).join(''):'<span class="hint">No checkpoints yet. One is auto-created before any Apply or Auto-Tune.</span>';
+    ).join(''):'<span class="hint">None yet. One is made before every change.</span>';
   }catch(e){}
 }
 
@@ -3059,22 +3110,22 @@ async function loadAgentMemory(){
     const best=m.best||[];
     $('#ag-memory').innerHTML=
       '<div class="kvs" style="margin-bottom:8px">'
-      +'<span class="tag mut">Trials: '+m.trial_count+'</span>'
-      +'<span class="tag ok">Winners: '+m.best_count+'</span>'
-      +'<span class="tag mut">Failure signatures: '+m.failure_count+'</span>'
-      +'<span class="tag acc">VRAM calibration samples: '+(cal.total_samples||0)+'</span>'
+      +'<span class="tag mut">Tests run: '+m.trial_count+'</span>'
+      +'<span class="tag ok">Best settings known: '+m.best_count+'</span>'
+      +'<span class="tag mut">Failures remembered: '+m.failure_count+'</span>'
+      +'<span class="tag acc">Memory measurements: '+(cal.total_samples||0)+'</span>'
       +'</div>'
       +(best.length?best.slice(0,8).map(b=>
-        '<div class="hint" style="padding:3px 0">• <b>'+esc(b.engine)+'</b> / '+esc(b.model_key)+' ('+esc(b.goal)+'): '
-        +((b.metrics&&b.metrics.tok_s)?b.metrics.tok_s+' tok/s, '+b.metrics.vram_mb+' MB VRAM':'recorded')+'</div>'
-      ).join(''):'<span class="hint">Run Active Auto-Tune to record empirically verified winners & calibrate VRAM estimates.</span>');
+        '<div class="hint" style="padding:3px 0">• <b>'+esc(b.model_key)+'</b> on '+esc(engName(b.engine))+', '+esc(goalName(b.goal).toLowerCase())+': '
+        +((b.metrics&&b.metrics.tok_s)?b.metrics.tok_s+' tokens per second'+(b.metrics.vram_mb?', '+gbs(b.metrics.vram_mb)+' of memory':''):'recorded')+'</div>'
+      ).join(''):'<span class="hint">Nothing yet. Auto-tune a model and the results are kept here.</span>');
   }catch(e){}
 }
 
 async function loadAgentAll(){
   syncAgentModelOptions();
   const sm=$('#ag-spec-model');
-  if(sm)sm.innerHTML='<option value="">(auto-select active / pinned)</option>'+MODELS.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+'</option>').join('');
+  if(sm)sm.innerHTML='<option value="">The running or pinned model</option>'+MODELS.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+'</option>').join('');
   await Promise.all([loadAgentStatus(),loadAgentProvider(),loadAgentCheckpoints(),loadAgentPresets(),loadAgentMemory(),loadThermalGuard()]);
 }
 
@@ -3140,10 +3191,10 @@ async function runWorkloadRoute(apply){
     }
     const r=await post('/api/agent/route',{task:$('#ag-route-task').value,apply,sync_agents:$('#ag-route-sync').checked});
     const s=r.selected;
-    out.innerHTML='<div><b>Selected:</b> '+esc(s.engine)+' · <code>'+esc(s.model_key)+'</code> (score '+s.score+')</div>'
-      +'<div class="hint">'+(s.reasons||[]).map(esc).join(' · ')+'</div>'
-      +(r.applied?'<div class="tag ok" style="margin-top:6px">Launched (checkpoint '+esc(r.applied.checkpoint_id)+')</div>':'')
-      +(r.synced_agents?'<div class="tag acc" style="margin-top:6px">Synced coding agents</div>':'');
+    out.innerHTML='<div><b>Best match: '+esc(s.model_key)+'</b> on '+esc(engName(s.engine))+'</div>'
+      +'<div class="hint" style="margin-bottom:8px">'+(s.reasons||[]).map(esc).join(' · ')+'</div>'+plainAdviceHtml((r.advice||{}).plain)
+      +(r.applied?'<div class="tag ok" style="margin-top:6px">Starting now</div>':'')
+      +(r.synced_agents?'<div class="tag acc" style="margin-top:6px">Coding tools connected</div>':'');
     if(apply){loadAgentCheckpoints();pollStatus(true);}
   }catch(e){toast('Route failed: '+e.message,'err')}
 }
@@ -3177,8 +3228,8 @@ $('#ag-hf-go')?.addEventListener('click',async()=>{
     $('#ag-hf-out').innerHTML=recs.length?recs.map((x,i)=>
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--bd)">'
       +'<div><div style="font-weight:600;font-size:12.5px">'+esc(x.repo)+' · <span class="tag acc">'+esc(x.quant)+'</span> <span class="tag '+(x.is_moe?'warn':'ok')+'">'+esc(x.fit_label)+'</span></div>'
-      +'<div class="hint">'+x.size_gb+' GB · GPU ~'+x.gpu_est_mb+' MB'+(x.ram_est_mb?' · RAM experts ~'+x.ram_est_mb+' MB':'')+(x.mmproj?' · +mmproj':'')+(x.draft?' · +draft':'')+'</div></div>'
-      +'<button class="btn xs primary" data-hf-rec-pull="'+i+'">Queue Pull</button></div>'
+      +'<div class="hint">'+x.size_gb+' GB download · needs '+gbs(x.gpu_est_mb)+' of graphics memory'+(x.ram_est_mb?' and '+gbs(x.ram_est_mb)+' of normal memory':'')+(x.mmproj?' · can look at images':'')+(x.draft?' · with word-guessing helper':'')+'</div></div>'
+      +'<button class="btn xs primary" data-hf-rec-pull="'+i+'">Download</button></div>'
     ).join(''):'<span class="hint">No fitting GGUF quants found for that query.</span>';
     $('#ag-hf-out')._recs=recs;
   }catch(e){toast('Hugging Face recommendation failed: '+e.message,'err')}
@@ -3195,31 +3246,36 @@ $('#ag-advise')?.addEventListener('click',async()=>{
   const btn=$('#ag-advise');btn.disabled=true;
   try{
     const d=await post('/api/agent/advise',buildAgentPayload());
-    renderAgentResult('Dry-Run Recommendation ('+d.engine+' · '+d.goal+')',d);
-  }catch(e){toast('Advise failed: '+e.message,'err')}
+    renderAgentResult(d.plain.headline,d);
+  }catch(e){toast('Could not recommend settings: '+e.message,'err')}
   btn.disabled=false;
 });
+async function startTune(payload){
+  if(!await confirmDlg('Auto-tune','This starts <b>'+esc(engName(payload.engine))+'</b> several times with different settings, measures each and keeps the best.<br><br>'
+    +'It takes a few minutes, longer for big models. The model can\'t be used meanwhile. Your current settings are saved first.','Start',false))return;
+  const d=await post('/api/agent/tune/start',payload);
+  TUNE_SEEN=null;renderTuneStatus(d);loadAgentCheckpoints();openSection('agent','ag-tune-card');
+}
+$('#ag-effort').addEventListener('change',e=>{$('#ag-trials').value=e.target.value});
 $('#ag-tune-start')?.addEventListener('click',async()=>{
   const btn=$('#ag-tune-start');btn.disabled=true;
-  try{
-    const d=await post('/api/agent/tune/start',buildAgentPayload());
-    renderTuneStatus(d);loadAgentCheckpoints();toast('Auto-tune started (safety checkpoint created)','ok');
-  }catch(e){toast('Auto-tune failed: '+e.message,'err')}
+  try{await startTune(buildAgentPayload())}catch(e){toast('Auto-tune could not start: '+e.message,'err')}
   btn.disabled=false;
 });
-const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Project Maya'};
+const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Maya'};
+const goalName=g=>{const o=[...$('#ag-goal').options].find(x=>x.value===g);return o?o.textContent:String(g||'custom')};
 const engName=e=>ENGINE_LABEL[e]||e||'the engine';
 const confirmRelaunch=(what,eng)=>confirmDlg(what,esc(what)+'?<br><br>This restarts <b>'+esc(engName(eng))
   +'</b>; requests in flight are interrupted.','Continue',true);
 $('#ag-tune-stop')?.addEventListener('click',async()=>{
-  try{await post('/api/agent/tune/stop',{rollback:false});toast('Stopping auto-tune…','ok')}
+  try{await post('/api/agent/tune/stop',{rollback:true});toast('Stopping, then putting your settings back…','ok')}
   catch(e){toast('Stop failed: '+e.message,'err')}
   loadAgentStatus();
 });
 $('#ag-tune-rollback')?.addEventListener('click',async()=>{
   const eng=TUNE_ST&&TUNE_ST.session&&TUNE_ST.session.engine;
-  if(!await confirmRelaunch('Stop auto-tune and roll back to the checkpoint',eng))return;
-  try{await post('/api/agent/tune/stop',{rollback:true});toast('Stopped and rolled back to checkpoint','ok')}
+  if(!await confirmRelaunch('Go back to the settings from before the auto-tune',eng))return;
+  try{await post('/api/agent/tune/stop',{rollback:true});toast('Your earlier settings are back','ok')}
   catch(e){toast('Rollback failed: '+e.message,'err')}
   loadAgentStatus();
 });
@@ -3227,14 +3283,14 @@ $('#ag-diagnose')?.addEventListener('click',async()=>{
   const btn=$('#ag-diagnose');btn.disabled=true;
   try{
     const d=await post('/api/agent/diagnose',{engine:$('#ag-engine').value});
-    renderAgentResult('Failure Diagnosis ('+d.engine+'): '+d.title,d);
+    renderAgentResult('What went wrong with '+engName(d.engine),d);
   }catch(e){toast('Diagnose failed: '+e.message,'err')}
   btn.disabled=false;
 });
 $('#ag-cp-now')?.addEventListener('click',async()=>{
   try{
     const cp=await post('/api/agent/checkpoints',{engine:$('#ag-engine').value,label:'Manual checkpoint ('+$('#ag-engine').value+')'});
-    toast('Created checkpoint '+cp.id,'ok');loadAgentCheckpoints();
+    toast('Saved. Find it under Undo and saved settings','ok');loadAgentCheckpoints();
   }catch(e){toast('Checkpoint failed: '+e.message,'err')}
 });
 $('#ag-apply-btn')?.addEventListener('click',async()=>{
@@ -3313,7 +3369,7 @@ document.addEventListener('click',e=>{
   setTab('agent');
   if($('#ag-engine')){$('#ag-engine').value=eng;syncAgentModelOptions();}
   if(act==='diagnose')$('#ag-diagnose')?.click();
-  else $('#ag-advise')?.click();
+  else $('#ag-tune-start')?.click();
 });
 
 /* Collapsible Agent Chat Sidebar + Comprehensive Clickable Action Menu */
@@ -3370,7 +3426,7 @@ function renderAgentActionMenu(filterText=''){
       const top=document.createElement('span');top.className='ag-act-item-top';
       const lbl=document.createElement('span');lbl.textContent=a.label;
       const badge=document.createElement('span');badge.className='tag '+(a.instant?'ok':'acc');
-      badge.textContent=a.instant?'1-click':'template';
+      badge.textContent=a.instant?'instant':'asks first';
       top.appendChild(lbl);top.appendChild(badge);
       const desc=document.createElement('span');desc.className='ag-act-item-desc';desc.textContent=a.description||'';
       b.appendChild(top);b.appendChild(desc);
@@ -3410,6 +3466,9 @@ function readTemplateFormValues(){
   });
   return vals;
 }
+const OPT_NAMES={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Maya',auto:'Automatic',balanced:'Balanced',fastest:'Fastest replies',low_latency:'Quickest to start',
+  max_context:'Longest conversations',low_vram:'Lightest',multi_user:'Several people or apps',coding:'Coding',chat:'Everyday chat',fast_chat:'Quick chat',docs:'Long documents',long_doc:'Long documents',
+  vision:'Questions about images',reasoning:'Hard questions',speed:'Fastest replies',short:'Quick check',standard:'Normal question',code:'Write code'};
 function openAgentTemplate(actionId){
   const tpl=AG_ACTIONS.find(a=>a.id===actionId);
   if(!tpl){
@@ -3449,7 +3508,7 @@ function openAgentTemplate(actionId){
       inp=document.createElement('select');inp.id=id;
       const defVal=(f.name==='engine')?curEng:(f.default||'');
       (f.options||[]).forEach(opt=>{
-        const o=document.createElement('option');o.value=opt;o.textContent=opt;
+        const o=document.createElement('option');o.value=opt;o.textContent=OPT_NAMES[opt]||opt;
         if(opt===defVal)o.selected=true;
         inp.appendChild(o);
       });
@@ -3509,7 +3568,7 @@ $('#ag-menu-toggle')?.addEventListener('click',()=>toggleAgentMenu());
 $('#ag-sb-clear')?.addEventListener('click',async()=>{
   const box=$('#ag-sb-msgs');if(!box)return;
   try{await api('/api/agent/chat',{method:'DELETE'});}catch(e){toast('Clear failed: '+e.message,'err');return}
-  box.innerHTML='<div class="agent-msg bot">Chat cleared. Pick any workflow from <b>Actions</b> or type below.</div>';
+  box.innerHTML='<div class="agent-msg bot">Chat cleared. Ask me something, or pick from <b>Actions</b>.</div>';
 });
 $('#ag-menu-filter')?.addEventListener('input',e=>renderAgentActionMenu(e.target.value));
 $('#ag-menu-expand-all')?.addEventListener('click',e=>{
@@ -3542,6 +3601,74 @@ $('#ag-tpl-form')?.addEventListener('submit',async e=>{
   await runAgentActionTemplate(tpl,vals);
 });
 
+async function runAgentAction(a){
+  if((a.type==='apply'||a.type==='restore_checkpoint')
+     &&!await confirmRelaunch(a.type==='apply'?'Use these settings':'Go back to your earlier settings',a.engine))return;
+  if(a.type==='apply'){
+    const r=await post('/api/agent/apply',{engine:a.engine,config:a.config,launch:true,goal:a.goal||'balanced'});
+    toast('Applied (checkpoint '+r.checkpoint_id+')','ok');pollStatus(true);
+  }else if(a.type==='start_tune'){
+    await startTune({engine:a.engine,goal:a.goal||'balanced',model:a.model||''});
+  }else if(a.type==='stop_tune'){
+    await post('/api/agent/tune/stop',{rollback:!!a.rollback});
+    loadAgentStatus();toast(a.rollback?'Stopped & rolled back':'Auto-tune stopped','ok');
+  }else if(a.type==='restore_checkpoint'){
+    await post('/api/agent/checkpoints/'+a.checkpoint_id+'/restore',{relaunch:true});
+    toast('Restored '+a.checkpoint_id,'ok');pollStatus(true);
+  }else if(a.type==='create_checkpoint'){
+    const cp=await post('/api/agent/checkpoints',{engine:a.engine||currentAgentEngine(),label:'Chat checkpoint'});
+    toast('Saved. Find it under Undo and saved settings','ok');loadAgentCheckpoints();
+  }else if(a.type==='hf_pull'){
+    await post('/api/hf/pull',{repo:a.repo,files:a.files||[],sizes:a.sizes||{}});
+    toast('Queued '+(a.files||[]).length+' file(s) from '+a.repo,'ok');pollDownloads();
+  }else if(a.type==='stop_engine'){
+    const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
+    USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
+  }else if(a.type==='stop_all'){
+    USER_STOP_AT=Date.now();const r=await post('/api/agent/chat',{message:'Stop all engines',engine:currentAgentEngine(),action_id:'stop_all_engines',tab});
+    appendAgentBubble('bot',r.reply,r.actions||[]);pollStatus(true);
+  }else if(a.type==='killswitch'){
+    USER_STOP_AT=Date.now();const r=await post('/api/agent/thermal/action',{action:'killswitch'});
+    toast(r.detail||'Stopped all engines','ok');pollStatus(true);
+  }else if(a.type==='downshift'){
+    const r=await post('/api/agent/thermal/action',{action:'downshift'});
+    toast(r.detail||'Downshifted active engine','ok');pollStatus(true);
+  }else if(a.type==='thermal_evaluate'){
+    const r=await post('/api/agent/thermal/evaluate',{});
+    toast('Thermal: '+r.state+' ('+(r.eff_temp_c||0)+'°C)','ok');
+  }else if(a.type==='benchmark'){
+    const r=await post('/api/benchmarks/run',{prompt_key:a.prompt_key||'short',max_tokens:a.max_tokens||128});
+    toast('Benchmark: '+(r.gen_tps||r.tok_s||0)+' tok/s','ok');
+  }else if(a.type==='sync_agents'){
+    const agd=await api('/api/agents');
+    const ids=(agd.agents||[]).map(x=>x.id);
+    await post('/api/agents/sync',{agents:ids,source:a.source||'auto'});
+    toast('Synced '+ids.length+' coding agents','ok');
+  }else if(a.type==='heal'){
+    const r=await post('/api/agent/heal',{engine:a.engine||currentAgentEngine()});
+    toast(r.healed?'Engine healed & relaunched':(r.detail||'No fix applied'),r.healed?'ok':'warn');pollStatus(true);
+  }else if(a.type==='maya_live'||a.type==='maya_think'){
+    const notes=[];
+    for(const s of (a.steps||[a])){
+      if(s.type==='maya_ablate'){const r=await post('/api/maya/ablate',{config:s.config,on:!!s.on});notes.push('ablation '+(s.on?'on':'off')+' ('+r.note+')')}
+      else{const r=await post('/api/maya/thinking-budget',{config:s.config,budget:s.budget|0});notes.push('thinking budget '+(s.budget?s.budget:'off')+' ('+r.note+')')}
+    }
+    toast('Maya: '+notes.join(', '),'ok',6000);if(typeof loadMaya==='function')loadMaya();
+  }else if(a.type==='maya_ablate'){
+    const r=await post('/api/maya/ablate',{config:a.config,on:!!a.on});
+    toast('Ablation '+(a.on?'on':'off')+' · '+r.note,'ok',r.live?4000:8000);if(typeof loadMaya==='function')loadMaya();
+  }else if(a.type==='open_tab'){
+    setTab(a.tab||'agent');
+  }else if(a.type==='open_section'){
+    openSection(a.tab,a.section);
+  }else if(a.type==='open_vram'){
+    setTimeout(vsToggle,0);      // after this click, which would close the popover again
+  }else if(a.type==='open_template'){
+    toggleAgentDrawer(true);openAgentTemplate(a.action_id);
+  }else if(a.type==='send_chat'){
+    toggleAgentDrawer(true);await sendAgentChat(a.message||'');
+  }
+}
 function appendAgentBubble(role,text,actions){
   const box=$('#ag-sb-msgs');if(!box)return;
   const div=document.createElement('div');
@@ -3557,69 +3684,7 @@ function appendAgentBubble(role,text,actions){
       b.addEventListener('click',async()=>{
         b.disabled=true;
         try{
-          if((a.type==='apply'||a.type==='restore_checkpoint')
-             &&!await confirmRelaunch(a.type==='apply'?'Apply this config':'Restore checkpoint '+a.checkpoint_id,a.engine)){b.disabled=false;return;}
-          if(a.type==='apply'){
-            const r=await post('/api/agent/apply',{engine:a.engine,config:a.config,launch:true,goal:a.goal||'balanced'});
-            toast('Applied (checkpoint '+r.checkpoint_id+')','ok');pollStatus(true);
-          }else if(a.type==='start_tune'){
-            await post('/api/agent/tune/start',{engine:a.engine,goal:a.goal||'fastest',model:a.model||''});
-            setTab('agent');loadAgentStatus();toast('Auto-tune started','ok');
-          }else if(a.type==='stop_tune'){
-            await post('/api/agent/tune/stop',{rollback:!!a.rollback});
-            loadAgentStatus();toast(a.rollback?'Stopped & rolled back':'Auto-tune stopped','ok');
-          }else if(a.type==='restore_checkpoint'){
-            await post('/api/agent/checkpoints/'+a.checkpoint_id+'/restore',{relaunch:true});
-            toast('Restored '+a.checkpoint_id,'ok');pollStatus(true);
-          }else if(a.type==='create_checkpoint'){
-            const cp=await post('/api/agent/checkpoints',{engine:a.engine||currentAgentEngine(),label:'Chat checkpoint'});
-            toast('Created checkpoint '+cp.id,'ok');loadAgentCheckpoints();
-          }else if(a.type==='hf_pull'){
-            await post('/api/hf/pull',{repo:a.repo,files:a.files||[],sizes:a.sizes||{}});
-            toast('Queued '+(a.files||[]).length+' file(s) from '+a.repo,'ok');pollDownloads();
-          }else if(a.type==='stop_engine'){
-            const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
-            USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
-          }else if(a.type==='stop_all'){
-            USER_STOP_AT=Date.now();const r=await post('/api/agent/chat',{message:'Stop all engines',engine:currentAgentEngine(),action_id:'stop_all_engines',tab});
-            appendAgentBubble('bot',r.reply,r.actions||[]);pollStatus(true);
-          }else if(a.type==='killswitch'){
-            USER_STOP_AT=Date.now();const r=await post('/api/agent/thermal/action',{action:'killswitch'});
-            toast(r.detail||'Stopped all engines','ok');pollStatus(true);
-          }else if(a.type==='downshift'){
-            const r=await post('/api/agent/thermal/action',{action:'downshift'});
-            toast(r.detail||'Downshifted active engine','ok');pollStatus(true);
-          }else if(a.type==='thermal_evaluate'){
-            const r=await post('/api/agent/thermal/evaluate',{});
-            toast('Thermal: '+r.state+' ('+(r.eff_temp_c||0)+'°C)','ok');
-          }else if(a.type==='benchmark'){
-            const r=await post('/api/benchmarks/run',{prompt_key:a.prompt_key||'short',max_tokens:a.max_tokens||128});
-            toast('Benchmark: '+(r.gen_tps||r.tok_s||0)+' tok/s','ok');
-          }else if(a.type==='sync_agents'){
-            const agd=await api('/api/agents');
-            const ids=(agd.agents||[]).map(x=>x.id);
-            await post('/api/agents/sync',{agents:ids,source:a.source||'auto'});
-            toast('Synced '+ids.length+' coding agents','ok');
-          }else if(a.type==='heal'){
-            const r=await post('/api/agent/heal',{engine:a.engine||currentAgentEngine()});
-            toast(r.healed?'Engine healed & relaunched':(r.detail||'No fix applied'),r.healed?'ok':'warn');pollStatus(true);
-          }else if(a.type==='maya_live'||a.type==='maya_think'){
-            const notes=[];
-            for(const s of (a.steps||[a])){
-              if(s.type==='maya_ablate'){const r=await post('/api/maya/ablate',{config:s.config,on:!!s.on});notes.push('ablation '+(s.on?'on':'off')+' ('+r.note+')')}
-              else{const r=await post('/api/maya/thinking-budget',{config:s.config,budget:s.budget|0});notes.push('thinking budget '+(s.budget?s.budget:'off')+' ('+r.note+')')}
-            }
-            toast('Maya: '+notes.join(', '),'ok',6000);if(typeof loadMaya==='function')loadMaya();
-          }else if(a.type==='maya_ablate'){
-            const r=await post('/api/maya/ablate',{config:a.config,on:!!a.on});
-            toast('Ablation '+(a.on?'on':'off')+' · '+r.note,'ok',r.live?4000:8000);if(typeof loadMaya==='function')loadMaya();
-          }else if(a.type==='open_tab'){
-            setTab(a.tab||'agent');
-          }else if(a.type==='open_template'){
-            openAgentTemplate(a.action_id);
-          }else if(a.type==='send_chat'){
-            await sendAgentChat(a.message||'');
-          }
+          await runAgentAction(a);
         }catch(err){toast('Action failed: '+err.message,'err')}
         b.disabled=false;
       });
@@ -3651,6 +3716,282 @@ $('#ag-sb-in')?.addEventListener('keydown',e=>{
   }
 });
 $$('[data-ag-tpl]').forEach(b=>b.addEventListener('click',()=>openAgentTemplate(b.dataset.agTpl)));
+$('#ag-quickpick').addEventListener('change',e=>{const v=e.target.value;e.target.value='';if(v)openAgentTemplate(v)});
+
+/* ============================== home: quick setup & checkup ============================== */
+let QS=null,QSJ=null,QS_TIMER=null,QS_USE='chat',QS_PICK='',QS_NEW=false,CHK=null;
+try{QS_USE=localStorage.getItem('ic.use')||'chat'}catch(_){}
+const GLOSS_NAME={moe:'MoE',vram:'VRAM',gguf:'GGUF','kv cache':'KV cache'};
+async function loadHome(){
+  try{QS=await api('/api/quickstart?use='+encodeURIComponent(QS_USE));QSJ=QS.job;QS_USE=QS.use}
+  catch(e){$('#qs-body').innerHTML='<div class="empty"><b>Could not look at this computer</b>'+esc(e.message)+'</div>';return}
+  $('#qs-gloss').innerHTML=Object.entries(QS.glossary).map(([k,v])=>'<dt>'+esc(GLOSS_NAME[k]||k[0].toUpperCase()+k.slice(1))+'</dt><dd>'+esc(v)+'</dd>').join('');
+  const m=QS.machine;
+  $('#qs-machine').innerHTML='<p style="margin:0 0 6px"><b>'+esc(m.sentence)+'.</b></p><p class="hint" style="margin:0 0 10px">'+esc(m.means)+'</p><div class="kvs">'
+    +(m.cpu_threads?'<span class="tag">Processor: <b>'+esc(m.cpu_threads)+' threads</b></span>':'')
+    +(m.disk_free_gb!=null?'<span class="tag'+(m.disk_free_gb<15?' warn':'')+'">Free disk space: <b>'+esc(m.disk_free_gb)+' GB</b></span>':'')
+    +'<span class="tag'+(QS.engine.installed||ACTIVE?'':' warn')+'">Engine: <b>'+(QS.engine.installed?'llama.cpp ready':ACTIVE?'running':'not installed yet')+'</b></span>'
+    +'<span class="tag">Models: <b>'+n0(QS.models_count)+'</b></span></div>';
+  await loadCheckup();
+  if(QSJ.state==='running')qsPollJob();
+}
+async function loadCheckup(){
+  try{CHK=await api('/api/agent/checkup')}catch(e){return}
+  const f=CHK.findings,bad=f.some(x=>x.level==='problem'||x.level==='warn');
+  $('#nd-home').className='ndot'+(bad?' warn':'');
+  // "Set it up for me" is the card right above, so those findings need no button of their own
+  const html=f.map((x,i)=>'<div class="chk '+x.level+'"><span class="ndot '+({problem:'err',warn:'warn',ok:'ok'}[x.level]||'')+'" aria-hidden="true"></span><div><b>'+esc(x.title)+'</b><span class="hint">'+esc(x.detail)+'</span></div>'
+    +(x.action&&!(x.action.type==='open_tab'&&x.action.tab==='home')?'<button type="button" class="btn xs" data-chk="'+i+'">'+esc(x.action.label)+'</button>':'')+'</div>').join('');
+  const box=$('#qs-checks');if(box._h!==html){box._h=html;box.innerHTML=html}
+  qsDraw();
+}
+// Quick setup announces its own end; the steps inside it stay quiet.
+const qsOwns=t=>!!(QSJ&&QSJ.started&&t>=QSJ.started-1&&(!QSJ.finished||t<=QSJ.finished));
+const qsPick=()=>[QS.pick,...QS.alternatives].find(x=>x&&x.id===QS_PICK)||QS.pick;
+function qsStepsHtml(j){
+  const ic={done:'✓',running:'●',failed:'✕',cancelled:'–',skipped:'–',pending:'○'};
+  return '<ol class="qsteps">'+j.steps.map(s=>'<li class="st-'+s.state+'"><span aria-hidden="true">'+ic[s.state]+'</span><div><b>'+esc(s.label)+'</b>'
+    +(s.detail?'<span class="hint">'+esc(s.detail)+'</span>':'')+(s.state==='running'&&s.pct!=null?'<div class="meter"><i style="width:'+s.pct+'%"></i></div>':'')+'</div></li>').join('')+'</ol>';
+}
+function qsDraw(){
+  if(!QS)return;
+  const j=QSJ||{},act=CHK&&CHK.env.active;let h;
+  if(j.state==='running'){
+    h='<div class="hd"><h2>Setting up '+esc(j.pick.name)+'</h2><button class="btn sm" data-qs="cancel"'+(j.cancel?' disabled':'')+'>'+(j.cancel?'Stopping…':'Stop')+'</button></div>'
+      +qsStepsHtml(j)+'<p class="hint">You can leave this page. It keeps going.</p>';
+  }else if((j.state==='failed'||j.state==='cancelled')&&!QS_NEW){
+    h='<div class="hd"><h2>'+(j.state==='failed'?'Setup did not finish':'Setup stopped')+'</h2></div><p class="verdict '+(j.state==='failed'?'err':'')+'">'+esc(j.error)+'</p>'+qsStepsHtml(j)
+      +'<div class="actrow"><button class="btn primary" data-qs="retry">Try again</button><button class="btn" data-qs="new">Choose another model</button>'
+      +(j.state==='failed'?'<button class="btn" data-qs="ask">Ask the agent why</button>':'')+'</div>';
+  }else if(act&&!QS_NEW){
+    const mine=j.state==='done'&&j.result&&j.result.path===act.model,tok=(mine&&j.result.tok_s)||act.tok_s;
+    h='<div class="hd"><h2>'+(act.ready?'You\'re ready to go':'Almost ready')+'</h2></div>'
+      +'<p class="verdict '+(act.ready?'ok':'')+'"><b>'+esc(act.name)+'</b> '+(act.ready?'is running on this computer'+(tok?' and writes about '+esc(tok)+' tokens per second':'')+'.':'is starting. Large models can take a few minutes.')+'</p>'
+      +'<div class="actrow"><button class="btn primary" data-qs="chat"'+(act.ready?'':' disabled')+'>Start chatting</button>'
+      +'<button class="btn" data-qs="tune">Tune it for me</button><button class="btn" data-qs="apps">Use it in other apps</button><button class="btn ghost" data-qs="new">Set up another model</button></div>'
+      +(act.settings&&act.settings.length?'<details class="more"><summary>How it is set up</summary>'+settingsHtml(act.settings)+'</details>':'')
+      +(mine&&j.report?'<details class="more"><summary>What fine-tuning found</summary><div class="report">'+tuneReportHtml(j.report)+(j.report.undo_checkpoint?'<div class="actrow"><button class="btn sm" data-qs="undo">Undo</button></div>':'')+'</div></details>':'');
+  }else{
+    const p=qsPick(),alts=[QS.pick,...QS.alternatives].filter(Boolean);
+    h='<div class="hd"><h2>'+(QS.models_count?'Start a model':'Let\'s get you started')+'</h2>'+(act?'<button class="btn sm ghost" data-qs="back">Back</button>':'')+'</div>'
+      +'<div class="qsform"><div class="field"><label for="qs-use">What do you want to use it for?</label><select id="qs-use">'
+      +QS.uses.map(u=>'<option value="'+esc(u.id)+'"'+(u.id===QS.use?' selected':'')+'>'+esc(u.label)+'</option>').join('')+'</select></div>'
+      +(p?'<div class="field"><label for="qs-model">Model</label><select id="qs-model">'
+        +alts.map((x,i)=>'<option value="'+esc(x.id)+'"'+(x.id===p.id?' selected':'')+'>'+esc(x.name)+(i?'':' (recommended)')+' · '+(x.local?'already here':x.size_gb.toFixed(1)+' GB')+' · '+esc(x.speed.toLowerCase())+'</option>').join('')+'</select></div>':'')+'</div>'
+      +(p?'<div class="qspick"><b>'+esc(p.name)+'</b><p>'+esc(p.why)+'</p><p class="hint">'+esc(p.fit_text)+'. Speed here: '+esc(p.speed.toLowerCase())+'. Remembers about '+n0(Math.round(p.ctx*0.75/1000)*1000)+' words of conversation.</p></div>'
+        +'<label class="switch"><input type="checkbox" id="qs-tune"><span class="track"></span><span class="hint">Also fine-tune the speed afterwards (a few more minutes)</span></label>'
+        +'<div class="actrow"><button class="btn primary" data-qs="go">'+(p.local?'Start it with the best settings':'Set it up for me')+'</button><span class="hint">'
+        +(p.local?(QS.engine.installed?'':'Installs llama.cpp first. '):'Downloads '+p.size_gb.toFixed(1)+' GB'+(QS.engine.installed?'':' and installs llama.cpp')+'. ')+'The settings are worked out for you.</span></div>'
+        :'<p class="verdict warn" style="margin-top:1rem">'+esc(QS.note)+'</p><div class="actrow"><button class="btn" data-qs="search">Search for a model</button></div>');
+  }
+  const box=$('#qs-body');
+  if(box._h===h||(box.contains(document.activeElement)&&document.activeElement.tagName==='SELECT'))return;   // never close an open dropdown
+  const open=$$('details[open]>summary',box).map(x=>x.textContent),tune=$('#qs-tune'),on=!!(tune&&tune.checked);
+  box._h=h;box.innerHTML=h;
+  $$('details>summary',box).forEach(x=>{if(open.includes(x.textContent))x.parentElement.open=true});
+  if($('#qs-tune'))$('#qs-tune').checked=on;
+}
+async function qsPollJob(){
+  if(QS_TIMER)return;
+  try{QSJ=await api('/api/quickstart/job')}catch(e){return}
+  if(QSJ.state!=='running'||QS_TIMER){qsDraw();return}
+  QS_TIMER=setInterval(()=>{if(document.hidden)return;poll('quickstart',async()=>{
+    QSJ=await api('/api/quickstart/job');
+    if(tab==='home')qsDraw();
+    drawJobs();
+    if(QSJ.state==='running')return;
+    clearInterval(QS_TIMER);QS_TIMER=null;QS_NEW=false;
+    const ok=QSJ.state==='done';
+    toast(ok?QSJ.result.name+' is ready':QSJ.error,ok?'ok':QSJ.state==='failed'?'err':'info',10000,
+      {actions:[ok?{label:'Start chatting',run:()=>setTab('chat')}:{label:'Open Home',run:()=>setTab('home')}]});
+    await Promise.all([loadModels(),pollStatus(true),loadSetup()]);loadHome();
+  })},1500);
+}
+async function qsStart(pick,use,tune){
+  if(ACTIVE&&!await confirmDlg('Replace the running model','<b>'+esc(ACTIVE.alias||'The running model')+'</b> keeps running until the new one is ready to start. Then it is stopped.','Continue',false))return;
+  QSJ=await post('/api/quickstart/start',{use,pick,tune,confirm:true});
+  QS_NEW=false;qsDraw();qsPollJob();
+}
+$('#qs-recheck').addEventListener('click',async e=>{const b=e.currentTarget;b.disabled=true;await loadHome();b.disabled=false});
+$('#qs-checks').addEventListener('click',async e=>{const b=e.target.closest('[data-chk]');if(!b)return;
+  try{await runAgentAction(CHK.findings[+b.dataset.chk].action)}catch(err){toast(err.message,'err')}});
+$('#qs-body').addEventListener('change',e=>{
+  if(e.target.id==='qs-use'){QS_USE=e.target.value;QS_PICK='';try{localStorage.setItem('ic.use',QS_USE)}catch(_){}e.target.blur();loadHome()}
+  if(e.target.id==='qs-model'){QS_PICK=e.target.value;e.target.blur();qsDraw()}
+});
+$('#qs-body').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-qs]');if(!b)return;
+  const a=b.dataset.qs;
+  if(a==='chat')return setTab('chat');
+  if(a==='apps')return setTab('requests');
+  if(a==='search')return setTab('hf');
+  if(a==='ask'){toggleAgentDrawer(true);return sendAgentChat('Diagnose last crash')}
+  if(a==='new'){QS_NEW=true;return qsDraw()}
+  if(a==='back'){QS_NEW=false;return qsDraw()}
+  b.disabled=true;
+  try{
+    if(a==='go')await qsStart(qsPick().id,QS.use,$('#qs-tune').checked);
+    else if(a==='retry')await qsStart(QSJ.pick.id,QSJ.use,QSJ.tune);
+    else if(a==='undo')await runAgentAction({type:'restore_checkpoint',checkpoint_id:QSJ.report.undo_checkpoint,engine:'llama'});
+    else if(a==='cancel'){await post('/api/quickstart/cancel');QSJ.cancel=true;qsDraw()}
+    else if(a==='tune')await startTune({engine:CHK.env.active.engine,goal:'balanced',model:CHK.env.active.engine==='llama'?CHK.env.active.model:''});
+  }catch(err){toast(err.message,'err')}
+  if(b.isConnected&&a!=='cancel')b.disabled=false;
+});
+
+/* ============================== help: one sentence for every setting ============================== */
+const HELP={
+  // launch dialog
+  'ld-preset':'Automatic puts as much as possible on the graphics card. The others force a placement.',
+  'ld-ctx':'How much text the model can keep in mind at once. 1,000 tokens is about 750 words. Longer needs more memory.',
+  'ld-ngl':'How many layers of the model go on the graphics card. 99 means all of them, which is fastest. Lower it only if the model does not fit.',
+  'ld-threads':'How much of your processor to use. 0 picks for you. It only matters when part of the model runs on the processor.',
+  'ld-fa':'A faster way of doing the same math that also saves memory. Leave it on automatic.',
+  'ld-ctk':'Stores the conversation in less memory. q8_0 halves it with no visible loss. q4_0 quarters it and can lose detail in very long chats. K and V are its two halves.',
+  'ld-parallel':'How many requests it answers at the same time. They share the conversation length. 1 is right for one person.',
+  'ld-batch':'How much of your prompt is read in one go: at most the first number, in steps of the second. Bigger reads long prompts faster but needs memory.',
+  'ld-ncmoe':'For Mixture of Experts models: rarely used parts of this many layers stay in normal memory so the rest fits on the card. 0 keeps everything on the card.',
+  'ld-draft':'A tiny model that guesses the next words so the big one only checks them. Files next to the model are found automatically. Blank is off.',
+  'ld-draftmax':'How many words the helper guesses ahead. Too many wastes time on wrong guesses.',
+  'ld-ot':'Puts parts of the model somewhere by name, e.g. .ffn_.*_exps.=CPU. Only if you followed a guide.',
+  'ld-tsplit':'With several graphics cards: how much each one gets, e.g. 3,1. Blank decides automatically.',
+  'ld-tbatch':'Processor threads used while reading the prompt. 0 uses the same number as above.',
+  'ld-keep':'When a chat gets too long, the oldest text is dropped. This many tokens from the start are always kept.',
+  'ld-jinja':'Uses the chat format stored in the model. Turn it off only for old models that answer strangely.',
+  'ld-mlock':'Keep locked: the system can never move the model to disk, but it can run out of memory. Load fully: slower start, can help on slow disks. Leave both off if you are not sure.',
+  'ld-extra':'Anything else you want to pass to llama-server, exactly as on the command line.',
+  'lk-spec_type':'How the word-guessing helper works. Automatic matches the file it finds.',
+  'lk-device_draft':'Which device runs the helper. Blank uses the same as the model.',
+  'lk-gpu_layers_draft':'How much of the helper goes on the graphics card. 0 keeps it in normal memory.',
+  'lk-n_cpu_moe_draft':'The same as for the main model, but for the helper.',
+  'lk-ctk_draft':'Conversation compression for the helper.',
+  'lk-reasoning':'Whether the model may think before it answers. Better answers, slower start.',
+  'lk-reasoning_format':'Whether apps get the thinking separately from the answer. The default works with most apps.',
+  'lk-reasoning_effort':'More effort gives better answers to hard questions but takes longer. Not every model supports it.',
+  'lk-reasoning_budget':'The most tokens it may spend on thinking. 0 is none, -1 is no limit.',
+  'lk-reasoning_budget_message':'Added when the thinking limit is reached, to make it start answering.',
+  'lk-chat_template':'Forces one of llama.cpp\'s own chat formats. Only if the model\'s own format is broken.',
+  'lk-chat_template_file':'Path to a chat format file (.jinja) you downloaded.',
+  'lk-tools':'Tools the server itself offers to the model, as a comma-separated list, or all. Some can read files or run commands, so leave it off unless you need them.',
+  'lk-cache_reuse':'Reuses text it has already read, in pieces of at least this many tokens. Helps coding tools. 0 is off.',
+  'lk-cache_ram':'Normal memory for remembering earlier chats so they continue faster. -1 is no limit.',
+  'lk-ctx_checkpoints':'How many points in a chat it can jump back to without reading everything again.',
+  'lk-kv_unified':'Lets simultaneous requests share one pool of conversation memory instead of a fixed part each.',
+  'lk-slot_save_path':'Where saved conversation states go. "off" disables saving.',
+  'lk-sleep_idle_seconds':'Frees memory after this long without a request and wakes up on the next one.',
+  'lk-fit_target':'Used when llama.cpp places the model itself: how much memory it leaves free on each card.',
+  'lk-fit_ctx':'Used when llama.cpp places the model itself: it never goes below this conversation length.',
+  'lk-swa_full':'Three switches for special cases. The first uses more memory, the second saves graphics memory but is slower, the last hides llama.cpp\'s own web page.',
+  // strata
+  'st-preset':'A saved set of options. Picking one fills in the rest.',
+  'st-family':'Which kind of model to run. Automatic lets Strata decide.',
+  'st-model':'Which compressed version to use, e.g. q2_0. Blank lets Strata pick one.',
+  'st-modelpath':'Folder or .gguf file you already have, so nothing is downloaded.',
+  'st-context':'How much text it can keep in mind at once. Longer needs more memory.',
+  'st-kv':'Stores the conversation in less memory. int8 is a good balance, q4_0 is the smallest, fp16 is uncompressed.',
+  'st-parallel':'How many requests it answers at the same time. "fit to card" lets Strata decide.',
+  'st-vision':'Whether it can look at images, and whether that part runs on the graphics card or the processor.',
+  'st-mtp':'Some models can guess their own next words to go faster. Automatic uses it when available.',
+  'st-drafting':'Which method guesses the next words. Automatic picks one for the model.',
+  'st-tune':'Strata can test settings itself before it starts. Quick takes less time, thorough tries more.',
+  'st-access':'local: only this computer. lan: your network. cloudflare and tailscale: reachable from outside through that service.',
+  'st-port':'The network port it answers on. Blank uses 8080 or the next free one.',
+  'st-gpu':'Which cards to use, counted from 0, e.g. 0,1. Blank uses all of them.',
+  'st-savepreset':'Give these options a name to use them again.',
+  'st-set':'key=value pairs passed straight to the engine. Only if you followed a guide.',
+  'st-restart':'Restart replaces a running Strata. Tune again repeats its own tests. A new key locks out apps that use the old one. Without a key, anyone who can reach the port can use it.',
+  // avalon
+  'av-ctx':'How much text it can keep in mind at once. Longer needs more memory.',
+  'av-batch':'How much of your prompt is read in one go, and in steps of how much. Bigger is faster for long prompts but needs memory.',
+  'av-ctk':'Stores the conversation in less memory. q8_0 halves it with no visible loss, q4_0 quarters it.',
+  'av-draft':'How many words it guesses ahead, and in steps of how much. 0 turns guessing off.',
+  'av-np':'How many requests it answers at the same time.',
+  'av-device':'Which AMD card runs it. The first card is right for most computers. Integrated graphics can lack features Avalon needs.',
+  'av-ngl':'Leave empty: Avalon measures your card and places what fits. A fixed number only works if that much really fits.',
+  'av-cmoe':'Keeps the rarely used parts of this many layers in normal memory. 999 keeps all of them there, which helps when the model is far bigger than your card. Empty lets Avalon decide.',
+  'av-fa':'A faster way of doing the same math that also saves memory. Leave it on.',
+  'av-threads':'For the parts that stay on the processor. The number of real cores (not threads) is usually best.',
+  'av-mlock':'Stops the system from moving the model to disk. Leave it off unless you have much more memory than the model needs.',
+  // router
+  'rt-max':'How many models may stay loaded. When another is needed, the one unused the longest is unloaded. 0 is no limit.',
+  'rt-margin':'Graphics memory, in MB, that is never filled with models. auto estimates it, 0 turns this off.',
+  'rt-stopto':'How long a model gets to finish before it is stopped.',
+  'rt-autoload':'On: the first request for a model loads it. Off: you load models here by hand.',
+  // compare
+  'ab-a':'The first setup to test: a saved one, a last-good one, a checkpoint or what runs now.',
+  'ab-b':'The second setup to test.',
+  'ab-runs':'More tests give a more reliable result but take longer.',
+  'ab-prefill':'Also measures how fast a prompt this long is read. 0 skips it.',
+  // notifications
+  'nt-tg-on':'Messages through a Telegram bot. You need the bot\'s token and your chat id.',
+  'nt-ntfy-on':'Phone notifications through ntfy.sh or your own ntfy server. Pick a topic name nobody can guess.',
+  'nt-wh-on':'Sends each event as JSON to a web address of yours.',
+  'nt-events':'Which things you want to hear about.',
+  // optimizer
+  'ag-model':'The model to tune. By default the one that is running, or else your pinned one.',
+  'ag-goal':'Settings are always a trade-off. This decides what wins.',
+  'ag-effort':'Each test restarts the model once. More tests take longer but can find better settings.',
+  'ag-engine':'The program that runs the model. If you are not sure, it is llama.cpp.',
+  'ag-minctx':'Never go below this conversation length.',
+  'ag-headroom':'Leave this much graphics memory free for games or other apps.',
+  'ag-trials':'The exact number behind "How thorough?".',
+  'ag-prompt':'Describe what you want. Numbers such as "64k" or "leave 4 GB free" are understood.',
+  'ag-route-task':'What you want to do. The agent weighs size, speed and abilities of your models.',
+  'ag-spec-model':'The model to test with helpers.',
+  'ag-prov-select':'Where the AI model that answers questions runs.',
+  'ag-prov-key':'The secret key from your provider\'s website. It is stored on this computer and sent only to that provider.',
+  'ag-prov-model':'Which model of the provider to use.',
+  'ag-prov-url':'Filled in for known providers. Change it only for your own server.',
+  'ag-prov-headers':'Extra HTTP headers some providers want.',
+  'tg-warn':'First step: fans to maximum and less power.',
+  'tg-throttle':'Second step: restart with lighter settings.',
+  'tg-kill':'Last step: stop every model.',
+  'tg-cool':'Once it is cooler than this, fans and power go back to automatic.',
+  'tg-pwrpct':'Less power means less heat and slightly slower replies.',
+  'tg-vrampct':'Warns when another app fills up the graphics card.',
+  // settings
+  'set-dirs':'One folder per line. Subfolders are searched too. Downloads go to the first one.',
+  'set-bin':'Filled in by Engine setup. Change it only to use your own build.',
+  'set-ctx':'Used for models that have no settings of their own.',
+  'set-port':'Models started here use this port or one of the nine after it.',
+  'set-modelhost':'On: phones and other computers on your network can use the models. Off: only this computer. llama.cpp models started here have no password, so keep it off on shared networks.',
+  'set-idle':'Frees the memory when nothing was asked for this long. 0 keeps the model loaded.',
+  'set-reserve':'Never planned for models, so your desktop and other apps stay smooth.',
+  'set-hftok':'Only for models that ask you to accept terms on huggingface.co. Create one there under Access Tokens.',
+  'set-stratabin':'Blank finds it by itself.',
+  'set-strataalias':'The name coding tools show. Blank uses the name of the model you started last.',
+  'set-stratakey':'Strata makes its own key, and the panel and a protected proxy find it by themselves. Fill this in only if you manage the key yourself.',
+  // proxy
+  'rq-enabled':'Off means the addresses above do not answer.',
+  'rq-port':'The number at the end of the address. Change it if another program uses 8800.',
+  'rq-bind':'Empty: only apps on this computer. 0.0.0.0: also other devices on your network. Set a password then.',
+  'rq-qto':'How long a request waits while a model is loading before it fails.',
+  'rq-key':'Apps must send this as their API key. Leave it empty if only this computer can connect.',
+  'rq-capture':'Keeps what was sent and answered so you can look at it below. In memory only, never saved.',
+  // remote
+  'rm-name':'Any name you like.',
+  'rm-url':'Where llama-server answers on the other computer, including the port.',
+  'rm-key':'Only if the other server was started with a key.',
+  'rm-prio':'If several computers could answer and nothing runs here, the highest number is used.',
+  'rm-enabled':'Off keeps it in the list but ignores it.',
+  'rm-sshhost':'Lets the panel start and stop the service over there. Needs SSH with a key.',
+  'rm-sshuser':'Your user name on the other computer.',
+  'rm-sshunit':'The systemd user service that runs llama-server there.',
+  'rm-rpc':'Experimental: lends the other computer\'s memory to a model here. Usually slower than running locally.',
+};
+function addHelp(){
+  $$('.field').forEach(f=>{
+    const c=f.querySelector('input[id],select[id],textarea[id],div[id]'),t=c&&HELP[c.id],l=f.querySelector(':scope > label');
+    if(!t||!l||f.querySelector('.q'))return;
+    const q=document.createElement('button'),p=document.createElement('p'),id='help-'+c.id;
+    q.type='button';q.className='q';q.textContent='?';q.setAttribute('aria-label','What is this?');q.setAttribute('aria-expanded','false');q.setAttribute('aria-controls',id);
+    p.className='hint helptxt';p.id=id;p.hidden=true;p.textContent=t;
+    q.addEventListener('click',e=>{e.preventDefault();p.hidden=!p.hidden;q.setAttribute('aria-expanded',String(!p.hidden))});
+    if(l.classList.contains('switch')){const w=document.createElement('div');w.className='swrow';l.replaceWith(w);w.append(l,q)}
+    else l.appendChild(q);
+    f.appendChild(p);
+  });
+}
 
 /* ============================== global jobs chip ============================== */
 function drawJobs(){
@@ -3658,6 +3999,7 @@ function drawJobs(){
   const jobs=[];
   const ts=TUNE_ST&&TUNE_ST.running&&TUNE_ST.session;
   if(ts)jobs.push({t:'agent',txt:'tuning '+(ts.completed_trials||0)+'/'+(ts.max_trials||'?')});
+  if(QSJ&&QSJ.state==='running')jobs.push({t:'home',txt:'setting up'});
   if(EVAL_PROG&&EVAL_PROG.running)jobs.push({t:'server',txt:'eval '+(EVAL_PROG.task||'running')});
   const J=SETUP&&SETUP.job;
   if(J&&J.state==='running')jobs.push({t:'settings',txt:(J.name||'setup')+' running'});
@@ -3690,6 +4032,7 @@ function tick(){
   if(tab==='avalon')poll('avalon',()=>loadAvalon());
   if(tab==='agent')poll('agent',loadAgentStatus);
   if(tab==='maya')poll('maya',loadMaya);
+  if(tab==='home'&&TICKS%4===0&&!(QSJ&&QSJ.state==='running'))poll('home',loadCheckup);
   if(TICKS%2===0)poll('jobs',pollJobs);
   if(TICKS%(engLoading()?2:4)===0)poll('engines',()=>pollEngines());
 }
@@ -3717,9 +4060,11 @@ document.addEventListener('keydown',e=>{
   }
   if(e.metaKey||e.ctrlKey||e.altKey)return;
   if($$('dialog[open]').length)return;
+  const menu=e.key==='Escape'&&e.target.closest?.('details.menu[open]');
+  if(menu){menu.open=false;menu.querySelector('summary').focus();return;}
   if(e.key==='Escape'&&$('#agentdrawer')?.classList.contains('open')){
-    const menu=$('#ag-menu-panel');
-    if(menu&&!menu.hidden&&$('#agentdrawer').contains(document.activeElement)){toggleAgentMenu(false);$('#ag-menu-toggle')?.focus();return;}
+    const acts=$('#ag-menu-panel');
+    if(acts&&!acts.hidden&&$('#agentdrawer').contains(document.activeElement)){toggleAgentMenu(false);$('#ag-menu-toggle')?.focus();return;}
     toggleAgentDrawer(false);$('#agentdrawerbtn')?.focus();return;
   }
   const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
@@ -3729,6 +4074,7 @@ document.addEventListener('keydown',e=>{
     if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
     return;
   }
+  if(!typing&&(e.key==='h'||e.key==='H')){setTab('home');return;}
   if(!typing&&/^[0-9]$/.test(e.key)){const i=e.key==='0'?TABS.indexOf('settings'):Number(e.key)-1;if(TABS[i]&&tabKey(i)===e.key)setTab(TABS[i]);}
 });
 
@@ -3849,7 +4195,7 @@ async function lkExport(fmt,source,backend){
     if(sel){sel.value=backend;sel.onchange=()=>{localStorage.setItem('ic.lk.backend',sel.value);lkExport(fmt,source,sel.value)}}
   }catch(e){toast('Export failed: '+e.message,'err')}
 }
-$$('#lk-adv [data-lk-export]').forEach(b=>b.addEventListener('click',()=>lkExport(b.dataset.lkExport,'form')));
+$('#lk-exportpick').addEventListener('change',e=>{const f=e.target.value;e.target.value='';if(f)lkExport(f,'form')});
 async function lkPreviewTemplate(){
   try{
     const r=await post('/api/launch-knobs/apply-template',{});
@@ -5182,12 +5528,14 @@ $('#ig-hdel').addEventListener('click',async()=>{
 /* ==== end feature:images ==== */
 
 /* ============================== boot ============================== */
-setTab(localStorage.getItem('ic.tab')||'models');
+setTab(localStorage.getItem('ic.tab')||'home');
 loadModels().then(()=>{pollStatus(true);pollTelemetry();}).catch(e=>toast('Panel load failed: '+e.message,'err'));
 loadChatList();
 (async()=>{const s=localStorage.getItem('ic.cid');
   if(!s||!(await openChat(s,true))){localStorage.removeItem('ic.cid');emptyThread()}})();
 refreshVitals();loadModelHost();loadAvalon();loadAvalonAccess();loadMaya();pollDownloads();loadBenchmarks();loadEval();drawChatTarget();loadStrata();loadStrataPresets();loadSetup();loadAgentStatus();
+addHelp();
+qsPollJob();
 rtInit();
 lgInit();
 loadRemote();loadRemoteRpc();
@@ -5688,7 +6036,7 @@ function wmDrawPop(){
   b.innerHTML=(j&&(run||(Date.now()/1000-(j.finished||0)<600))?wmJobHtml(j):'')
     +(d.modes.length?'<ul class="md-modes">'+d.modes.map(m=>'<li'+(m.id===d.current?' class="cur"':'')+'><span class="md-mname"><b>'+esc(m.name)+'</b>'+(m.id===d.current?' <span class="tag ok">active</span>':'')+'<br><span class="hint">'+esc(wmSummary(m))+'</span></span>'
       +'<button type="button" class="btn xs'+(m.id===d.current?'':' primary')+'" data-wmapply="'+esc(m.id)+'"'+(run?' disabled':'')+'>'+(m.id===d.current?'Re-apply':'Switch')+'</button></li>').join('')+'</ul>'
-      :'<p class="hint">No modes yet. A mode is a saved set of services to run or stop, like “Image gen: ComfyUI on the 7900 XT, chat model off”.</p>')
+      :'<p class="hint">No modes yet. A mode is a saved set of services to run or stop, like “Image generation: ComfyUI on, chat model off”.</p>')
     +'<div class="vram-ft"><button type="button" class="btn sm" data-wmedit>'+(d.modes.length?'Edit modes…':'Create a mode…')+'</button></div>';
 }
 const wmGpuShort=n=>(n||'').replace(/^(AMD )?Radeon (RX )?/,'').replace(/ \(integrated\)/,' (iGPU)');
@@ -5894,7 +6242,7 @@ async function thLoad(){
   p.title='GPU '+(temp!=null?Math.round(temp)+'°C':'temperature unknown')+(g&&g.temp_mem!=null?' · memory '+Math.round(g.temp_mem)+'°C':'')
     +(st?' · thermal guard: '+(TH_TXT[st]||st):' · thermal guard off')+' (click for the guard settings)';
 }
-$('#hdrtherm').addEventListener('click',()=>{setTab('agent');setTimeout(()=>{const h=[...$$('#t-agent h2')].find(x=>/Thermal/.test(x.textContent));if(h)h.scrollIntoView({block:'start',behavior:'smooth'})},120)});
+$('#hdrtherm').addEventListener('click',()=>openSection('agent','ag-thermal'));
 setInterval(()=>{if(!document.hidden)poll('therm',async()=>{if(!VIT||Date.now()-VT>8000){try{VIT=await api('/api/vitals');VT=Date.now()}catch(_){}}await thLoad()})},10000);
 setTimeout(()=>poll('therm',async()=>{if(!VIT){try{VIT=await api('/api/vitals');VT=Date.now()}catch(_){}}await thLoad()}),1500);
 
@@ -5914,7 +6262,7 @@ function rqAgentCards(s){
   box._cmds=cards.map(c=>c[2]);
 }
 $('#rq-agents').addEventListener('click',e=>{const b=e.target.closest('[data-rqcopy]');if(b)copy($('#rq-agents')._cmds[+b.dataset.rqcopy],'Command')});
-$('#rq-syncagents').addEventListener('click',()=>{setTab('agent');setTimeout(()=>{const h=[...$$('#t-agent h2')].find(x=>/Coding-Agent Sync/.test(x.textContent));if(h)h.scrollIntoView({block:'start',behavior:'smooth'})},120)});
+$('#rq-syncagents').addEventListener('click',()=>openAgentsDlg(null,false));
 
 // ---------------------------------------------------------------- ops tokens for the `ic` CLI
 async function tkLoad(){

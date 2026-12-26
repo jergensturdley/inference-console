@@ -60,6 +60,7 @@ def parse_gguf_prefix(buf: bytes) -> dict:
     for a ranged read: tokenizer arrays come after the architecture keys) returns what
     was parsed so far instead of raising."""
     out: dict = {}
+    per_layer: dict = {}
     if len(buf) < 24 or buf[:4] != b"GGUF":
         return out
     version = struct.unpack_from("<I", buf, 4)[0]
@@ -89,7 +90,7 @@ def parse_gguf_prefix(buf: bytes) -> dict:
             if et == 8:
                 return [rstr() for _ in range(n)]
             fmt, sz = _FMT[et]
-            if n > 64:            # long numeric arrays (token types): skip the payload
+            if n > 512:           # long numeric arrays (token types): skip the payload
                 take(sz * n)
                 return []
             return [struct.unpack(fmt, take(sz))[0] for _ in range(n)]
@@ -108,12 +109,16 @@ def parse_gguf_prefix(buf: bytes) -> dict:
                 if isinstance(val, list):
                     if val and not isinstance(val[0], str):
                         out[key] = val[0]
+                        if key.endswith((".attention.head_count_kv", ".attention.sliding_window_pattern")):
+                            per_layer[key] = val
                 else:
                     out[key] = val
             elif key.startswith("tokenizer."):
                 break             # architecture keys are done; nothing more we need
     except (EOFError, struct.error, KeyError):
         pass
+    if per_layer:
+        out["per_layer"] = per_layer
     return out
 
 
@@ -130,6 +135,12 @@ def meta_from_header(md: dict) -> dict:
            "n_kv": n_kv, "k_len": k_len, "v_len": v_len,
            "experts": md.get(f"{arch}.expert_count", 0) or 0,
            "ctx_len": md.get(f"{arch}.context_length", 0) or 0}
+    fai = md.get(f"{arch}.full_attention_interval", 0) or 0
+    if fai > 1:
+        out["attn_layers"] = out["blocks"] // fai
+    layout = getattr(P, "kv_layout", None)
+    if layout:
+        out["kv_layout"] = layout({**md, **(md.get("per_layer") or {})})
     return {k: v for k, v in out.items() if v}
 
 

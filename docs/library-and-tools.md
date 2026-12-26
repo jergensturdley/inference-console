@@ -16,7 +16,7 @@
 
 ## Day to day
 
-- **Workbench UI**: a seven-entry rail (Chat, Images, Engines, Models, Proxy,
+- **Workbench UI**: Home (**H**) and a seven-entry rail (Chat, Images, Engines, Models, Proxy,
   Optimizer, Vitals, plus Settings); engine pages and Downloads sit in a
   sub-tab strip under their entry. The top bar holds the active server, GPU
   temperature and thermal guard, the work mode (**M**) and VRAM (**V**) pills,

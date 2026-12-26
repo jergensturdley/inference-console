@@ -1,16 +1,19 @@
 """Optimizer agent: AGENT_STORE, OPT_AGENT, THERMAL_GUARD and the /api/agent routes.
 
 Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
+import time
+
 from fastapi import HTTPException
 from pydantic import BaseModel
 
+import agent_plain
 from agent_memory import AgentStore
 from optimizer_agent import AGENT_ACTION_TEMPLATES, HostContext, OptimizerAgent, PROVIDER_PRESETS
 from thermal_guard import GPUHardwareController, ThermalGuard, proc_vram_mb
 
 from ..routing import RouteTable
 from ..config import _read_json, _save_config_secure, _write_json, APP_DIR, BIN, CFG
-from ..library import bin_caps, estimate_vram, find_draft, LAUNCH_PROFILES_PATH, scan_models
+from ..library import BENCHMARKS_PATH, bin_caps, estimate_vram, find_draft, LAUNCH_PROFILES_PATH, scan_models
 from ..engines.llama import MGR
 from ..engines.avalon import _avalon_target, AVALON_BIN, AVALON_PROFILES, SMGR
 from ..engines.maya import MAYA
@@ -18,6 +21,7 @@ from ..hardware import vitals
 from ..engines.strata import (_strata_run, strata_bin, strata_build_args, STRATA_LOG, strata_status,
                               StrataLaunchBody)
 from ..engines.targets import _chat_target
+from ..routes.system import llama_update_known
 from ..routes.hf import api_downloads, api_hf_files, api_hf_pull, api_hf_search, PullBody
 from ..routes.bench import api_benchmark_run, BenchRunBody
 from ..routes.coding_agents import AGENTS, AgentSyncBody, api_agents_sync
@@ -26,6 +30,17 @@ from ..routes.strata import api_strata_doctor, api_strata_stop
 router = RouteTable()
 
 # ---------------------------------------------------------------- optimization agent api
+
+_srv_seen = {"ts": 0.0, "running": False}
+
+def _agent_estimate(meta: dict, **kw) -> dict:
+    """estimate_vram for the advisor, which asks dozens of times per plan: whether our own server
+    is running is probed once (over HTTP) instead of once per question."""
+    if kw.get("srv_running") is None:
+        if time.time() - _srv_seen["ts"] > 2.0:
+            _srv_seen.update(running=bool(MGR.status().get("running") or SMGR.status().get("running")), ts=time.time())
+        kw["srv_running"] = _srv_seen["running"]
+    return estimate_vram(meta, **kw)
 
 AGENT_STORE = AgentStore(APP_DIR / "agent")
 OPT_AGENT = OptimizerAgent(
@@ -37,7 +52,7 @@ OPT_AGENT = OptimizerAgent(
         launch_profiles_path=LAUNCH_PROFILES_PATH,
         vitals=vitals,
         scan_models=scan_models,
-        estimate_vram=estimate_vram,
+        estimate_vram=_agent_estimate,
         bin_caps=bin_caps,
         find_draft=find_draft,
         save_config=_save_config_secure,
@@ -65,6 +80,9 @@ OPT_AGENT = OptimizerAgent(
         thermal_eval_fn=lambda: THERMAL_GUARD.evaluate_once(),
         strata_doctor_fn=api_strata_doctor,
         maya_mgr=MAYA,
+        benchmarks_fn=lambda: _read_json(BENCHMARKS_PATH, []),
+        setup_plan_fn=lambda use: __import__("quickstart").plan(use),
+        engine_update_fn=llama_update_known,
     ),
     store=AGENT_STORE,
 )
@@ -179,6 +197,12 @@ def api_agent_status():
         "presets_count": len(AGENT_STORE.list_presets()),
         "memory": AGENT_STORE.memory_summary(limit=10),
     }
+
+@router.get("/api/agent/checkup")
+def api_agent_checkup():
+    """This computer, what is running and what could be better, in plain words."""
+    env = OPT_AGENT.environment()
+    return {"env": env, "machine": agent_plain.machine_sentence(env["machine"]), "findings": agent_plain.checkup(env)}
 
 @router.post("/api/agent/advise")
 def api_agent_advise(b: AgentAdviseBody):

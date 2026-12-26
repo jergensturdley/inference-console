@@ -1,13 +1,24 @@
 # Optimization agent and launch tuning
 
-A hybrid agent (`optimizer_agent.py`) that tunes any of the four engines:
+A hybrid agent (`optimizer_agent.py`) that tunes any of the four engines. What it
+says goes through `agent_plain.py`, so results come as a verdict, what each setting
+means and what to do next, with flags and numbers under **Technical details**.
 
-- **Dry-run advisor**: instant config recommendations from baked-in MoE
+- **Checkup** (`GET /api/agent/checkup`, Home, or "check my setup" in the chat): one
+  snapshot of the hardware, engine, running model, last crash, disk and network
+  exposure, turned into findings with a button each. The chat's LLM gets the same
+  facts.
+- **Beginner questions** ("what should I run on this computer?", "why is it slow?",
+  "what is context?") are answered from that snapshot, with or without an LLM.
+- **Auto-tune report**: every run ends in the same report, whatever happened: what
+  you get, what changed and why, what was tested, what to do next, and Undo. Your
+  current settings are tested first, and stay unless something beats them by 3%.
+- **Just recommend settings**: instant config recommendations from baked-in MoE
   mechanics (attention/router/KV on GPU vs routed experts in RAM, never
   dismisses a model just because its file size exceeds VRAM), documentation
   grounding (`--help`, `strata doctor`, bundled guides), and detected
   hardware. Zero restarts.
-- **Active auto-tune**: bounded launch, benchmark, iterate loop that searches
+- **Auto-tune for me**: bounded launch, benchmark, iterate loop that searches
   for the best config per goal: `fastest`, `low_latency`, `max_context`,
   `balanced`, `low_vram`, `multi_user`.
 - **Checkpoints and rollback**: every optimization snapshots the prior config;
@@ -34,7 +45,10 @@ A hybrid agent (`optimizer_agent.py`) that tunes any of the four engines:
   only the panel's own engines as reclaimable, so a GPU shared with another
   process is not overcommitted. The agent and the Models fit badges use the
   same number. MoE models are sized from the GGUF tensor table
-  (`gguf_tensors.py`), with a `--no-kv-offload` rung when KV does not fit.
+  (`gguf_tensors.py`), with a `--no-kv-offload` rung when KV does not fit. Models with
+  sliding-window attention (Gemma, gpt-oss) are charged the window, not the full
+  context, on the layers that use it. Apple, Intel and integrated GPUs are sized from
+  `llama-server --list-devices`.
 - **Commentary gate**: when the LLM layer falls back to the local engine,
   models below `agent_llm_local_min_params_b` (7) or
   `agent_llm_local_min_file_gb` (4) give no launch commentary, since small
@@ -56,8 +70,9 @@ CLI preview:
   MTP/draft GGUFs sitting beside the model are auto-detected (MTP heads use
   `draft-mtp` with 3 draft tokens, counted in the VRAM budget)
 - `-ot` tensor overrides, `--tensor-split`, `--threads-batch`, `--keep`, `--jinja`
-- One-click optimizer with `balanced` / `speed` / `max_ctx` / `low_vram` targets
-  (`speed` enables speculation when a draft file exists)
+- **What matters most?** fills in the form with the agent's recommendation for any of its
+  goals. A model with no saved settings starts from the balanced one, also when you press
+  **Load** in the library.
 
 An **Advanced** group adds the rest of the server knobs: reasoning budget,
 chat template and template file (with a preview), server tools, cache reuse,

@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 import httpx
 
+import agent_plain as plain
 from agent_memory import AgentStore
 
 GOALS = ("fastest", "low_latency", "max_context", "balanced", "low_vram", "multi_user")
@@ -565,6 +566,9 @@ class HostContext:
     thermal_eval_fn: Callable[[], dict[str, Any]] | None = None
     strata_doctor_fn: Callable[[], dict[str, Any]] | None = None
     maya_mgr: Any = None
+    benchmarks_fn: Callable[[], list[dict[str, Any]]] | None = None
+    setup_plan_fn: Callable[[str], dict[str, Any]] | None = None     # quickstart.plan
+    engine_update_fn: Callable[[], bool] | None = None
 
 
 # ----------------------------------------------------------------------------
@@ -572,12 +576,42 @@ class HostContext:
 # ----------------------------------------------------------------------------
 
 AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
+    # ---- Start here ----
+    {
+        "id": "checkup",
+        "category": "Start here",
+        "label": "Check my setup",
+        "description": "Looks at your computer, engine and model, and says in plain words what is fine and what to fix.",
+        "instant": True,
+        "fields": [],
+        "prompt_template": "Check my setup",
+    },
+    {
+        "id": "recommend_setup",
+        "category": "Start here",
+        "label": "What should I run?",
+        "description": "Picks the best model and settings for this computer and what you want to do.",
+        "instant": False,
+        "fields": [
+            {"name": "use", "label": "What is it for?", "type": "select", "default": "chat", "options": ["chat", "coding", "docs", "vision", "speed"]},
+        ],
+        "prompt_template": "What should I run for {use}?",
+    },
+    {
+        "id": "last_tune_report",
+        "category": "Start here",
+        "label": "Explain the last auto-tune",
+        "description": "Shows what was tested, what changed and how much it helped.",
+        "instant": True,
+        "fields": [],
+        "prompt_template": "Explain the last auto-tune",
+    },
     # ---- Quant & Download ----
     {
         "id": "hf_quant_empty_gpu",
-        "category": "Quant & Download",
-        "label": "Calculate & Pull Best Quant (Empty GPU)",
-        "description": "Search Hugging Face GGUFs and rank the best quant assuming full GPU VRAM is unoccupied.",
+        "category": "Models & downloads",
+        "label": "Find a model to download",
+        "description": "Searches Hugging Face and ranks the versions that fit this computer when nothing else is running.",
         "instant": False,
         "fields": [
             {"name": "query", "label": "Model name or HF repo", "type": "text", "required": True, "placeholder": "e.g. Qwen3-32B, DeepSeek-R1, unsloth/Qwen3-30B-A3B-GGUF"},
@@ -589,9 +623,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "hf_quant_free_vram",
-        "category": "Quant & Download",
-        "label": "Calculate Quant (Free VRAM Only)",
-        "description": "Find the best quant that fits in currently free VRAM alongside running workloads.",
+        "category": "Models & downloads",
+        "label": "Find a model that fits next to what is running",
+        "description": "Same search, but only counts the graphics memory that is free right now.",
         "instant": False,
         "fields": [
             {"name": "query", "label": "Model name or HF repo", "type": "text", "required": True, "placeholder": "e.g. Llama-3.1-8B, Qwen2.5-Coder-14B"},
@@ -603,9 +637,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "downloads_status",
-        "category": "Quant & Download",
-        "label": "Check Active Downloads",
-        "description": "Show Hugging Face download queue, progress, and recent transfers.",
+        "category": "Models & downloads",
+        "label": "Show downloads",
+        "description": "Progress of model downloads.",
         "instant": True,
         "fields": [],
         "prompt_template": "Show active Hugging Face downloads",
@@ -613,9 +647,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     # ---- Optimize & Tune ----
     {
         "id": "optimize_engine",
-        "category": "Optimize & Tune",
-        "label": "Optimize Engine Config",
-        "description": "Compute a hardware-tuned config (dry-run) for llama.cpp, Avalon, Strata, or Maya.",
+        "category": "Speed & settings",
+        "label": "Recommend settings",
+        "description": "Works out good settings for this computer without starting anything.",
         "instant": False,
         "fields": [
             {"name": "engine", "label": "Engine", "type": "select", "default": "llama", "options": ["llama", "avalon", "strata", "maya"]},
@@ -627,9 +661,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "start_autotune",
-        "category": "Optimize & Tune",
-        "label": "Start Active Auto-Tune",
-        "description": "Create a safety checkpoint and run benchmarked config trials to find the fastest setup.",
+        "category": "Speed & settings",
+        "label": "Auto-tune for me",
+        "description": "Tests several settings for real, keeps the best and explains the result. Your current settings are saved first.",
         "instant": False,
         "fields": [
             {"name": "engine", "label": "Engine", "type": "select", "default": "llama", "options": ["llama", "avalon", "strata", "maya"]},
@@ -641,9 +675,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "stop_autotune",
-        "category": "Optimize & Tune",
-        "label": "Stop / Rollback Auto-Tune",
-        "description": "Stop an active auto-tune session, optionally rolling back to its pre-tune checkpoint.",
+        "category": "Speed & settings",
+        "label": "Stop auto-tune",
+        "description": "Stops a running auto-tune and puts your settings back.",
         "instant": False,
         "fields": [
             {"name": "rollback", "label": "Rollback to pre-tune checkpoint", "type": "checkbox", "default": False},
@@ -652,12 +686,12 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "route_workload",
-        "category": "Optimize & Tune",
-        "label": "Route Workload to Best Engine",
-        "description": "Pick the best installed model & engine for coding, vision, reasoning, chat, or long context.",
+        "category": "Speed & settings",
+        "label": "Pick the best of my models for a task",
+        "description": "Chooses among the models you already have for coding, images, reasoning, chat or long documents.",
         "instant": False,
         "fields": [
-            {"name": "task", "label": "Workload", "type": "select", "default": "coding", "options": ["coding", "chat", "vision", "reasoning", "long_context"]},
+            {"name": "task", "label": "Workload", "type": "select", "default": "coding", "options": ["coding", "fast_chat", "vision", "reasoning", "long_doc"]},
             {"name": "apply", "label": "Apply & launch winner now", "type": "checkbox", "default": False},
             {"name": "sync_agents", "label": "Sync coding agents after launch", "type": "checkbox", "default": False},
         ],
@@ -665,9 +699,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "tune_speculation",
-        "category": "Optimize & Tune",
-        "label": "Benchmark Speculative Decoding",
-        "description": "Compare baseline vs draft/MTP models on llama.cpp and keep the faster setup.",
+        "category": "Speed & settings",
+        "label": "Test word-guessing helpers",
+        "description": "Checks whether a small helper (draft) model makes replies faster, and keeps it only if it does.",
         "instant": False,
         "fields": [
             {"name": "model", "label": "Local model (optional)", "type": "model_select", "default": ""},
@@ -678,18 +712,18 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     # ---- Engines & Benchmarks ----
     {
         "id": "system_status",
-        "category": "Engines & Benchmarks",
-        "label": "Hardware & Engine Status",
-        "description": "Inspect GPU VRAM, system RAM, CPU, and which engines are currently running.",
+        "category": "Running engines",
+        "label": "Show hardware and what is running",
+        "description": "Graphics memory, normal memory, processor, and which engines are on.",
         "instant": True,
         "fields": [],
         "prompt_template": "Show hardware vitals and running engine status",
     },
     {
         "id": "run_benchmark",
-        "category": "Engines & Benchmarks",
-        "label": "Run Speed Benchmark",
-        "description": "Benchmark prompt & generation tok/s on whichever engine is currently serving.",
+        "category": "Running engines",
+        "label": "Measure speed",
+        "description": "Measures how fast the running model reads and writes.",
         "instant": False,
         "fields": [
             {"name": "prompt_key", "label": "Suite", "type": "select", "default": "short", "options": ["short", "standard", "code"]},
@@ -699,9 +733,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "stop_engine",
-        "category": "Engines & Benchmarks",
-        "label": "Stop an Engine",
-        "description": "Stop a specific inference engine to free GPU VRAM.",
+        "category": "Running engines",
+        "label": "Stop one engine",
+        "description": "Stops one engine and frees its graphics memory.",
         "instant": False,
         "fields": [
             {"name": "engine", "label": "Engine to stop", "type": "select", "default": "llama", "options": ["llama", "avalon", "strata", "maya"]},
@@ -710,16 +744,16 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "stop_all_engines",
-        "category": "Engines & Benchmarks",
-        "label": "Stop All Engines (Free GPU)",
-        "description": "Create a safety checkpoint and stop all running engines so the GPU is completely empty.",
+        "category": "Running engines",
+        "label": "Stop everything (free the graphics card)",
+        "description": "Saves your settings, then stops every engine.",
         "instant": True,
         "fields": [],
         "prompt_template": "Stop all running engines and free GPU VRAM",
     },
     {
         "id": "strata_doctor",
-        "category": "Engines & Benchmarks",
+        "category": "Running engines",
         "label": "Strata Doctor Check",
         "description": "Run Strata CLI health diagnostics.",
         "instant": True,
@@ -729,9 +763,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     # ---- Diagnose & Safety ----
     {
         "id": "diagnose_engine",
-        "category": "Diagnose & Safety",
-        "label": "Diagnose Last Failure",
-        "description": "Inspect engine logs for OOM, bad flags, or draft mismatches and propose a fix.",
+        "category": "Problems & undo",
+        "label": "What went wrong?",
+        "description": "Reads the engine log, explains the last failure and suggests a fix.",
         "instant": False,
         "fields": [
             {"name": "engine", "label": "Engine", "type": "select", "default": "llama", "options": ["llama", "avalon", "strata", "maya"]},
@@ -740,9 +774,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "heal_engine",
-        "category": "Diagnose & Safety",
-        "label": "Auto-Heal Engine",
-        "description": "Diagnose the last failure and immediately apply the safe fix + relaunch.",
+        "category": "Problems & undo",
+        "label": "Fix it and restart",
+        "description": "Finds the cause of the last failure, applies the safe fix and starts the model again.",
         "instant": False,
         "fields": [
             {"name": "engine", "label": "Engine", "type": "select", "default": "llama", "options": ["llama", "avalon", "strata", "maya"]},
@@ -751,36 +785,36 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "thermal_status",
-        "category": "Diagnose & Safety",
-        "label": "Thermal Guard Status",
-        "description": "Check GPU temperature, VRAM pressure, and thermal guard actions.",
+        "category": "Problems & undo",
+        "label": "Show temperatures",
+        "description": "Graphics card temperature and what the thermal guard is doing.",
         "instant": True,
         "fields": [],
         "prompt_template": "Check thermal guard status",
     },
     {
         "id": "thermal_downshift",
-        "category": "Diagnose & Safety",
-        "label": "Downshift Active Engine",
-        "description": "Checkpoint and downshift the active engine to a cooler / low-VRAM profile.",
+        "category": "Problems & undo",
+        "label": "Switch to cooler settings",
+        "description": "Restarts the running model with lighter settings so the card cools down.",
         "instant": True,
         "fields": [],
         "prompt_template": "Downshift active engine to low-VRAM/cooler profile",
     },
     {
         "id": "checkpoints_list",
-        "category": "Diagnose & Safety",
-        "label": "Checkpoints & Rollback",
-        "description": "View saved safety checkpoints with one-click restore.",
+        "category": "Problems & undo",
+        "label": "Undo: go back to earlier settings",
+        "description": "Lists saved copies of your settings (checkpoints) with one-click restore.",
         "instant": True,
         "fields": [],
         "prompt_template": "Show checkpoints",
     },
     {
         "id": "checkpoint_create",
-        "category": "Diagnose & Safety",
-        "label": "Create Safety Checkpoint",
-        "description": "Snapshot the current engine configuration before making changes.",
+        "category": "Problems & undo",
+        "label": "Save my current settings",
+        "description": "Makes a checkpoint you can return to later.",
         "instant": False,
         "fields": [
             {"name": "engine", "label": "Engine", "type": "select", "default": "llama", "options": ["llama", "avalon", "strata", "maya"]},
@@ -791,27 +825,27 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     # ---- Library & Coding Agents ----
     {
         "id": "list_models",
-        "category": "Library & Coding Agents",
-        "label": "List Local Models & Fit",
-        "description": "List installed GGUF models with sizes, quants, and MoE/VRAM fit.",
+        "category": "Library & connected tools",
+        "label": "List my models",
+        "description": "The models on this computer with their sizes.",
         "instant": True,
         "fields": [],
         "prompt_template": "List local models and VRAM fit",
     },
     {
         "id": "presets_list",
-        "category": "Library & Coding Agents",
-        "label": "Saved Optimization Presets",
-        "description": "View built-in and saved presets with one-click apply.",
+        "category": "Library & connected tools",
+        "label": "Show saved presets",
+        "description": "Built-in and saved groups of settings with one-click apply.",
         "instant": True,
         "fields": [],
         "prompt_template": "Show saved optimization presets",
     },
     {
         "id": "sync_coding_agents",
-        "category": "Library & Coding Agents",
-        "label": "Register in Coding Agents",
-        "description": "Point omp, opencode, codex, aider, zed, pi, claude-code, hermes, and kimi at the active server.",
+        "category": "Library & connected tools",
+        "label": "Connect my coding tools",
+        "description": "Points Claude Code, Codex, Aider, Zed and others at the running model.",
         "instant": False,
         "fields": [
             {"name": "source", "label": "Engine source", "type": "select", "default": "auto", "options": ["auto", "llama", "avalon", "strata", "maya"]},
@@ -820,9 +854,9 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
     },
     {
         "id": "agent_memory",
-        "category": "Library & Coding Agents",
-        "label": "Agent Experience Memory",
-        "description": "Show top recorded benchmark winners and VRAM calibrations.",
+        "category": "Library & connected tools",
+        "label": "What the agent has learned",
+        "description": "Best results measured on this computer so far.",
         "instant": True,
         "fields": [],
         "prompt_template": "Show agent experience memory",
@@ -909,6 +943,18 @@ class OptimizerAgent:
         m = vit.get("mem") or {}
         c = vit.get("cpu") or {}
         return f"gpu:{g.get('name', 'none')}:{g.get('total_mb', 0)}|ram:{m.get('total_gb', 0)}|cpu:{c.get('cores', 0)}"
+
+    @staticmethod
+    def _device_mb(vit: dict[str, Any]) -> tuple[float, float, str]:
+        """(total, used, name) of the memory models run in. Without a GPU that is system RAM, sized
+        like the fit estimator does, not a made-up 8 GB card."""
+        g, m = vit.get("gpu") or {}, vit.get("mem") or {}
+        if g.get("total_mb"):
+            return float(g["total_mb"]), float(g.get("used_mb") or 0), str(g.get("name") or "GPU")
+        return float(m.get("total_gb") or 16) * 1024 * 0.75, 0.0, "system memory (no GPU found)"
+
+    def _blocks_of(self, cfg: dict[str, Any]) -> int:
+        return int((self._find_model(str(cfg.get("model") or "")) or {}).get("blocks") or 0) if cfg.get("model") else 0
 
     def _find_model(self, model_path_or_name: str = "") -> dict[str, Any] | None:
         models = (self.host.scan_models() or {}).get("models") or []
@@ -1165,6 +1211,7 @@ class OptimizerAgent:
             llm_note = self._llm_refine_advice(rec, user_prompt, vit)
         rec["llm_analysis"] = llm_note
         rec["hardware"] = vit
+        rec["plain"] = plain.advice_summary(rec, self._blocks_of(rec.get("config") or {}))
         return rec
 
     def _parse_prompt_constraints(
@@ -1334,8 +1381,8 @@ class OptimizerAgent:
             moe_info["notes"] = notes[-1:]
 
         # Respect binary capabilities (doc-grounded flag gating!)
-        fa = "on" if caps.get("flash_attn", True) else "auto"
-        if not caps.get("kv_quant", True):
+        fa = "on" if caps.get("flash_attn", caps.get("fa_value", True)) else "auto"
+        if not caps.get("kv_quant", caps.get("ctk", True)):
             ctk, ctv = "f16", "f16"
             notes.append("Binary --help does not advertise -ctk/-ctv; keeping f16 KV cache.")
         elif fa != "on" and ctv != "f16":
@@ -1378,6 +1425,10 @@ class OptimizerAgent:
             "jinja": "on",
             "extra_args": "",
         }
+        if vit.get("cpu_only"):
+            cfg.update(preset="cpu-only", ngl=0, ncmoe=0, threads=max(2, cores // 2 if cores >= 8 else cores))
+            no_kv_offload = False
+            notes.append("llama.cpp finds no graphics card here, so the model runs on the processor.")
         if no_kv_offload:
             # launch_knobs emits --no-kv-offload only when this build's --help lists it.
             cfg["knobs"] = {"no_kv_offload": True}
@@ -2020,7 +2071,12 @@ class OptimizerAgent:
         with self._tune_lock:
             if not self._tune_session:
                 return {"running": False, "session": None}
-            return {"running": self._tune_session.get("state") == "running", "session": copy.deepcopy(self._tune_session)}
+            sess = copy.deepcopy(self._tune_session)
+        running = sess.get("state") == "running"
+        sess["progress"] = plain.tune_progress(sess)
+        if not running:
+            sess["report"] = plain.tune_report(sess, self._blocks_of((sess.get("best") or {}).get("config") or {}))
+        return {"running": running, "session": sess}
 
     def stop_tune(
         self, rollback: bool = False, relaunch: bool = True, join_timeout: float = 30.0,
@@ -2137,7 +2193,8 @@ class OptimizerAgent:
                 user_prompt=user_prompt,
                 use_llm=False,
             )
-            candidates = self._build_candidates(engine, goal, advice, max_trials=max_trials)
+            candidates = self._with_current(
+                engine, advice, self._build_candidates(engine, goal, advice, max_trials=max_trials), max_trials)
             session = {
                 "id": f"tune-{uuid.uuid4().hex[:8]}",
                 "state": "running",
@@ -2176,6 +2233,30 @@ class OptimizerAgent:
         t.start()
         return self.tune_status()
 
+    def _with_current(
+        self, engine: str, advice: dict[str, Any], cands: list[dict[str, Any]], max_trials: int,
+    ) -> list[dict[str, Any]]:
+        """Measure what the user has now as well, so the report can say what tuning gained and a
+        run never replaces good settings with worse ones."""
+        if max_trials < 2 or engine not in ("llama", "avalon"):
+            return cands
+        target = advice.get("config") or {}
+        try:
+            if engine == "llama":
+                saved = (self.host.read_json(self.host.launch_profiles_path, {}) or {}).get(target.get("model")) or {}
+            else:
+                saved = (self.host.cfg.get("avalon_tune") or {}).get(target.get("profile") or "flagship") or {}
+        except Exception:
+            saved = {}
+        cur = {k: v for k, v in saved.items() if k not in ("updated_at", "deduced_from") and v is not None}
+        if not cur or not (cur.get("ctx") or cur.get("ngl")):
+            return cands
+        cur.update({k: target[k] for k in ("model", "profile") if target.get(k)})
+        same = lambda a, b: all(str(a.get(k) or "") == str(b.get(k) or "") for k in
+                                ("preset", "ctx", "ngl", "ctk", "ctv", "batch", "ubatch", "parallel", "ncmoe", "draft", "draft_n", "threads"))
+        cands = [c for c in cands if not same(c["config"], cur)]
+        return [{"label": plain.CURRENT_LABEL, "config": cur}, *cands][:max_trials]
+
     def _build_candidates(
         self, engine: str, goal: str, advice: dict[str, Any], max_trials: int = 5
     ) -> list[dict[str, Any]]:
@@ -2194,6 +2275,12 @@ class OptimizerAgent:
                 if base.get("ncmoe", 0) > 2:
                     c5 = copy.deepcopy(base); c5["ncmoe"] = max(0, int(base["ncmoe"]) - 2)
                     cands.append({"label": "more-moe-on-gpu", "config": c5})
+                blocks = int((self._find_model(base.get("model") or "") or {}).get("blocks") or 0)
+                on_cpu = base.get("ncmoe") or base.get("preset") in ("moe-split", "cpu-only") or (blocks and int(base.get("ngl") or 0) < blocks)
+                if on_cpu and int(base.get("threads") or 0) >= 8:
+                    # memory bandwidth, not cores, usually limits layers left on the processor
+                    c6 = copy.deepcopy(base); c6["threads"] = max(4, int(base["threads"]) // 2)
+                    cands.append({"label": "fewer-threads", "config": c6})
             elif goal == "max_context":
                 for mult_label, factor in (("ctx-1.5x", 1.5), ("ctx-2x", 2.0), ("ctx-q4-kv", 1.0)):
                     c = copy.deepcopy(base)
@@ -2364,6 +2451,9 @@ class OptimizerAgent:
                 label = cand["label"]
                 cfg = cand["config"]
                 self._tune_log(f"Trial {idx + 1}/{len(candidates)} ({label}): launching {engine}…")
+                with self._tune_lock:
+                    if self._tune_session and self._tune_session["id"] == session_id:
+                        self._tune_session["current_label"] = label
 
                 trial_rec: dict[str, Any] = {
                     "index": idx + 1,
@@ -2471,8 +2561,9 @@ class OptimizerAgent:
                             notes=f"Auto-tune trial ({label})",
                         )
 
-                        if best_trial is None or trial_rec["score"] > best_trial["score"]:
-                            best_trial = trial_rec
+                        with self._tune_lock:
+                            done = list((self._tune_session or {}).get("trials") or [])
+                        best_trial = plain.pick_winner([*done, trial_rec])
                 except Exception as e:
                     trial_rec["error"] = str(e)
                     self._tune_log(f"Trial {idx + 1} exception: {e}")
@@ -2870,12 +2961,20 @@ class OptimizerAgent:
             "title": title,
             "cause": cause,
             "matched_line": matched_line,
+            "plain": self._plain_diagnosis(pattern_id, bool(steps)),
             "remediation_steps": steps,
             "fix_config": fix_config if steps else None,
+            "fix_settings": plain.explain_config(fix_config, engine=engine, blocks=self._blocks_of(fix_config)) if steps else [],
             "docs_consulted": doc_ref["guides"],
             "llm_diagnosis": llm_diag,
             "log_tail": tail[-2500:],
         }
+
+    @staticmethod
+    def _plain_diagnosis(pattern_id: str, fixable: bool) -> dict[str, str]:
+        what, todo = plain.ERRORS_PLAIN.get(
+            pattern_id, ("No known problem in the log", "If a model will not start, try it again and then ask me once more"))
+        return {"what": what, "todo": todo + (". I can apply a fix for you" if fixable else "")}
 
     def heal_failure(
         self,
@@ -3345,6 +3444,129 @@ class OptimizerAgent:
                 out.append({"engine": "maya", "running": False, "model": ""})
         return out
 
+    def environment(self) -> dict[str, Any]:
+        """What the agent knows about this computer right now: one snapshot for the checkup, the
+        Home page and the LLM prompt, so all three talk about the same facts."""
+        h = self.host
+        vit = h.vitals(refresh=False) or {}
+        g, mem = vit.get("gpu") or {}, vit.get("mem") or {}
+        disks = vit.get("disk") or {}
+        temp = g.get("temp_edge") if g.get("temp_edge") is not None else g.get("temp")
+        env: dict[str, Any] = {
+            "machine": {
+                "gpu_name": g.get("name") or "", "gpu_total_mb": g.get("total_mb") or 0, "gpu_used_mb": g.get("used_mb") or 0,
+                "gpu_kind": "none" if not g.get("total_mb") else "unified" if g.get("unified") else "card",
+                "ram_total_gb": mem.get("total_gb"), "ram_used_gb": mem.get("used_gb"),
+                "cpu_threads": (vit.get("cpu") or {}).get("cores"), "temp_c": temp,
+                "disk_free_gb": (disks.get("home") or disks.get("root") or {}).get("free_gb"),
+            },
+            "engine": {}, "running": [], "active": None, "models_count": 0, "last_exit": None,
+            "thermal_lockout": self._thermal_lockout, "lan": h.cfg.get("model_server_host") == "0.0.0.0",
+        }
+        caps = h.bin_caps(h.cfg.get("server_binary") or h.default_bin) or {}
+        env["engine"] = {"installed": bool(caps.get("exists")), "version": caps.get("version") or "",
+                         "update": bool(h.engine_update_fn and h.engine_update_fn())}
+        models = (h.scan_models() or {}).get("models") or []
+        env["models_count"] = len(models)
+        env["running"] = [e for e in self._active_engines_summary() if e.get("running")]
+        benches: list[dict[str, Any]] = []
+        if h.benchmarks_fn:
+            try:
+                benches = h.benchmarks_fn() or []
+            except Exception:
+                benches = []
+        st = h.mgr.status() or {}
+        if st.get("running") and st.get("model"):
+            meta = self._find_model(str(st["model"])) or {}
+            prof = (h.read_json(h.launch_profiles_path, {}) or {}).get(st["model"]) or {}
+            blocks = int(meta.get("blocks") or 0)
+            cfg = {**prof, "preset": st.get("preset") or prof.get("preset"), "ctx": st.get("ctx") or prof.get("ctx")}
+            tok = next((b.get("tok_s") or b.get("gen_tps") for b in benches if b.get("model_path") == st["model"]), None)
+            name = meta.get("name") or plain.model_label(st["model"])
+            act = {"engine": "llama", "model": st["model"], "name": name, "ready": bool(st.get("ready", True)),
+                   "ctx": cfg.get("ctx"), "tok_s": tok, "placement": plain.placement(cfg, blocks)[0],
+                   "settings": plain.explain_config(cfg, blocks=blocks),
+                   "tuned": any(b.get("engine") == "llama" and b.get("model_key") == name
+                                for b in (self.store.memory_summary(limit=200).get("best") or []))}
+            if meta:
+                try:
+                    room = lambda **kw: h.estimate_vram(meta, **{**dict(
+                        ctx=int(cfg.get("ctx") or 8192), ngl=99, ctk=cfg.get("ctk") or "f16", ctv=cfg.get("ctv") or "f16",
+                        parallel=int(cfg.get("parallel") or 1), preset="dense-gpu", ncmoe=0, vit=vit), **kw})
+                    act["could_fit"] = room()["status"] == "fit"
+                    if act["placement"].startswith("Fully"):
+                        ctx, native = int(cfg.get("ctx") or 0), int(meta.get("ctx_len") or 0)
+                        while ctx and ctx * 2 <= min(native, 131072) and room(ctx=ctx * 2)["status"] == "fit":
+                            ctx *= 2
+                        act["ctx_room"] = ctx
+                except Exception:
+                    pass                     # advice only: a failed estimate just drops the tip
+            env["active"] = act
+        elif env["running"]:
+            e = env["running"][0]
+            env["active"] = {"engine": e["engine"], "model": e.get("model") or "", "name": e.get("model") or e["engine"], "ready": True,
+                             "tok_s": next((b.get("tok_s") for b in benches if b.get("source") == e["engine"]), None)}
+        le = st.get("last_exit") or {}
+        if le and le.get("rc") not in (0, None, -2, -15):
+            tail = "\n".join(str(x) for x in le.get("tail") or [])
+            env["last_exit"] = {"name": plain.model_label(le.get("model") or "") or "The last model",
+                                "pattern_id": next((e["id"] for e in ERROR_PATTERNS if e["regex"].search(tail)), "")}
+        return env
+
+    def _setup_reply(self, use: str) -> tuple[str, list[dict[str, Any]]]:
+        """What to run on this computer, from the same plan the Home page shows."""
+        home = {"label": "Open quick setup", "type": "open_tab", "tab": "home"}
+        if not self.host.setup_plan_fn:
+            return "Open the Home page: it picks a model for this computer and sets it up.", [home]
+        pl = self.host.setup_plan_fn(use)
+        pick = pl.get("pick")
+        head = f"**Your computer:** {pl['machine']['sentence']}."
+        if not pick:
+            return f"{head}\n\n{pl.get('note') or 'I could not find a model that fits this computer.'}", [home]
+        lines = [head, f"**For {pl['use_label'].lower()} I would run {pick['name']}.** {pick['why']}"]
+        lines.append(f"- {pick['fit_text']}\n- " + ("You already have it" if pick.get("local") else f"Download: {pick['size_gb']:.1f} GB"))
+        if pick.get("path"):
+            self._focus_model = pick["path"]       # "start it" then means this one
+        alts = [a["name"] for a in pl.get("alternatives") or []]
+        if alts:
+            lines.append("Other good choices: " + ", ".join(alts[:3]) + ".")
+        lines.append("Quick setup installs what is missing, downloads the model, tunes it and starts it. Nothing happens until you press the button there.")
+        return "\n\n".join(lines), [home]
+
+    _SETUP_RE = re.compile(
+        r"\bset (me|it all|this|everything) up\b|\bget(ting)? (me )?started\b|\bwhere do i (start|begin)\b|\bfirst time\b|"
+        r"\b(what|which)\b.*\b(run|use|download|install|pick|choose|handle)\b.*\b(pc|computer|machine|mac|laptop|gpu|hardware|card)\b|"
+        r"\bwhat can (my|this)( \w+)? (pc|computer|machine|mac|laptop|gpu|hardware|card) (run|handle|do)\b|"
+        r"\bbest (local )?(model|setup|ai)s? for (my|this)\b.*\b(pc|computer|machine|mac|laptop|gpu|hardware|card|setup)\b")
+    # About models in general, not this computer: a connected LLM can weigh the ones already here.
+    _PICK_RE = re.compile(r"\b(what|which)( \w+){0,3} (should i|can i|do i)\b.*\b(run|use|download|install|pick|choose)\b")
+    _CHECK_RE = re.compile(
+        r"\bcheck ?up\b|\bcheck my (setup|system|computer|pc|machine|config(uration)?)\b|\bhealth check\b|"
+        r"\bis (everything|my setup|it all) (ok(ay)?|fine|working|good|right)\b|\banything wrong\b|"
+        r"\b(why|so) .{0,30}\bslow\b|\b(it|this|model|chat|replies?|answers?)( is| are|'s)? (so |too |very |really )?(slow|sluggish|laggy)\b|"
+        r"\bmake (it|this) (go |run )?(faster|quicker)\b|\bspeed (it|this) up\b")
+
+    def _beginner_reply(self, msg: str, engine: str, model: str) -> dict[str, Any] | None:
+        """Questions people ask before they know any of the terms. Answered from facts about this
+        computer, with or without an LLM."""
+        low = msg.lower()
+        if (self._SETUP_RE.search(low) or (self._PICK_RE.search(low) and not self.llm_status().get("available"))) \
+                and not self._models_named_in(msg):
+            use = next((u for u, ks in (("coding", ("cod", "program")), ("docs", ("document", "long", "book", "pdf")),
+                                        ("vision", ("image", "photo", "picture", "vision", "screenshot")), ("speed", ("fast", "quick")))
+                        if any(k in low for k in ks)), "chat")
+            return self.execute_action("recommend_setup", {"use": use}, engine=engine, model=model)
+        if self._CHECK_RE.search(low):
+            return self.execute_action("checkup", {}, engine=engine, model=model)
+        if re.search(r"\b(what (happened|did you (do|change|find))|explain|result)\b.*\b(tune|tuning|auto-?tune)\b", low):
+            return self.execute_action("last_tune_report", {}, engine=engine, model=model)
+        if re.match(r"^\s*(what('s| is| are| does)|explain|define|meaning of)\b", low) and len(low.split()) <= 9 \
+                and not re.search(r"\b(my|running|loaded|best|status|this|you|your)\b", low):
+            d = plain.define(low)
+            if d:
+                return {"reply": d, "actions": []}
+        return None
+
     def _format_hf_recommendations(
         self,
         rec_data: dict[str, Any],
@@ -3451,7 +3673,28 @@ class OptimizerAgent:
         actions: list[dict[str, Any]] = []
         reply = ""
 
-        if action_id in ("hf_quant_empty_gpu", "hf_quant_free_vram"):
+        if action_id == "checkup":
+            env = self.environment()
+            found = plain.checkup(env)
+            reply = plain.checkup_text(env, found)
+            actions.extend(f["action"] for f in found if f.get("action"))
+
+        elif action_id == "recommend_setup":
+            reply, actions = self._setup_reply(str(p.get("use") or "chat"))
+
+        elif action_id == "last_tune_report":
+            sess = self.tune_status().get("session")
+            if not sess:
+                reply = "I have not tuned anything since the panel started. Auto-tune tests a few settings, keeps the best and explains the result."
+                actions.append({"label": "Auto-tune for me", "type": "open_template", "action_id": "start_autotune"})
+            elif sess.get("report"):
+                reply = plain.report_text(sess["report"])
+                if sess["report"].get("undo_checkpoint"):
+                    actions.append({"label": "Undo", "type": "restore_checkpoint", "checkpoint_id": sess["report"]["undo_checkpoint"], "engine": sess.get("engine")})
+            else:
+                reply = sess.get("progress") or "Auto-tune is running."
+
+        elif action_id in ("hf_quant_empty_gpu", "hf_quant_free_vram"):
             query = str(p.get("query") or "").strip()
             goal = str(p.get("goal") or ("low_vram" if action_id == "hf_quant_free_vram" else "balanced"))
             default_empty = action_id == "hf_quant_empty_gpu"
@@ -3460,7 +3703,7 @@ class OptimizerAgent:
             if not query:
                 vit = self.host.vitals(refresh=False)
                 gpu = vit.get("gpu") or {}
-                total_mb = round(float(gpu.get("total_mb") or 8192))
+                total_mb = round(self._device_mb(vit)[0])
                 res_mb = round(float(self.host.cfg.get("vram_reserve_mb") or 512))
                 usable = max(512, total_mb - res_mb)
                 reply = (
@@ -3497,10 +3740,9 @@ class OptimizerAgent:
             goal, constraints = self._parse_prompt_constraints(notes, goal, {})
             try:
                 rec = self.advise(engine=eng, goal=goal, model=mod, constraints=constraints, user_prompt=notes, use_llm=True)
-                reply = (
-                    f"**{eng.upper()} recommendation ({rec['goal']})** for `{rec['model_key']}`:\n"
-                    + "\n".join(f"- {n}" for n in rec.get("notes", [])[:6])
-                )
+                reply = plain.advice_text(rec, self._blocks_of(rec.get("config") or {}))
+                if rec.get("notes"):
+                    reply += "\n\n**Technical details**\n" + "\n".join(f"- {n}" for n in rec["notes"][:6])
                 if rec.get("llm_analysis"):
                     reply += "\n\n" + rec["llm_analysis"]
                 actions.append({"label": f"Apply & Launch ({eng})", "type": "apply", "engine": eng, "goal": rec["goal"], "config": rec["config"]})
@@ -3513,20 +3755,27 @@ class OptimizerAgent:
             max_trials = int(p.get("max_trials") or 5)
             try:
                 st = self.start_tune(engine=eng, goal=goal, model=mod, max_trials=max_trials)
+                sess = st.get("session") or {}
+                gname, gwhat = plain.GOALS_PLAIN.get(sess.get("goal") or goal, (goal, ""))
                 reply = (
-                    f"**Active Auto-Tune started** on `{eng}` (goal: `{goal}`, max {max_trials} trials).\n"
-                    f"Safety checkpoint `{st.get('checkpoint_id', '')}` created."
+                    f"**Auto-tune started** for `{sess.get('model_key') or eng}`. Goal: {gname.lower()} ({gwhat}).\n"
+                    f"I will test {sess.get('max_trials') or max_trials} options, keep the best one and tell you what changed. "
+                    f"The model restarts for each option, so it can't be used meanwhile. "
+                    f"Your current settings are saved (checkpoint `{sess.get('checkpoint_id', '')}`)."
                 )
-                actions.append({"label": "Open Agent Tab", "type": "open_tab", "tab": "agent"})
-                actions.append({"label": "Stop Auto-Tune", "type": "stop_tune", "rollback": False})
-                actions.append({"label": "Stop & Rollback", "type": "stop_tune", "rollback": True})
+                actions.append({"label": "Watch progress", "type": "open_tab", "tab": "agent"})
+                actions.append({"label": "Stop and put my settings back", "type": "stop_tune", "rollback": True})
             except Exception as e:
                 reply = f"Could not start auto-tune on {eng}: {e}"
 
         elif action_id == "stop_autotune":
             rb = bool(p.get("rollback", False))
             st = self.stop_tune(rollback=rb)
-            reply = f"Auto-tune stop requested (rollback={rb}). Current status: `{st.get('state', 'idle')}`."
+            back = st.get("rollback") or {}
+            reply = ("Stopping. The current test has to finish first, then your settings are put back." if st.get("pending")
+                     else "Stopped, and your earlier settings are back." if back.get("ok")
+                     else f"Stopped, but putting your settings back failed: {back.get('error')}" if back.get("error")
+                     else "No auto-tune is running.")
 
         elif action_id == "route_workload":
             task = str(p.get("task") or "coding")
@@ -3534,15 +3783,16 @@ class OptimizerAgent:
             do_sync = bool(p.get("sync_agents", False))
             try:
                 r = self.route_workload(task=task, apply=do_apply, sync_agents=do_sync)
-                w = r.get("winner") or {}
+                w, adv = r["selected"], r["advice"]
+                alts = ", ".join(f"`{a['model_key']}`" for a in r.get("alternatives") or [])
                 reply = (
-                    f"**Workload Router ({task})**\n"
-                    f"Best match: `{w.get('model_name') or w.get('model_path') or 'default'}` on **{w.get('engine', 'llama')}** "
-                    f"(goal: `{w.get('goal', 'balanced')}`, score: {w.get('score', 0)}).\n"
-                    + (f"Applied: yes (checkpoint `{r['applied'].get('checkpoint_id', '')}`)" if r.get("applied") else "Dry-run preview (not yet launched).")
+                    f"**Best of your models for {r['task'].replace('_', ' ')}:** `{w['model_key']}` on {w['engine']}\n"
+                    + "\n".join(f"- {x}" for x in w.get("reasons") or [])
+                    + (f"\n- Runners-up: {alts}" if alts else "") + "\n\n"
+                    + (f"It is starting now (checkpoint `{r['applied'].get('checkpoint_id', '')}`)." if r.get("applied") else "Nothing has changed yet.")
                 )
-                if not do_apply and w.get("config"):
-                    actions.append({"label": f"Apply & Launch ({w.get('engine', 'llama')})", "type": "apply", "engine": w.get("engine", "llama"), "goal": w.get("goal", "balanced"), "config": w["config"]})
+                if not do_apply and adv.get("config"):
+                    actions.append({"label": "Start this model", "type": "apply", "engine": w["engine"], "goal": r["goal"], "config": adv["config"]})
                 actions.append({"label": "Register in Coding Agents", "type": "sync_agents", "source": "auto"})
             except Exception as e:
                 reply = f"Workload routing failed: {e}"
@@ -3642,7 +3892,8 @@ class OptimizerAgent:
 
         elif action_id == "diagnose_engine":
             diag = self.diagnose_failure(engine=eng, last_config=self._last_known_config(eng), use_llm=True)
-            reply = f"**{diag['title']}** ({eng})\n{diag['cause']}"
+            pd = diag["plain"]
+            reply = f"**{pd['what']}.** {pd['todo']}.\n\nTechnical: {diag['title']} ({eng}). {diag['cause']}"
             ml = str(diag.get("matched_line") or "").replace("\n", " ").strip()[:200]
             if ml:
                 reply += f"\n\n`{ml}`"
@@ -3790,6 +4041,12 @@ class OptimizerAgent:
         vit = self.host.vitals(refresh=False)
         mem = self.store.memory_summary(limit=5)
         engines_st = self._active_engines_summary()
+        try:
+            env = self.environment()
+            checks = {"computer": plain.machine_sentence(env["machine"]), "running_model": env["active"],
+                      "findings": [{k: f[k] for k in ("level", "title", "detail")} for f in plain.checkup(env)]}
+        except Exception:
+            checks = {}
         local_models = [
             {
                 "name": m.get("name"),
@@ -3834,7 +4091,11 @@ class OptimizerAgent:
             "Be concise, technical, and grounded in the live state. You cannot run actions yourself: never "
             "say you started, stopped or changed anything. To make a change, tell the user what to type "
             "(for example 'restart it with 16k context', 'optimize <model> for fastest', 'stop llama') "
-            "or which button to use; those requests are confirmed before anything runs.\n\n"
+            "or which button to use; those requests are confirmed before anything runs. "
+            "The reader may be new to local AI: answer in the first sentence, in everyday words, explain a technical "
+            "term the first time you use it, and end with the one next step that matters most. The checkup below is "
+            "measured on this computer: prefer it over general knowledge.\n\n"
+            f"Checkup: {json.dumps(checks)}\n"
             f"UI context: {json.dumps({**self._ui_ctx, 'model_under_discussion': self._focus_model})}\n"
             f"Live Hardware: {json.dumps(vit)}\n"
             f"Engines: {json.dumps(engines_st)}\n"
@@ -4395,8 +4656,8 @@ class OptimizerAgent:
         msg = (message or "").strip()
         if not msg:
             return {
-                "reply": "Pick any workflow from the **Actions** menu or ask me to calculate & pull a quant, optimize an engine, diagnose a crash, run a benchmark, or manage checkpoints.",
-                "actions": [{"label": "Calculate & Pull Best Quant (Empty GPU)", "type": "open_template", "action_id": "hf_quant_empty_gpu"}],
+                "reply": "Ask me what to run, why something is slow or what went wrong, or pick something from **Actions**.",
+                "actions": [{"label": "Check my setup", "type": "send_chat", "message": "Check my setup"}],
                 "llm": self.llm_status(),
             }
 
@@ -4426,6 +4687,16 @@ class OptimizerAgent:
             self._chat_history = self._chat_history[-40:]
             return {"reply": res["reply"], "actions": res["actions"], "llm": self.llm_status()}
 
+        def _done(reply: str, acts: list[dict[str, Any]]) -> dict[str, Any]:
+            self._chat_history.append({"ts": time.time(), "user": msg, "reply": reply, "actions": acts})
+            self._chat_history = self._chat_history[-40:]
+            return {"reply": reply, "actions": acts, "llm": self.llm_status()}
+
+        # 0a. Beginner questions: what to run, is it healthy, why is it slow, what does X mean
+        easy = self._beginner_reply(msg, engine, model)
+        if easy is not None:
+            return _done(easy["reply"], easy["actions"])
+
         # 0. Contextual follow-ups to the previous action menu item or chat turn
         followup = self._try_contextual_followup(msg, engine, model)
         if followup is not None:
@@ -4433,11 +4704,6 @@ class OptimizerAgent:
             acts = followup.get("actions") or []
             entry = {"ts": time.time(), "user": msg, "reply": reply, "actions": acts}
             self._chat_history.append(entry)
-            self._chat_history = self._chat_history[-40:]
-            return {"reply": reply, "actions": acts, "llm": self.llm_status()}
-
-        def _done(reply: str, acts: list[dict[str, Any]]) -> dict[str, Any]:
-            self._chat_history.append({"ts": time.time(), "user": msg, "reply": reply, "actions": acts})
             self._chat_history = self._chat_history[-40:]
             return {"reply": reply, "actions": acts, "llm": self.llm_status()}
 
@@ -4509,7 +4775,7 @@ class OptimizerAgent:
                 vit = self.host.vitals(refresh=False)
                 gpu = vit.get("gpu") or {}
                 mem = vit.get("mem") or {}
-                total_mb = round(float(gpu.get("total_mb") or 8192))
+                total_mb = round(self._device_mb(vit)[0])
                 used_mb = round(float(gpu.get("used_mb") or 0))
                 res_mb = round(float(self.host.cfg.get("vram_reserve_mb") or 512))
                 usable_mb = max(512, total_mb - res_mb) if assume_empty else max(512, total_mb - used_mb - res_mb)
@@ -4546,7 +4812,8 @@ class OptimizerAgent:
                 diag = self.diagnose_failure(engine=engine, use_llm=True)
                 fix_model = str((diag.get("fix_config") or {}).get("model") or "")
                 about = f" · `{Path(fix_model).stem}`" if fix_model else ""
-                reply_parts.append(f"**{diag['title']}** ({engine}{about})\n{diag['cause']}")
+                pd = diag["plain"]
+                reply_parts.append(f"**{pd['what']}.** {pd['todo']}.\n\nTechnical: {diag['title']} ({engine}{about}). {diag['cause']}")
                 if diag["remediation_steps"]:
                     reply_parts.append("Proposed fix (reply **yes** or use the button to relaunch with it):\n"
                                        + "\n".join(f"- {s}" for s in diag["remediation_steps"]))
@@ -4641,8 +4908,9 @@ class OptimizerAgent:
             goal, constraints = self._parse_prompt_constraints(msg, "balanced", {})
             try:
                 rec = self.advise(engine=engine, goal=goal, model=model, constraints=constraints, user_prompt=msg, use_llm=True)
-                body = f"**{engine.upper()} recommendation ({rec['goal']})** for `{rec['model_key']}`:\n" \
-                    + "\n".join(f"- {n}" for n in rec.get("notes", [])[:10])
+                body = plain.advice_text(rec, self._blocks_of(rec.get("config") or {}))
+                if rec.get("notes"):
+                    body += "\n\n**Technical details**\n" + "\n".join(f"- {n}" for n in rec["notes"][:10])
                 if engine == "llama" and (rec.get("moe") or {}).get("feasible") is False:
                     body += "\n- **This does not fit the current VRAM budget**, even with the offloads above."
 
@@ -4707,14 +4975,16 @@ class OptimizerAgent:
                     if footer:
                         reply_parts.append(footer)
                     reply_parts.append(
-                        "Deterministic mode active (open the **Actions** menu above for every app workflow, or configure an LLM in **Agent → LLM Provider**). Try asking:\n"
-                        "- *\"Calculate and pull best quant for Qwen3-32B assuming empty GPU\"*\n"
-                        "- *\"Optimize llama.cpp for fastest speed\"*\n"
-                        "- *\"Show hardware and engine status\"*\n"
-                        "- *\"Diagnose last crash\"*"
+                        "I did not understand that. Without a connected AI model I only know set phrases. Try one of these:\n"
+                        "- *What should I run on this computer?*\n"
+                        "- *Check my setup*\n"
+                        "- *Make it faster*\n"
+                        "- *What went wrong?*\n"
+                        "- *What is context?*\n\n"
+                        "Everything I can do is under **Actions** above. Load a model of 7B or larger, or add a provider in **Optimizer → Agent brain**, and I can answer free-form questions too."
                     )
-                    actions.append({"label": "Calculate & Pull Best Quant", "type": "open_template", "action_id": "hf_quant_empty_gpu"})
-                    actions.append({"label": "Hardware & Engine Status", "type": "send_chat", "message": "Show hardware and engine status"})
+                    actions.append({"label": "Check my setup", "type": "send_chat", "message": "Check my setup"})
+                    actions.append({"label": "What should I run?", "type": "send_chat", "message": "What should I run on this computer?"})
 
         if llm_failed_note:
             reply_parts.insert(0, llm_failed_note)
@@ -4864,6 +5134,7 @@ class OptimizerAgent:
     ) -> dict[str, Any]:
         """Select the best local (model, engine, config) for a workload, using persistent memory + MoE-aware scoring."""
         task = (task or "coding").lower()
+        task = {"chat": "fast_chat", "long_context": "long_doc", "docs": "long_doc", "speed": "fast_chat"}.get(task, task)
         task_to_goal = {
             "coding": "balanced",
             "long_doc": "max_context",
@@ -4881,7 +5152,7 @@ class OptimizerAgent:
 
         usable_vram = max(
             512.0,
-            float((vit.get("gpu") or {}).get("total_mb") or 8192) - float(self.host.cfg.get("vram_reserve_mb") or 512),
+            self._device_mb(vit)[0] - float(self.host.cfg.get("vram_reserve_mb") or 512),
         )
         avail_ram_mb = max(
             1024.0,
@@ -5327,8 +5598,7 @@ class OptimizerAgent:
         vit = self.host.vitals(refresh=False)
         gpu = vit.get("gpu") or {}
         mem = vit.get("mem") or {}
-        total_mb = float(gpu.get("total_mb") or 8192)
-        used_mb = float(gpu.get("used_mb") or 0)
+        total_mb, used_mb, _ = self._device_mb(vit)
         reserve_mb = float(self.host.cfg.get("vram_reserve_mb") or 512)
         if assume_empty_gpu:
             usable_vram = max(512.0, total_mb - reserve_mb)

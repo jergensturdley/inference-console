@@ -2,7 +2,43 @@
 
 Requires Python 3.10+ (the code uses PEP 604 union types at runtime).
 
-## Install and run
+## The short way
+
+```bash
+./start.sh
+```
+
+It creates `venv/`, installs the requirements the first time (and again when they
+change), and starts the panel. Open http://127.0.0.1:8817, sign in with this
+computer's password, and Home takes it from there.
+
+## Quick setup (Home)
+
+**Home** (key **H**, and the first page of a new install) shows this computer in
+plain words, a checkup, and one recommended model for what you want to do: chat,
+coding, long documents, images or speed. The button runs these steps and shows
+each one:
+
+1. install llama.cpp if it is missing (CUDA build with its runtime for NVIDIA,
+   Metal on a Mac, Vulkan otherwise; if the CUDA build does not see the card, the
+   Vulkan build replaces it)
+2. download the model from Hugging Face (**Stop** pauses it, **Try again** resumes)
+3. work out the settings with the agent's advisor
+4. start it; after a crash it applies the agent's fix and tries again, twice at most
+5. ask it a short question and measure the speed
+6. optionally auto-tune
+
+Models already on disk are preferred over downloads unless a download would be
+clearly better. The suggestions come from a short list in `quickstart.py`: ungated
+GGUF repositories whose architecture official llama.cpp releases support, sized
+with the same memory estimate as the rest of the panel. Any other model is in
+**Models › Downloads**.
+
+API: `GET /api/quickstart?use=chat`, `POST /api/quickstart/start {use, pick, tune,
+confirm: true}`, `GET /api/quickstart/job`, `POST /api/quickstart/cancel`,
+`GET /api/agent/checkup`.
+
+## Install by hand
 
 ```bash
 python3 -m venv venv

@@ -10,6 +10,14 @@ your network.
 
 ![llama.cpp page with a running model, its launch command and live telemetry](docs/img/server.png)
 
+## New to local AI?
+
+Start the panel and open **Home**. It looks at your computer, picks a model that
+fits it, and with one click installs the engine, downloads the model, works out
+the settings, starts it and checks that it answers. Nothing is downloaded before
+you press the button, and the button says how much it will be. Every setting has
+a **?** that explains it in one sentence.
+
 ## What it does
 
 - **Keeps the GPU in a known state.** A top-bar VRAM stack shows who holds
@@ -24,7 +32,8 @@ your network.
 - **Fits models to your hardware.** A GGUF library with a live fit verdict on
   every model (fits now, fits after releasing ComfyUI, too big), measured VRAM
   budgets, Hugging Face downloads ranked by fit, and
-  an optimization agent that tunes launch flags for speed, context or low VRAM.
+  an optimization agent that tunes for speed, long conversations or low memory use,
+  tests the settings for real and explains the result in plain words.
 - **One endpoint for every client.** A stable OpenAI and Anthropic compatible
   proxy at `:8800/v1` that follows whichever engine is up, with a request
   inspector, router mode for on-demand model swapping, and remote
@@ -47,9 +56,7 @@ Download the [latest release](https://github.com/jergensturdley/inference-consol
 or clone the repo, then:
 
 ```bash
-python3 -m venv venv
-venv/bin/pip install -r requirements.txt
-./venv/bin/python panel.py        # open http://127.0.0.1:8817
+./start.sh        # sets itself up the first time, then open http://127.0.0.1:8817
 ```
 
 Sign in with the host account's password. Python 3.10+. For always-on use,
@@ -59,7 +66,7 @@ install the systemd user unit in `deploy/`.
 
 | | |
 | --- | --- |
-| [Getting started](docs/getting-started.md) | install, sign-in, network access, files |
+| [Getting started](docs/getting-started.md) | quick setup, install, sign-in, network access, files |
 | [GPU memory and work modes](docs/gpu-and-modes.md) | VRAM stack, work modes, swap-to-fit, engines overview, the `ic` CLI |
 | [Engines](docs/engines.md) | llama.cpp, Strata, Avalon, Maya, outside servers, router mode, remote hosts |
 | [Proxy and requests](docs/proxy.md) | the `/v1` endpoint, queueing, request inspector |

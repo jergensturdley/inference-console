@@ -253,6 +253,11 @@ app.include_router(vram_stack.router)
 import modes  # noqa: E402
 modes.bind(sys.modules[__name__])
 app.include_router(modes.router)
+import quickstart  # noqa: E402
+quickstart.bind(sys.modules[__name__])
+app.include_router(quickstart.router)
+# not at import: it starts llama-server --list-devices
+app.router.on_startup.append(lambda: threading.Thread(target=probe_engine_gpu, daemon=True).start())
 app.router.on_startup.append(lastgood.WATCHER.start)
 app.router.on_shutdown.append(lastgood.WATCHER.stop)
 _pages.index_router.register(app)
