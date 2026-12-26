@@ -6,7 +6,7 @@ from pathlib import Path
 
 import vram_budget
 
-from .config import HOME
+from .config import BIN, CFG, HOME
 from .engines.llama import MGR
 from .engines.avalon import AVALON_PORT, SMGR
 from .engines.maya import MAYA
@@ -111,6 +111,43 @@ def _gpu_prime():
     threading.Thread(target=work, daemon=True).start()
 _gpu_prime()
 
+# ---------------------------------------------------------------- GPUs only the engine can see
+# Apple, Intel and integrated GPUs answer neither nvidia-smi nor the amdgpu sensors, so the panel
+# used to treat those machines as having no GPU. llama-server lists what it can really use.
+_DEVICE_RE = re.compile(r"^\s*([A-Za-z]+\d*):\s*(.+?)\s*\((\d+) MiB, (\d+) MiB free\)", re.M)
+_INTEGRATED_RE = re.compile(r"Apple|UHD|Iris|\bXe\b|Radeon(\(TM\))? (Graphics|\d{3}M)|integrated", re.I)
+_engine_gpu = {"key": None, "ts": 0.0, "gpu": None}
+
+def parse_devices(text: str) -> list[dict]:
+    """`llama-server --list-devices` lines, e.g. "  MTL0: Apple M3 Max (49152 MiB, 49151 MiB free)"."""
+    return [{"tag": t, "name": n, "total_mb": int(tot), "free_mb": int(free),
+             "integrated": bool(_INTEGRATED_RE.search(n))}
+            for t, n, tot, free in _DEVICE_RE.findall(text or "") if int(tot) > 0]
+
+def probe_engine_gpu(ttl: float = 60.0) -> dict | None:
+    """Refresh the device llama-server would use. Starts a process, so vitals() only reads the
+    result; the panel's startup, the setup job and the Home page call this."""
+    binary = str(CFG.get("server_binary") or BIN)
+    try:
+        key = (binary, os.stat(binary).st_mtime_ns)
+    except OSError:
+        _engine_gpu.update(key=None, gpu=None, ts=0.0)
+        return None
+    if _engine_gpu["key"] == key and time.time() - _engine_gpu["ts"] < ttl:
+        return _engine_gpu["gpu"]
+    try:
+        r = subprocess.run([binary, "--list-devices"], capture_output=True, text=True, timeout=20)
+        devs = parse_devices((r.stdout or "") + (r.stderr or ""))
+    except (OSError, subprocess.SubprocessError):
+        devs = []
+    # a real card beats an integrated one, then the larger memory wins
+    best = max(devs, key=lambda d: (not d["integrated"], d["total_mb"]), default=None)
+    gpu = best and {"name": best["name"], "total_mb": best["total_mb"], "source": "llama-devices",
+                    "used_mb": 0 if best["integrated"] else max(0, best["total_mb"] - best["free_mb"]),
+                    "unified": best["integrated"]}
+    _engine_gpu.update(key=key, ts=time.time(), gpu=gpu)
+    return gpu
+
 _VITALS_TTL = 1.0
 _vitals_cache = {"ts": 0.0, "data": None}
 
@@ -163,6 +200,10 @@ def _vitals_now():
             g = dict(_gpu_last["g"])
             g["stale"] = time.time() - _gpu_last["ts"] > 60
             v["gpu"] = g
+    if "gpu" not in v and _engine_gpu["gpu"]:
+        v["gpu"] = dict(_engine_gpu["gpu"])
+    if "gpu" not in v and _engine_gpu["key"]:
+        v["cpu_only"] = True        # llama-server itself found no device, so this is certain
     if Path("/proc/meminfo").exists():
         mi = {}
         for line in Path("/proc/meminfo").read_text().splitlines():

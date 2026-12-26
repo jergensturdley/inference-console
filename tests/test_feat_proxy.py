@@ -43,6 +43,7 @@ class Engine:
     def __init__(self, name="stub"):
         self.name = name
         self.seen = []
+        self.need = None          # the API key it insists on
         eng = self
 
         class H(BaseHTTPRequestHandler):
@@ -84,6 +85,8 @@ class Engine:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
                 eng.seen.append(("POST", self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                if eng.need and self.headers.get("Authorization") != "Bearer " + eng.need:
+                    return self._json({"error": {"message": "missing or wrong API key"}}, 401)
                 if self.path == "/apply-template":
                     return self._json({"prompt": "<|user|>" + body["messages"][0]["content"]})
                 if self.path == "/v1/embeddings":
@@ -180,6 +183,98 @@ def client(s):
 
 
 CHAT = {"model": "whatever", "messages": [{"role": "user", "content": "hello"}]}
+
+
+# ---------------------------------------------------------------- Strata's own key
+@pytest.fixture
+def strata(svc):
+    """A running Strata that insists on its own key; .asked counts how often it was asked for."""
+    e = Engine("strata")
+    e.need, e.asked = "sk-own-1", 0
+
+    def ask():
+        e.asked += 1
+        return {"key": e.need}
+    svc.backends = [backend(e, key="")]
+    svc.strata_key = ask
+    yield e
+    e.close()
+
+
+def _ask(svc, key=None, path="/v1/chat/completions"):
+    with client(svc) as c:
+        return c.post(path, json=CHAT, headers={"Authorization": f"Bearer {key}"} if key else {})
+
+
+@pytest.mark.parametrize("cfg,key", [({"bind": "0.0.0.0", "require_key": "mine"}, "mine"), ({}, None)])
+def test_a_protected_proxy_adds_stratas_own_key(svc, strata, cfg, key):
+    svc.cfg["proxy"] = cfg
+    for _ in range(3):
+        time.sleep(0.06)                       # past the snapshot TTL
+        assert _ask(svc, key).status_code == 200
+    assert strata.asked == 1                   # asked once, then remembered
+    assert strata.seen[-1][2]["authorization"] == "Bearer sk-own-1"
+    assert "sk-own-1" not in json.dumps([svc.cfg, svc.status(), svc.list_records()], default=str)
+
+
+def test_an_open_proxy_never_uses_stratas_key(svc, strata):
+    svc.cfg["proxy"] = {"bind": "0.0.0.0"}
+    r = _ask(svc)
+    assert r.status_code == 401 and strata.asked == 0
+    m = r.json()["error"]["message"]
+    assert "Strata refused" in m and "anyone on your network" in m and "Proxy page" in m
+    svc.cfg["proxy"] = {}                      # set to this machine only, but the old listener is still up
+    svc.listening = ("0.0.0.0", 8800)
+    svc.invalidate()
+    assert _ask(svc).status_code == 401 and strata.asked == 0
+    svc.listening = None
+
+
+def test_dropping_the_proxy_key_withdraws_stratas_key_at_once(svc, strata, monkeypatch):
+    monkeypatch.setattr(proxy, "SNAPSHOT_TTL", 60)
+    svc.cfg["proxy"] = {"bind": "0.0.0.0", "require_key": "mine"}
+    assert _ask(svc, "mine").status_code == 200
+    svc.update_settings({"require_key": ""})
+    assert _ask(svc).status_code == 401
+
+
+def test_a_relaunched_stratas_new_key_is_picked_up(svc, strata, monkeypatch):
+    monkeypatch.setattr(proxy, "KEY_REFRESH_MIN_S", 0)
+    assert _ask(svc).status_code == 200
+    strata.need = "sk-own-2"
+    assert _ask(svc).status_code == 200 and strata.asked == 2
+    assert [x["status"] for x in svc.list_records()] == [200, 200]
+
+
+def test_a_refused_key_is_not_asked_for_on_every_request(svc, strata):
+    svc.strata_key = lambda: (setattr(strata, "asked", strata.asked + 1), {"key": "stale"})[1]
+    for _ in range(3):
+        r = _ask(svc)
+    assert strata.asked == 1 and "did not accept the API key" in r.json()["error"]["message"]
+
+
+def test_a_strata_key_from_settings_wins(svc, strata):
+    svc.backends = [backend(strata, key="from-settings")]
+    r = _ask(svc)
+    assert r.status_code == 401 and strata.asked == 0 and "Settings" in r.json()["error"]["message"]
+
+
+def test_a_401_says_who_refused(svc, strata, engines):
+    svc.cfg["proxy"] = {"require_key": "mine"}
+    own = _ask(svc, "nope").json()["error"]
+    assert own["type"] == "invalid_api_key" and "The proxy refused" in own["message"] and "wrong proxy key" in own["message"]
+    assert "missing proxy key" in _ask(svc).json()["error"]["message"]
+    svc.strata_key = lambda: {"key": ""}
+    svc._strata_key = None
+    r = _ask(svc, "mine")
+    e = r.json()["error"]
+    assert e["type"] == "engine_auth_error" and "your proxy key is correct" in e["message"] and "Strata said: missing or wrong" in e["message"]
+    assert r.headers["x-proxy-engine"] == "strata" and "Strata refused" in svc.list_records()[0]["error"]
+    assert _ask(svc, "mine", "/v1/messages").json()["error"]["type"] == "authentication_error"      # Anthropic shape kept
+    svc.backends = [backend(strata, name="box", key="", kind="remote")]
+    time.sleep(0.06)
+    m = _ask(svc, "mine").json()["error"]["message"]
+    assert "remote host 'box'" in m and "Remote" in m
 
 
 # ---------------------------------------------------------------- forwarding & stats

@@ -2,7 +2,7 @@
 models, and nothing from this machine (temp HOME, fake library, fake vitals, a ComfyUI
 double). Sign-in is skipped with a fixed session cookie.
 
-    python scripts/demo_server.py [--port 8899] [--token demo]
+    python scripts/demo_server.py [--port 8899] [--token demo] [--fresh]
     # then open http://127.0.0.1:<port>/demo-login (sets the session cookie)
 
 Dev only: it imports the test suite's ComfyUI double from tests/.
@@ -23,6 +23,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, default=8899)
 ap.add_argument("--token", default="demo")
 ap.add_argument("--host", default="127.0.0.1")
+ap.add_argument("--fresh", action="store_true", help="a new install: no engine, no models; quick setup runs against fakes")
 opt = ap.parse_args()
 
 HOME = Path(tempfile.mkdtemp(prefix="ic-demo-"))
@@ -130,6 +131,8 @@ for mod in list(sys.modules.values()):
             pass
 panel.MGR.status = fake_status
 panel.MGR.telemetry = fake_tele
+panel.OPT_AGENT.host.scan_models = fake_scan      # the agent holds its own references
+panel.OPT_AGENT.host.vitals = fake_vitals
 library._model_cache.clear() if hasattr(library, "_model_cache") else None
 
 # Benchmarks and recents so the library has history
@@ -193,6 +196,85 @@ panel.CFG["work_modes"] = [
     {"id": "idle0001", "name": "GPU free", "services": {"panel:llama": {"state": "off"}, "unit:llama-coder.service": {"state": "off"},
                                                          "unit:comfyui.service": {"state": "off"}}},
 ]
+
+
+def _speeds(cfg):
+    """Made-up benchmark: bigger batches and a full offload are a little faster."""
+    return 52.0 + (6.4 if int(cfg.get("batch") or 0) >= 4096 else 0) - (24 if int(cfg.get("ngl") or 99) < 40 else 0)
+
+
+_run: dict = {"cfg": {}}
+
+
+def _fake_bench(b):
+    time.sleep(1.2)
+    t = _speeds(_run["cfg"])
+    return {"tok_s": t, "prompt_s": t * 16, "ttft_ms": round(9000 / t), "vram_mb": 13000}
+
+
+panel.api_benchmark_run = _fake_bench
+
+if opt.fresh:
+    import threading
+
+    import quickstart as _QS
+    _on: dict = {"engine": False, "models": [], "srv": {"running": False}}
+    _fresh_models = lambda *a, **k: {"models": list(_on["models"]), "mmproj": []}
+    panel.scan_models = _fresh_models
+    panel.bin_caps = lambda b=None: {"exists": _on["engine"], "version": "13723"}
+    panel.MGR.status = lambda *a: dict(_on["srv"])
+    panel.MGR.stop = lambda *a: _on["srv"].clear() or _on["srv"].update(running=False) or {"stopped": True}
+    panel.OPT_AGENT.host.scan_models = _fresh_models
+    panel.OPT_AGENT.host.bin_caps = panel.bin_caps
+    VS.stack = VS.build = lambda *a, **k: {"gpus": [], "ts": time.time(), "reserve_mb": 512}
+
+    def _fresh_vitals(*a, **k):
+        v = fake_vitals()
+        v["gpu"]["used_mb"] = 18400 if _on["srv"].get("running") else 700
+        return v
+    panel.vitals = panel.OPT_AGENT.host.vitals = _fresh_vitals
+    _write_json(library.BENCHMARKS_PATH, [])
+    WMODES.services = lambda *a, **k: []
+
+    def _fake_install(variant="auto"):
+        for mb in (20, 60, 110):
+            panel._setup_log(f"  … {mb} MB")
+            time.sleep(1.2)
+        _on["engine"] = True
+
+    def _fake_pull(b):
+        for f in b.files:
+            panel.DOWNLOADS[f] = {"id": f, "file": f, "repo": b.repo, "status": "downloading", "done": 0, "total": b.sizes[f],
+                                  "dest": f"/models/{f}", "cancel": False, "error": ""}
+
+        def run():
+            for i in range(1, 9):
+                time.sleep(0.8)
+                for f in b.files:
+                    d = panel.DOWNLOADS[f]
+                    if d["cancel"]:
+                        d["status"] = "paused"
+                        return
+                    d["done"] = b.sizes[f] * i // 8
+            name = b.files[0].removesuffix(".gguf")
+            _on["models"] = [dict(fake_scan()["models"][4], path=f"/models/{b.files[0]}", name=name, size=b.sizes[b.files[0]])]
+            for f in b.files:
+                panel.DOWNLOADS[f]["status"] = "done"
+        threading.Thread(target=run, daemon=True).start()
+        return {"started": list(b.files)}
+
+    def _fake_start(model, **k):
+        _run["cfg"] = k
+        _write_json(library.LAUNCH_PROFILES_PATH, {model: {x: v for x, v in k.items() if v is not None}})
+        _on["srv"] = {**fake_status(), "model": model, "alias": model.split("/")[-1].removesuffix(".gguf"),
+                      "ctx": k.get("ctx"), "preset": k.get("preset"), "ready": False}
+        threading.Timer(2, lambda: _on["srv"].update(ready=True)).start()
+        return dict(_on["srv"])
+
+    panel._install_llama, panel.api_hf_pull, panel.MGR.start = _fake_install, _fake_pull, _fake_start
+    panel.probe_engine_gpu = lambda ttl=60: {"name": "Radeon RX 7900 XTX"}
+    panel.api_hf_files = lambda repo: [{"path": f, "size": int(gb * GB)} for e in _QS.CATALOG if e["repo"] == repo
+                                       for f, gb in [*e["files"], *([e["mmproj"]] if e["mmproj"] else [])]]
 
 panel._sessions[opt.token] = time.time() + 7 * 86400
 

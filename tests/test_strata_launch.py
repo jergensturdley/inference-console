@@ -218,9 +218,25 @@ def test_chat_and_benchmarks_use_stratas_key(up, monkeypatch):
 
 
 def test_nothing_else_gets_the_key(up):
-    assert panel._chat_target() == (up.base + 1, "")             # the agent, evals and the proxy
+    assert panel._chat_target() == (up.base + 1, "")             # the agent and evals
     assert panel._current_llm("strata")[3] == ""                 # synced agent configs
     assert not any("--show-key" in c for c in up.cli["calls"])
+
+
+@pytest.mark.parametrize("cfg,ok", [({"bind": "0.0.0.0", "require_key": "mine"}, True), ({"bind": "0.0.0.0"}, False)])
+def test_the_proxy_gets_it_only_when_strangers_are_kept_out(up, monkeypatch, cfg, ok):
+    monkeypatch.setitem(panel.CFG, "proxy", cfg)
+    panel.PROXY._strata_key = None
+    panel.PROXY.invalidate()
+    try:
+        with TestClient(panel.PROXY.app) as c:
+            r = c.post("/v1/chat/completions", json={"model": "strata", "messages": []}, headers={"Authorization": "Bearer mine"})
+        assert (r.status_code == 200 and "102" in r.text) if ok else r.status_code == 401
+        assert any("--show-key" in c for c in up.cli["calls"]) is ok
+        assert KEY not in json.dumps(panel.CFG, default=str) + json.dumps(panel.PROXY.list_records(), default=str)
+    finally:
+        panel.PROXY._strata_key = None
+        panel.PROXY.invalidate()
 
 
 def test_a_key_from_settings_wins(up, monkeypatch):

@@ -123,11 +123,14 @@ def gguf_metadata(path: Path, limit_mb: int = 64):
             fmt, sz = FMT[t]
             return struct.unpack(fmt, f.read(sz))[0]
 
+        per_layer = {}
         for _ in range(kv_count):
             key = read_str()
             t, = struct.unpack("<I", f.read(4))
             val = read_val(t)
             arch = out.get("general.architecture")
+            if isinstance(val, list) and key.endswith(KV_LAYER_KEYS):
+                per_layer[key] = val
             if key in WANT_GENERIC or (arch and key.startswith(arch + ".")):
                 # head_count_kv / key_length / value_length are ARRAY-typed in GGUF. Every
                 # converter emits a single element, so collapse numeric arrays to element 0 —
@@ -143,6 +146,46 @@ def gguf_metadata(path: Path, limit_mb: int = 64):
                     out[key] = val
             if f.tell() > limit_mb << 20:
                 break
+    layout = kv_layout({**out, **per_layer})
+    if layout:
+        out["kv_layout"] = layout
+    return out
+
+# Per-layer arrays that decide how much KV cache a model needs.
+KV_LAYER_KEYS = (".attention.head_count_kv", ".attention.sliding_window_pattern")
+# llama.cpp's built-in pattern for architectures whose GGUF does not carry one (load_swa_pattern):
+# of every N layers, one keeps the full context and the others only a sliding window.
+_SWA_PATTERN = {"gemma2": 2, "gemma3": 6, "gpt-oss": 2, "cohere2": 4}
+
+def kv_layout(md: dict) -> dict | None:
+    """KV cells per token for models with sliding-window attention, or None for the rest.
+
+    Gemma 4 12B has 48 layers but only 8 cache the whole context; the other 40 keep the last
+    1,024 tokens. Counting all 48 in full overstated its cache about 25 times at 32k."""
+    arch = md.get("general.architecture") or ""
+    g = lambda k, d=0: md.get(f"{arch}.attention.{k}", d) or d
+    blocks, window = int(md.get(f"{arch}.block_count") or 0), int(g("sliding_window"))
+    if not blocks or not window:
+        return None
+    pat = md.get(f"{arch}.attention.sliding_window_pattern") or _SWA_PATTERN.get(arch)
+    if isinstance(pat, (list, tuple)) and len(pat) >= blocks:
+        swa = [bool(x) for x in pat[:blocks]]
+    elif isinstance(pat, int) and not isinstance(pat, bool) and pat > 1:
+        swa = [i % pat < pat - 1 for i in range(blocks)]
+    else:
+        return None
+    heads = g("head_count_kv") or g("head_count")
+    heads = list(heads) if isinstance(heads, (list, tuple)) else [heads]
+    embd, n_head = int(md.get(f"{arch}.embedding_length") or 0), g("head_count")
+    n_head = int(n_head[0] if isinstance(n_head, (list, tuple)) else n_head)
+    k = int(g("key_length") or (embd // n_head if n_head else 128))
+    v = int(g("value_length") or k)
+    ks, vs = int(g("key_length_swa") or k), int(g("value_length_swa") or v)
+    out = {"window": window, "k": 0, "v": 0, "k_swa": 0, "v_swa": 0}
+    for i in range(blocks - int(g("shared_kv_layers"))):      # the last ones reuse an earlier cache
+        h = int(heads[i] if i < len(heads) else heads[-1])
+        out["k_swa" if swa[i] else "k"] += h * (ks if swa[i] else k)
+        out["v_swa" if swa[i] else "v"] += h * (vs if swa[i] else v)
     return out
 
 QUANT_END_RE = re.compile(r"((?:IQ|TQ)\d_[0-9A-Z_]+|Q\d_[0-9A-Z_]+|MXFP4|BF16|FP16|F16|F32)$")
@@ -300,7 +343,7 @@ def scan_models():
                 "params": name_label, "ctx_len": md.get(f"{arch}.context_length", 0),
                 "blocks": blocks, "embd": embd, "n_head": n_head, "n_kv": n_kv,
                 "k_len": k_len, "v_len": v_len,
-                "attn_layers": attn_layers,
+                "attn_layers": attn_layers, "kv_layout": md.get("kv_layout"),
                 "experts": expert_count, "experts_used": expert_used,
                 "imatrix": bool(md.get("general.quantization_imatrix", False)),
                 "mmproj": mmproj,
@@ -409,7 +452,7 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
                   preset: str = "auto", ncmoe: int = 0,
                   vit: dict | None = None, srv_running: bool | None = None,
                   no_kv_offload: bool = False, ubatch: int = 512,
-                  own_pids: set | None = None, reclaim_pids=()) -> dict:
+                  own_pids: set | None = None, reclaim_pids=(), swa_full: bool = False) -> dict:
     """Estimate VRAM & RAM footprint in MB for loading `model_meta` with given launch settings.
 
     Weights: from the GGUF tensor table when the file is readable (routed experts vs the
@@ -467,7 +510,7 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
 
     # Vision projector overhead if present
     mm_mb = 0.0
-    if model_meta.get("mmproj") and (preset in ("vision", "igpu-vision") or model_meta.get("vl")):
+    if model_meta.get("mmproj"):          # build_args attaches it whenever it is there
         try:
             mm_mb = Path(model_meta["mmproj"]).stat().st_size / MB
         except OSError:
@@ -480,6 +523,11 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     # Only attention layers hold KV: hybrid recurrent stacks report fewer than block_count.
     kv_per_tok_bytes = attn_layers * n_kv * (k_len * kb + v_len * vb)
     kv_total_mb = (kv_per_tok_bytes * max(512, int(ctx))) / MB
+    lay = model_meta.get("kv_layout")
+    if lay:
+        cells = max(512, int(ctx))
+        swa = cells if swa_full else min(cells, lay["window"] * max(1, int(parallel)) + int(ubatch or 512))
+        kv_total_mb = ((lay["k"] * kb + lay["v"] * vb) * cells + (lay["k_swa"] * kb + lay["v_swa"] * vb) * swa) / MB
     if no_kv_offload:
         kv_vram_mb, kv_ram_mb = 0.0, kv_total_mb      # --no-kv-offload: KV stays in system RAM
     else:
@@ -506,7 +554,7 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
     if igpu:
         _, free_mib = igpu_device()
         budget_mb = free_mib or int(vit.get("mem", {}).get("total_gb", 16) * 1024 * 0.6)
-        device_label = "iGPU (780M)"
+        device_label = "Integrated GPU"
     elif "gpu" in vit and vit["gpu"].get("total_mb"):
         g = vit["gpu"]
         device_label = g.get("name", "dGPU VRAM")
@@ -569,93 +617,6 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
         "preset_resolved": preset,
         "eff_ngl": eff_ngl,
         "blocks": blocks,
-    }
-
-def recommend_model_config(model_meta: dict, target: str = "balanced") -> dict:
-    """Config optimization helper: computes optimal launch flags for a model given host hardware & goal."""
-    blocks = int(model_meta.get("blocks") or 32)
-    moe = bool(model_meta.get("moe"))
-    vl = bool(model_meta.get("vl") and model_meta.get("mmproj"))
-    native_ctx = int(model_meta.get("ctx_len") or 32768)
-    cores = os.cpu_count() or 8
-    phys_threads = max(4, min(16, cores // 2 if cores >= 12 else cores))
-    # Snapshot hardware state once: the overflow search below calls estimate_vram dozens
-    # of times, and each call would otherwise fork nvidia-smi and probe both /health.
-    vit = vitals()
-    srv_running = bool(MGR.status().get("running") or SMGR.status().get("running"))
-
-    # Determine optimal preset & KV quantization by target goal:
-    # target in ("speed", "balanced", "max_ctx", "low_vram")
-    if target == "speed":
-        ctk, ctv = "q8_0", "q8_0"
-        ctx = min(native_ctx or 16384, 16384)
-        parallel = 1
-    elif target == "max_ctx":
-        ctk, ctv = "q8_0", "q4_0"
-        ctx = min(native_ctx or 131072, 65536)
-        parallel = 1
-    elif target == "low_vram":
-        ctk, ctv = "q4_0", "q4_0"
-        ctx = min(native_ctx or 8192, 8192)
-        parallel = 1
-    else:  # balanced
-        ctk, ctv = "q8_0", "q8_0"
-        ctx = min(native_ctx or 32768, 32768 if model_meta.get("size", 0) < 16 * 1024**3 else 16384)
-        parallel = 2 if model_meta.get("size", 0) < 12 * 1024**3 else 1
-
-    preset = "vision" if vl else ("moe-split" if moe else "dense-gpu")
-    ngl = 99
-    ncmoe = 0
-    fit = estimate_vram(model_meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset="dense-gpu" if not vl else "vision", vit=vit, srv_running=srv_running)
-
-    notes = []
-    if not moe and fit["status"] == "fit":
-        preset = "vision" if vl else "dense-gpu"
-        notes.append(f"Full GPU offload (-ngl 99) fits in {fit['device']} ({fit['total_vram_mb']} / {fit['budget_mb']} MB).")
-    elif moe:
-        dense_fit = estimate_vram(model_meta, ctx=ctx, ngl=99, ctk=ctk, ctv=ctv, parallel=parallel, preset="dense-gpu", vit=vit, srv_running=srv_running)
-        if dense_fit["status"] == "fit" and target == "speed":
-            preset = "dense-gpu"
-            notes.append("All MoE experts fit in VRAM — using full GPU offload for maximum token generation speed.")
-        else:
-            preset = "moe-split"
-            phys_threads = max(8, min(24, cores - 2))
-            notes.append("MoE architecture detected — keeping attention & router on GPU and offloading FFN experts to CPU RAM.")
-    elif fit["status"] == "overflow":
-        # Binary search highest ngl or ctx that fits
-        if ctk != "q8_0" or ctv != "q4_0":
-            ctk, ctv = "q8_0", "q4_0"
-            fit = estimate_vram(model_meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, srv_running=srv_running)
-            notes.append("Enabled Q8_0 / Q4_0 KV cache quantization to halve KV memory footprint.")
-        if fit["status"] == "overflow" and ctx > 8192:
-            while ctx > 4096 and estimate_vram(model_meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, srv_running=srv_running)["status"] == "overflow":
-                ctx //= 2
-            notes.append(f"Scaled context window to {ctx:,} tokens to fit available VRAM.")
-        fit = estimate_vram(model_meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, srv_running=srv_running)
-        if fit["status"] == "overflow" and blocks > 0:
-            best_ngl = 0
-            for cand in range(blocks, -1, -1):
-                if estimate_vram(model_meta, ctx=ctx, ngl=cand, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, srv_running=srv_running)["status"] != "overflow":
-                    best_ngl = cand
-                    break
-            ngl = best_ngl
-            notes.append(f"Partial layer offload: {ngl}/{blocks} layers on GPU, remaining {blocks - ngl} in system RAM.")
-            fit = estimate_vram(model_meta, ctx=ctx, ngl=ngl, ctk=ctk, ctv=ctv, parallel=parallel, preset=preset, vit=vit, srv_running=srv_running)
-
-    notes.append("Flash Attention enabled (-fa on) for faster prefill and reduced KV overhead.")
-    draft = ""
-    if target == "speed" and model_meta.get("path"):
-        d = find_draft(model_meta["path"])
-        if d:
-            draft = d
-            notes.append("Draft/MTP file found beside the weights — speculative decoding "
-                         "enabled (--model-draft --spec-draft-n-max 16).")
-    return {
-        "preset": preset, "ctx": ctx, "ngl": ngl, "threads": phys_threads,
-        "fa": "on", "ctk": ctk, "ctv": ctv, "parallel": parallel,
-        "batch": 2048, "ubatch": 512, "ncmoe": ncmoe, "extra_args": "",
-        "draft": draft, "draft_max": 16, "jinja": "on",
-        "fit": fit, "notes": notes,
     }
 
 _igpu_cache = {"checked": 0.0, "tag": None, "free": 0}

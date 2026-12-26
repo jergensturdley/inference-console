@@ -14,7 +14,7 @@ from ..config import _save_config_secure, APP_DIR, BIN, CFG, CONFIG_PATH, HOME, 
 from ..procs import _lan_ip, _normalize_model_host, _redact_cmd, _signal_group, model_server_host
 from ..library import _model_cache, bin_caps
 from ..engines.avalon import AVALON_BIN
-from ..hardware import vitals
+from ..hardware import probe_engine_gpu, vitals
 from ..engines.strata import strata_bin, STRATA_INSTALL_CMD
 from ..auth import _save_sessions
 
@@ -247,6 +247,18 @@ def _llama_asset_name(sysname: str, machine: str, variant: str = "auto") -> str 
         return f"bin-ubuntu-vulkan-{arch}.tar.gz"
     return None
 
+def _cuda_asset(name: str, sysname: str, machine: str) -> bool:
+    arch = "arm64" if (machine or "").lower() in ("arm64", "aarch64") else "x64"
+    osname = "-win-" if sysname.startswith("win") else "-ubuntu-"
+    return osname in name and "-cuda-" in name and name.endswith((f"-{arch}.tar.gz", f"-{arch}.zip"))
+
+def _cudart_for(asset_name: str, assets: list[dict]) -> dict | None:
+    """The CUDA runtime libraries matching a CUDA build. Without them (or a CUDA toolkit) the
+    build starts but silently runs on the CPU."""
+    m = re.search(r"-bin-(.*-cuda-.*)$", asset_name)
+    return next((a for a in assets if a.get("name", "").startswith("cudart-") and m
+                 and a["name"].endswith("-bin-" + m.group(1))), None)
+
 def _pick_llama_asset(assets: list[dict], sysname: str, machine: str,
                       variant: str = "auto") -> dict | None:
     """assets = [{name, browser_download_url}]. cuda variants match any cuda build."""
@@ -255,12 +267,9 @@ def _pick_llama_asset(assets: list[dict], sysname: str, machine: str,
         return None
     names = [a.get("name", "") for a in assets]
     if variant.startswith("cuda"):
-        arch = "arm64" if (machine or "").lower() in ("arm64", "aarch64") else "x64"
-        toks = ("cuda", arch)
-        for n in names:
-            if n.startswith("llama-") and all(t in n for t in toks) and (n.endswith(".tar.gz") or n.endswith(".zip")):
-                return next(a for a in assets if a.get("name") == n)
-        return None
+        # sorted: the oldest CUDA runtime on offer works with the widest range of drivers
+        n = next(iter(sorted(n for n in names if n.startswith("llama-") and _cuda_asset(n, sysname, machine))), None)
+        return next((a for a in assets if a.get("name") == n), None)
     for a in assets:
         if a.get("name", "").endswith(want) and a["name"].startswith("llama-"):
             return a
@@ -281,7 +290,43 @@ def _latest_llama_release() -> tuple[str, dict] | None:
         _setup_log(f"llama.cpp: release lookup failed: {type(e).__name__}: {e}")
     return None
 
+def _unpack(archive: Path, dest: Path):
+    if archive.name.endswith(".tar.gz"):
+        with tarfile.open(archive, "r:gz") as tf:
+            tf.extractall(dest, filter="data")
+    else:
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(dest)
+    archive.unlink(missing_ok=True)
+
+def _setup_download(url: str, path: Path):
+    _setup_log(f"llama.cpp: downloading {path.name}")
+    got, last_report = 0, 0.0
+    with httpx.stream("GET", url, timeout=httpx.Timeout(30, read=300), follow_redirects=True) as r:
+        r.raise_for_status()
+        with open(path, "wb") as f:
+            for chunk in r.iter_bytes(1 << 16):
+                f.write(chunk)
+                got += len(chunk)
+                if time.time() - last_report > 2:
+                    last_report = time.time()
+                    _setup_log(f"  … {got / 2**20:.0f} MB")
+
 def _install_llama(variant: str = "auto"):
+    """auto picks CUDA for an NVIDIA card, and falls back to Vulkan if that build can't see it."""
+    nvidia = variant == "auto" and not sys.platform.startswith("darwin") and bool(shutil.which("nvidia-smi"))
+    if not nvidia:
+        return _install_llama_build(variant)
+    try:
+        _install_llama_build("cuda")
+        if probe_engine_gpu(ttl=0):
+            return
+        _setup_log("llama.cpp: the CUDA build does not see the graphics card, trying the Vulkan build")
+    except HTTPException as e:
+        _setup_log(f"llama.cpp: no CUDA build ({e.detail}), using the Vulkan build")
+    _install_llama_build("vulkan")
+
+def _install_llama_build(variant: str):
     rel = _latest_llama_release()
     if not rel:
         raise HTTPException(503, "could not reach the llama.cpp releases API")
@@ -291,43 +336,32 @@ def _install_llama(variant: str = "auto"):
     if not asset or not asset.get("browser_download_url"):
         raise HTTPException(400, f"no llama.cpp build for {sys.platform}/{platform.machine()} variant={variant}")
     name = asset["name"]
-    dest = APP_DIR / f"llama-{tag}"
+    dest = APP_DIR / f"llama-{tag}{'-cuda' if variant.startswith('cuda') else ''}"
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
     archive = dest / name
-    _setup_log(f"llama.cpp: downloading {name}")
-    got = 0
-    last_report = 0.0
-    with httpx.stream("GET", asset["browser_download_url"], timeout=httpx.Timeout(30, read=300),
-                      follow_redirects=True) as r:
-        r.raise_for_status()
-        with open(archive, "wb") as f:
-            for chunk in r.iter_bytes(1 << 16):
-                f.write(chunk)
-                got += len(chunk)
-                if time.time() - last_report > 2:
-                    last_report = time.time()
-                    _setup_log(f"  … {got / 2**20:.0f} MB")
+    _setup_download(asset["browser_download_url"], archive)
     _setup_log(f"llama.cpp: extracting into {dest}")
-    if name.endswith(".tar.gz"):
-        with tarfile.open(archive, "r:gz") as tf:
-            tf.extractall(dest, filter="data")
-    else:
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)
-    archive.unlink(missing_ok=True)
+    _unpack(archive, dest)
     exe = "llama-server.exe" if sys.platform.startswith("win") else "llama-server"
     hits = [p for p in dest.rglob(exe) if p.is_file()]
     if not hits:
         raise HTTPException(500, "archive extracted but no llama-server binary found")
     binary = hits[0]
     binary.chmod(0o755)
+    rt = _cudart_for(name, assets)
+    if rt:                                  # next to the binary, where its loader looks first
+        _setup_download(rt["browser_download_url"], binary.parent / rt["name"])
+        _unpack(binary.parent / rt["name"], binary.parent)
     CFG["server_binary"] = str(binary)
     _save_config_secure()
     caps = bin_caps(str(binary))
     _setup_log(f"llama.cpp: installed {caps.get('version') or tag} at {binary}")
     _setup_log("server_binary updated in config — the llama.cpp tab now uses this build")
+    gpu = probe_engine_gpu(ttl=0)
+    _setup_log(f"llama.cpp: will run on {gpu['name']}" if gpu
+               else "llama.cpp: no graphics card found by this build, models will run on the processor")
 
 def _setup_stream(argv: list[str], cwd: str, env: dict | None = None):
     """Run a long setup command, logging each line as it comes. It gets its own process group so
@@ -421,6 +455,17 @@ def _cached_release():
         c.update(rel=_latest_llama_release(), ts=time.time())
     return c["rel"]
 
+def llama_update_known() -> bool:
+    """Whether a newer llama.cpp is known, from the cached lookup only: never goes online."""
+    rel = _release_cache["rel"]
+    return bool(rel) and _build_differs(rel[0], bin_caps(CFG.get("server_binary", BIN)))
+
+def _build_differs(tag: str, caps: dict) -> bool:
+    # Release tags look like "b12430"; `--version` reports "build 12430" —
+    # compare the build number, not the raw tag substring.
+    build = re.sub(r"^[A-Za-z]+", "", tag or "")
+    return bool(caps.get("exists") and build and build not in (caps.get("version") or ""))
+
 @router.get("/api/setup/status")
 def api_setup_status():
     bin_path = CFG.get("server_binary", BIN)
@@ -431,10 +476,7 @@ def api_setup_status():
         rel = _cached_release()
         if rel:
             latest = rel[0]
-            # Release tags look like "b12430"; `--version` reports "build 12430" —
-            # compare the build number, not the raw tag substring.
-            build = re.sub(r"^[A-Za-z]+", "", latest or "")
-            updatable = bool(build and build not in (caps.get("version") or ""))
+            updatable = _build_differs(latest, caps)
     sbin = strata_bin()
     return {
         "llama": {"installed": bool(caps.get("exists")), "binary": bin_path,

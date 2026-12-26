@@ -13,7 +13,7 @@ PORT = int(os.environ.get("INFER_CONSOLE_PORT") or os.environ.get("LFM_PANEL_POR
 CHILD_PORTS = list(range(8830, 8840))
 
 DEFAULT_CONFIG = {
-    "model_dirs": [str(HOME / "models/lfm3")],
+    "model_dirs": [str(HOME / "models")],
     "server_binary": BIN,
     "ctx": 8192,
     "port_base": 8830,

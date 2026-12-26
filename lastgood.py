@@ -816,7 +816,9 @@ class Watcher:
             what = f"{s.get('engine') or 'engine'} / {s.get('goal') or 'tune'}"
             if cur[1] == "done":
                 best = s.get("best") or {}
-                notify.send("tune_done", "Auto-tune finished", f"{what}: winner {best.get('label') or '?'}"
+                rep = s.get("report") or {}
+                notify.send("tune_done", "Auto-tune finished", ". ".join([rep["headline"], *rep["gains"]]) if rep else
+                            f"{what}: winner {best.get('label') or '?'}"
                             + (f" (score {best.get('score')})" if best.get("score") is not None else ""))
             elif cur[1] == "failed":
                 notify.send("tune_failed", "Auto-tune failed",

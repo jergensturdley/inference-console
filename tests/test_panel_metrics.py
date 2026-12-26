@@ -73,6 +73,20 @@ def gguf(path: Path, arch="qwen3moe", kv=None, file_type=10):
     return path
 
 
+def optimize(meta, target):
+    """The launch dialog's optimizer route, for one model."""
+    host = panel.OPT_AGENT.host
+    ov = (panel.scan_models, host.scan_models, host.vitals, host.mgr, dict(panel._srv_seen))
+    panel.scan_models = host.scan_models = lambda: {"models": [meta], "mmproj": []}
+    host.vitals, host.mgr = panel.vitals, panel.MGR
+    panel._srv_seen.update(ts=time.time(), running=False)
+    try:
+        return panel.api_model_optimize(panel.OptimizeBody(path=meta["path"], target=target))
+    finally:
+        panel.scan_models, host.scan_models, host.vitals, host.mgr = ov[:4]
+        panel._srv_seen.update(ov[4])
+
+
 # ---------------------------------------------------------------- GGUF parsing
 def test_gguf_array_kv_collapsed():
     p = gguf(MODELS_DIR / "synth-a.gguf")
@@ -258,9 +272,9 @@ def test_optimizer_does_not_refork_per_candidate():
     ov = (panel.vitals, panel.MGR, panel.SMGR)
     panel.vitals, panel.MGR, panel.SMGR = fake_vitals, St(), St()
     try:
-        meta = {"size": 40 * 1024**3, "blocks": 64, "n_kv": 8, "k_len": 128, "v_len": 128,
-                "moe": False, "vl": False, "mmproj": None, "ctx_len": 131072}
-        rec = panel.recommend_model_config(meta, "balanced")
+        meta = {"path": "/m/big.gguf", "name": "big", "size": 40 * 1024**3, "blocks": 64, "n_kv": 8, "k_len": 128,
+                "v_len": 128, "moe": False, "vl": False, "mmproj": None, "ctx_len": 131072}
+        rec = optimize(meta, "balanced")
         assert calls["vit"] == 1, f"optimizer forked nvidia-smi {calls['vit']} times, expected 1"
         assert rec["fit"]["status"] in ("fit", "tight", "overflow")
         assert 0 <= rec["ngl"] <= 64
@@ -1245,11 +1259,11 @@ def test_optimizer_speed_target_enables_found_draft():
     panel.vitals = lambda refresh=False: VIT_24G
     panel.MGR, panel.SMGR = St, St
     try:
-        rec = panel.recommend_model_config(meta, "speed")
+        rec = optimize(meta, "speed")
         assert rec["draft"] == str(d / "mtp-Qwen3-Spec.gguf")
-        assert rec["draft_max"] == 16
+        assert rec["draft_max"] == 3          # an MTP head predicts a few tokens ahead
         assert any("speculative" in n for n in rec["notes"])
-        rec = panel.recommend_model_config(meta, "balanced")
+        rec = optimize(meta, "low_vram")
         assert rec["draft"] == ""
     finally:
         panel.vitals, panel.MGR, panel.SMGR = ov

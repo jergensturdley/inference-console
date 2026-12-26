@@ -390,7 +390,7 @@ def test_docs_oracle_and_deterministic_sidebar_chat(tmp_path):
     assert "moe" in doc["guides"]
 
     resp = agent.chat("Optimize llama.cpp for fastest speed", engine="llama")
-    assert "LLAMA recommendation" in resp["reply"]
+    assert "settings for Qwen3-80B-MoE-Q4_K_M" in resp["reply"]
     assert any(a["type"] == "apply" for a in resp["actions"])
     assert any(a["type"] == "start_tune" for a in resp["actions"])
 
@@ -624,7 +624,7 @@ def test_maya_advise_apply_checkpoint_restore_and_diagnose(tmp_path):
 
     # 5. Sidebar chat recognizes Maya
     chat_r = agent.chat("Optimize Maya for fastest speed")
-    assert "MAYA recommendation" in chat_r["reply"]
+    assert "settings for Qwen3-Maya-MoE" in chat_r["reply"]
     assert any(a["engine"] == "maya" for a in chat_r["actions"])
 
 
@@ -856,7 +856,7 @@ def test_agent_action_templates_execution_and_auto_pull(tmp_path):
     assert "Qwen3-80B-MoE-Q4_K_M" in r_lm["reply"]
 
     r_opt = agent.chat(action_id="optimize_engine", params={"engine": "llama", "goal": "fastest"})
-    assert "LLAMA recommendation" in r_opt["reply"]
+    assert "settings for Qwen3-80B-MoE-Q4_K_M" in r_opt["reply"]
     assert any(a["type"] == "apply" for a in r_opt["actions"])
 
     r_stop = agent.chat(action_id="stop_all_engines")
@@ -958,7 +958,7 @@ def test_agent_chat_preserves_context_on_action_menu_followups(tmp_path, monkeyp
 
     # 4. Action menu Optimize Engine -> follow-up "apply it" applies the exact config
     r4 = agent.chat(action_id="optimize_engine", params={"engine": "llama", "goal": "fastest"})
-    assert "LLAMA recommendation" in r4["reply"]
+    assert "settings for Qwen3-80B-MoE-Q4_K_M" in r4["reply"]
     r5 = agent.chat("apply it")
     assert "Applied & launched" in r5["reply"]
     assert any(c[0] == "llama" for c in mgr_calls)

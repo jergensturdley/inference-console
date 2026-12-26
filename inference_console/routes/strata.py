@@ -65,8 +65,9 @@ def _strata_server_key() -> dict:
 
 def with_strata_key(tgt):
     """A local chat target with Strata's own key filled in, for the panel's Chat and benchmarks. Those
-    two routes call this and nothing else does: _chat_target() also feeds the agent, the proxy and
-    status polls, and agent configs must never get a key nobody put there. It is asked for on every
+    two routes call this: _chat_target() also feeds the agent and status polls, and agent configs
+    must never get a key nobody put there. The proxy asks for it itself, and only while strangers
+    can't use the proxy (ProxyService._fill_strata_key). It is asked for on every
     use and never stored. A strata_api_key from Settings still wins."""
     if not tgt or tgt[1] or not isinstance(tgt[0], int):
         return tgt

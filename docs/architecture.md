@@ -18,7 +18,10 @@ inference_console/routes/         API routes per area: llama, avalon, strata, ma
 web/index.html, web/login.html    page shells ({{asset:NAME}} links to web/static)
 web/static/                       app.css, app.js, login.css, login.js
 optimizer_agent.py                hybrid engine-config optimization agent
+agent_plain.py                    the agent's plain-language layer: tune report, checkup, glossary
 agent_memory.py                   agent presets, checkpoints, persistent memory
+quickstart.py                     Home: model suggestions for this computer, one-click setup job
+start.sh                          creates venv/, installs requirements, starts the panel
 thermal_guard.py                  graduated GPU thermal & VRAM guard
 proxy.py                          stable /v1 proxy and request inspector
 remote_engines.py                 remote llama-server hosts and --rpc
@@ -46,6 +49,9 @@ tests/test_panel_maya.py          Maya discovery, start/stop, telemetry parsing
 tests/test_optimizer_agent.py     advisor, auto-tune, memory, provider presets
 tests/test_eval_bench.py          eval registry, break/verify, edit protocol, guards
 tests/test_panel_eval_api.py      eval HTTP surface incl. the threaded run
+tests/test_quickstart.py          device detection, model choice per machine, the setup job
+tests/test_agent_plain.py         tune report, checkup, beginner questions
+tests/test_plain_ui.py            every setting has a help text, no action was lost
 tests/test_web_assets.py          web/ assets: node --check, /static serving, cache headers
 tests/test_package_facade.py      panel.py facade: one namespace, patch forwarding, flat routes
 ~/.config/inference-console/      config.json
@@ -71,6 +77,7 @@ regenerates `docs/img/` from it.
 
 ```bash
 python scripts/demo_server.py            # http://127.0.0.1:8899/demo-login
+python scripts/demo_server.py --fresh    # a new install, to walk through quick setup
 python scripts/docs_screenshots.py
 ```
 
