@@ -23,7 +23,10 @@ by engine, and the command palette has the same launches.
   whether the button is offered: a refused model says **Strata can't run this**,
   and clicking that shows Strata's own reason. The answer is kept for an hour or
   until the file changes; Rescan asks again. The plan runs once more before a
-  launch, so a download is asked about.
+  launch, so a download is asked about. If another program holds port 8080, the
+  launch takes the next free port up to 8085. Chat and benchmarks ask Strata for
+  its API key when they need it; the key is not stored, and the agent, the proxy
+  and synced agent configs only get one you set in Settings.
 - **Avalon** pins the pack as its target and starts the selected profile. If the
   load fails, the previous target is selected again (it is not restarted).
 - **Maya** starts the config that uses the model. If there is none, **Set up for

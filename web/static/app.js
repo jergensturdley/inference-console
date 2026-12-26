@@ -279,8 +279,11 @@ async function loadEngineModels(refresh){
   renderModels();
 }
 const engOf=m=>(ENG&&ENG.by_path&&ENG.by_path[m.path])||{llama:null,engines:[]};
-const engRunning=x=>!!(x.engine==='maya'&&x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config);
-function engBtnText(x){return engRunning(x)?(MAYA.state==='ready'?'Running in Maya':'Loading in Maya…'):x.state==='setup'?'Set up for '+ENG_NAME[x.engine]+'…':'Load in '+ENG_NAME[x.engine]}
+// Strata names only a profile; the panel adds the form it launched, which is what a row carries.
+const engRunning=x=>x.engine==='maya'?!!(x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config)
+  :x.engine==='strata'&&!x.refused&&!!(x.form&&STRATA&&STRATA.running&&STRATA.form)&&['family','model','model_path'].every(k=>String(x.form[k]||'').toLowerCase()===String(STRATA.form[k]||'').toLowerCase());
+const engReady=x=>x.engine==='maya'?MAYA.state==='ready':STRATA.health==='ready';
+function engBtnText(x){return engRunning(x)?(engReady(x)?'Running in '+ENG_NAME[x.engine]:'Loading in '+ENG_NAME[x.engine]+'…'):x.state==='setup'?'Set up for '+ENG_NAME[x.engine]+'…':'Load in '+ENG_NAME[x.engine]}
 // ref: "path|index" for a library row, "extra|index" for the list below it
 function engBtnHtml(x,ref,primary){
   // a library row has no room for the reason: the button shows it
@@ -946,7 +949,8 @@ async function pollEngines(force){
   const get=(t,u,set)=>force||tab!==t?api(u).then(set).catch(()=>{}):null;
   await Promise.all([get('strata','/api/strata/status',s=>{STRATA=s}),get('avalon','/api/avalon/status',s=>{AV=s}),get('maya','/api/maya/status',s=>{MAYA=s})]);
   drawHeader();drawChatTarget();
-  const run=MAYA&&MAYA.running&&MAYA.config_path?MAYA.config_path+'|'+MAYA.state:'';   // library rows show which Maya config loads or runs
+  const run=(MAYA&&MAYA.running&&MAYA.config_path?MAYA.config_path+'|'+MAYA.state:'')   // library rows show what loads or runs
+    +(STRATA&&STRATA.running&&STRATA.form?JSON.stringify(STRATA.form)+STRATA.health:'');
   if(run!==ENG_ROW){ENG_ROW=run;renderModels()}
 }
 let ENG_ROW='';
@@ -1951,7 +1955,7 @@ async function stLaunchConfirm(form,btn,name){
       return post('/api/strata/launch',body).finally(()=>clearTimeout(t));
     });
     if(r.state){STRATA=r.state;drawStrata(STRATA)}
-    toast('Strata launched'+(name||form.preset?': '+(name||form.preset):''),'ok');
+    toast('Strata launched'+(name||form.preset?': '+(name||form.preset):'')+(r.moved_port?' on port '+r.moved_port+', because another program uses 8080':''),'ok',r.moved_port?9000:undefined);
     pollStatus(true);loadStrataPresets();
   }catch(e){if(!btn)throw e;if(!e.cancelled)toast('Strata launch failed: '+e.message,'err',15000)}
   finally{if(btn){btn.disabled=false;btn.textContent=old}}

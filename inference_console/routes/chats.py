@@ -17,6 +17,7 @@ from ..routing import RouteTable
 from ..config import _atomic_write, APP_DIR
 from ..engines.llama import MGR
 from ..engines.targets import _chat_target
+from .strata import with_strata_key
 
 router = RouteTable()
 stream_router = RouteTable()
@@ -139,6 +140,7 @@ async def api_chat(req: Request):
     tgt = await run_in_threadpool(_chat_target, target) if target else await run_in_threadpool(_chat_target)
     if not tgt:
         raise HTTPException(409, "no model ready — load one in the Models, Strata, Avalon, or Maya tab")
+    tgt = await run_in_threadpool(with_strata_key, tgt)
     MGR.touch()
     port, key = tgt
     body = await req.json()
