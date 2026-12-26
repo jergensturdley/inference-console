@@ -11,7 +11,7 @@ from ..routing import RouteTable
 from ..config import _save_config_secure, CFG
 from ..procs import _engine_locked, _lan_ip, _redact_cmd, unit_log_for_port
 from ..library import SPLIT_RE
-from ..engines.avalon import (_avalon_scan, _clean_tune, _avalon_target, _avalon_target_invalidate, AVALON_BIN,
+from ..engines.avalon import (_avalon_scan, _clean_tune, _avalon_target, _pin_avalon_model, AVALON_BIN,
                               AVALON_PORT, AVALON_PROFILES, SMGR)
 
 router = RouteTable()
@@ -42,11 +42,9 @@ def api_avalon_target_set(b: AvalonTargetBody):
         p = Path(b.model).expanduser()
         if not p.is_file():
             raise HTTPException(404, f"model not found: {b.model}")
-        CFG["avalon_model"] = str(p)
+        _pin_avalon_model(str(p))
     else:
-        CFG["avalon_model"] = ""
-    _save_config_secure()
-    _avalon_target_invalidate()
+        _pin_avalon_model("")
     tgt = _avalon_target()
     return {"ok": True, "model": CFG["avalon_model"], "base": tgt["base"],
             "has_draft": bool(tgt.get("draft"))}
@@ -102,10 +100,24 @@ def api_avalon_log():
 class AvalonStartBody(BaseModel):
     profile: str
     tune: dict | None = None
+    model: str | None = None     # select this pack for the launch (absent = the current one)
+
+@_engine_locked
+def _start_with_model(model: str | None, profile: str, tune: dict | None):
+    """Select `model` and start it. If it cannot start, or dies while loading, the selection goes back."""
+    if not model or str(_avalon_target()["model"] or "") == model:
+        return SMGR.start(profile, tune)
+    previous = CFG.get("avalon_model") or ""
+    api_avalon_target_set(AvalonTargetBody(model=model))
+    try:
+        return SMGR.start(profile, tune, previous=previous)
+    except Exception:
+        _pin_avalon_model(previous)
+        raise
 
 @router.post("/api/avalon/start")
 def api_avalon_start(b: AvalonStartBody):
-    return SMGR.start(b.profile, b.tune)
+    return _start_with_model(b.model, b.profile, b.tune)
 
 class AvalonTuneBody(BaseModel):
     profile: str = "flagship"
@@ -188,10 +200,8 @@ def api_avalon_snapshot_launch(b: AvalonSnapLaunchBody):
     snap = next((s for s in _snap_list() if s.get("id") == b.id), None)
     if not snap:
         raise HTTPException(404, "snapshot not found")
-    model = snap.get("model")      # absent in snapshots saved before the pack was recorded
-    if model and str(_avalon_target()["model"] or "") != model:
-        api_avalon_target_set(AvalonTargetBody(model=model))
-    return SMGR.start(snap["profile"], snap.get("tune"))
+    # "model" is absent in snapshots saved before the pack was recorded
+    return _start_with_model(snap.get("model"), snap["profile"], snap.get("tune"))
 
 @router.delete("/api/avalon/snapshots/{sid}")
 def api_avalon_snapshot_delete(sid: str):

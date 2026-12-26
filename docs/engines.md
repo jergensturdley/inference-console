@@ -21,7 +21,8 @@ by engine, and the command palette has the same launches.
 
 - **Strata** uses the file where it is (`--model-path`). Its read-only plan runs
   first, so a refusal shows Strata's own reason and a download is asked about.
-- **Avalon** pins the pack as its target and starts the selected profile.
+- **Avalon** pins the pack as its target and starts the selected profile. If the
+  load fails, the previous target is selected again (it is not restarted).
 - **Maya** starts the config that uses the model. If there is none, **Set up for
   Maya** runs Maya's own `--setup` on your files as a background job, without a
   model download. Follow or cancel it under **Settings > Engine setup**; when

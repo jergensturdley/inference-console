@@ -260,9 +260,84 @@ def test_avalon_snapshot_relaunches_its_own_pack(env, monkeypatch):
     snap = env.c.post("/api/avalon/snapshots", json={"name": "s", "profile": "compact", "tune": {}}).json()
     env.c.post("/api/avalon/target", json={"model": str(two)})
     started = []
-    monkeypatch.setattr(panel.SMGR, "start", lambda prof, tune=None: started.append(str(panel._avalon_target()["model"])) or {})
+    monkeypatch.setattr(panel.SMGR, "start", lambda prof, tune=None, previous=None: started.append(str(panel._avalon_target()["model"])) or {})
     assert env.c.post("/api/avalon/snapshots/launch", json={"id": snap["id"]}).status_code == 200
     assert started == [str(one)]
+
+
+@pytest.fixture()
+def packs(env, monkeypatch):
+    """Two packs, the first selected, and an Avalon that dies while loading the second one."""
+    one, bad = (gguf(env.lib / n / f"Flash-Next-{n}.gguf", "qwen4exp") for n in ("One", "Bad"))
+    exe = env.tmp / "avalon"
+    exe.write_text(f"#!{sys.executable}\nimport sys, time\ntime.sleep(0.3 if 'Bad' in ' '.join(sys.argv) else 60)\nsys.exit('out of memory')\n")
+    exe.chmod(0o755)
+    health = {"state": "loading"}
+    monkeypatch.setattr(panel, "AVALON_BIN", str(exe))
+    monkeypatch.setattr(panel, "AVALON_STATE_PATH", env.tmp / "avalon-state.json")
+    monkeypatch.setattr(panel, "AVALON_LOG_PATH", env.tmp / "avalon.log")
+    monkeypatch.setattr(panel.AvalonManager, "_gpu_conflict", staticmethod(lambda: False))
+    monkeypatch.setattr(panel.AvalonManager, "_port_free", staticmethod(lambda: True))
+    monkeypatch.setattr(panel.SMGR, "_health", lambda timeout=1.5: (health["state"] if panel.SMGR.info else "down", {}))
+    panel.SMGR.proc, panel.SMGR.info, panel.SMGR.last_exit = None, {}, None
+    env.c.post("/api/avalon/target", json={"model": str(one)})
+    yield type("Packs", (), dict(one=str(one), bad=str(bad), health=health, exe=exe))
+    panel.SMGR.stop()
+    panel.SMGR.last_exit = None
+
+
+def wait_exit():
+    for _ in range(100):
+        st = panel.SMGR.status()
+        if not st["running"]:
+            return st
+        time.sleep(0.05)
+    raise AssertionError("Avalon did not exit")
+
+
+@pytest.mark.parametrize("how", ["button", "snapshot"])
+def test_failed_load_reselects_the_previous_pack(env, packs, how):
+    if how == "button":
+        r = env.c.post("/api/avalon/start", json={"profile": "compact", "model": packs.bad})
+    else:
+        panel.CFG["avalon_snapshots"] = [{"id": "x", "profile": "compact", "tune": {}, "model": packs.bad}]
+        r = env.c.post("/api/avalon/snapshots/launch", json={"id": "x"})
+    assert r.status_code == 200, r.text
+    assert panel.CFG["avalon_model"] == packs.bad
+    st = wait_exit()
+    assert panel.CFG["avalon_model"] == packs.one
+    assert st["last_exit"]["reselected"] == "Flash-Next-One" and "out of memory" in " ".join(st["last_exit"]["tail"])
+
+
+def test_failed_load_from_auto_goes_back_to_auto(env, packs):
+    env.c.post("/api/avalon/target", json={"model": ""})
+    os.utime(packs.one, (time.time() + 60,) * 2)       # newest, so auto means this one
+    panel._avalon_target_invalidate()
+    env.c.post("/api/avalon/start", json={"profile": "compact", "model": packs.bad})
+    wait_exit()
+    assert panel.CFG["avalon_model"] == ""
+
+
+def test_selection_stays_when_the_load_was_fine_or_the_user_chose(env, packs):
+    start = {"profile": "compact", "model": packs.bad}
+    packs.health["state"] = "ready"                    # served, then died later: not a failed load
+    env.c.post("/api/avalon/start", json=start)
+    wait_exit()
+    assert panel.CFG["avalon_model"] == packs.bad
+    packs.health["state"] = "loading"                  # picked by hand on the Avalon tab: keep it to tune and retry
+    env.c.post("/api/avalon/start", json={"profile": "compact"})
+    wait_exit()
+    assert panel.CFG["avalon_model"] == packs.bad
+    env.c.post("/api/avalon/target", json={"model": packs.one})
+    env.c.post("/api/avalon/start", json=start)        # cancelled by the user: not a failure either
+    assert env.c.post("/api/avalon/stop").json()["stopped"] is True
+    assert panel.CFG["avalon_model"] == packs.bad
+
+
+def test_refused_start_reselects_at_once(env, packs):
+    packs.exe.unlink()
+    r = env.c.post("/api/avalon/start", json={"profile": "compact", "model": packs.bad})
+    assert r.status_code == 503 and panel.CFG["avalon_model"] == packs.one
 
 
 def test_vram_conflict_names_the_holder(monkeypatch):

@@ -34,6 +34,12 @@ _avalon_cache: dict = {"at": 0.0, "target": None}
 def _avalon_target_invalidate():
     _avalon_cache["at"] = 0.0
 
+def _pin_avalon_model(model: str):
+    """Select the pack Avalon runs ("" = auto)."""
+    CFG["avalon_model"] = model
+    _save_config_secure()
+    _avalon_target_invalidate()
+
 def _avalon_scan() -> list:
     """All complete Flash-Next packs in the model dirs, newest first.
     Complete = split packs have every -of-N shard; partial packs are invisible."""
@@ -282,6 +288,11 @@ class AvalonManager:
                     lines = _tail_file_lines(Path(lp), 200) if lp and Path(lp).exists() else list(self.logbuf)
                     self.last_exit = {"rc": rc, "ts": time.time(), "model": st.get("model") or "",
                                       "profile": st.get("profile"), "tail": _exit_tail(lines)}
+                    # Never became ready: undo the selection this launch made, unless it changed since.
+                    if st.get("previous") is not None and not st.get("ready") and CFG.get("avalon_model") == st.get("model"):
+                        _pin_avalon_model(st["previous"])
+                        self.last_exit["reselected"] = _avalon_target()["base"]
+                        self.log(f"load failed: selected {self.last_exit['reselected'] or 'auto'} again")
                 self.proc, self.info = None, {}
                 AVALON_STATE_PATH.unlink(missing_ok=True)
                 st = {}
@@ -295,6 +306,8 @@ class AvalonManager:
             if warn:
                 out["gpu_warning"] = warn
             return out
+        if st and state == "ready":
+            st["ready"] = True
         out = {
             "running": True, "state": state,
             "pid": st.get("pid"), "profile": st.get("profile"), "port": AVALON_PORT,
@@ -362,7 +375,8 @@ class AvalonManager:
         return args
 
     @_engine_locked
-    def start(self, profile: str, tune: dict | None = None):
+    def start(self, profile: str, tune: dict | None = None, previous: str | None = None):
+        """`previous`: the selection to go back to if this load dies before it is ready (None = keep)."""
         opt = globals().get("OPT_AGENT")
         if opt is not None and getattr(opt, "thermal_lockout", False):
             raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
@@ -409,7 +423,7 @@ class AvalonManager:
         self._start_follower(AVALON_LOG_PATH, 0, self.proc, self.proc.pid)
         self.info = {"profile": profile, "pid": self.proc.pid, "cmd": _redact_cmd(cmd_str),
                      "host": _host_from_cmd(cmd_str), "model": str(tgt["model"]),
-                     "log": str(AVALON_LOG_PATH),
+                     "log": str(AVALON_LOG_PATH), "previous": previous,
                      "started_at": time.time(), "adopted": False}
         self._save_state()
         return self.status()

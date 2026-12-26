@@ -323,11 +323,8 @@ async function engLaunch(x,name,btn){
 }
 async function avLaunchPack(path,name){
   if(AV&&AV.running&&!await confirmDlg('Replace the Avalon model','Stop Avalon'+(AV.model?' (<b>'+esc(String(AV.model).split('/').pop())+'</b>)':'')+' and load <b>'+esc(name)+'</b>?<br><br>Requests in flight are interrupted.','Stop & load',true))throw cancelled();
-  const t=await api('/api/avalon/targets'),was=((t.targets||[]).find(z=>z.current)||{}).path||'';
-  await post('/api/avalon/target',{model:path});
   const prof=ASEL||'flagship';
-  try{await withConflictRetry(()=>post('/api/avalon/start',{profile:prof}))}
-  catch(e){await post('/api/avalon/target',{model:was}).catch(()=>{});throw e}
+  await withConflictRetry(()=>post('/api/avalon/start',{profile:prof,model:path}));   // reselects the old pack if this fails
   AV_TGT_SIG='';
   toast('Avalon is loading '+name+' ('+((ALIST||[]).find(p=>p.key===prof)||{label:prof}).label+')','ok',6000,{actions:[{label:'Open Avalon',run:()=>setTab('avalon')}]});
 }
@@ -413,7 +410,7 @@ function modelRow(m,i){
     +'<div class="tags">'+tags.join('')+'</div></div>'
     +'<span class="num mq">'+esc(m.quant)+'</span>'
     +'<span class="num ms">'+esc(m.size_h)+'</span>'
-    +fitCellHtml(m.fit)
+    +fitCellHtml(eng.llama===false?null:m.fit)   // the estimate is llama.cpp's: wrong for a model it cannot load
     +'<span class="num mspd" title="'+(tps?'Last benchmark':'Not benchmarked yet')+'">'+(tps?esc(tps)+' t/s':'—')+'</span>'
     +'<div class="acts">'
     +(lead>=0?engBtnHtml(eng.engines[lead],m.path+'|'+lead,true)
@@ -960,7 +957,8 @@ function noteEngineStates(){
     if(now==='ready'){playReadyChime();toast(ENG_NAME[t]+' ready'+(name?': '+name:'')+(s.port?' on :'+s.port:''),'ok',4500)}
     else if(Date.now()-USER_STOP_AT>20000){   // a stop we asked for is not a crash
       const le=s.last_exit||{},why=le.error||exitHeadline(le);
-      toast(ENG_NAME[t]+' stopped while loading'+(why?': '+String(why).slice(0,220):''),'err',0,{sticky:true,actions:[{label:'Open log',run:()=>setTab(t)}]});
+      if(t==='avalon')AV_TGT_SIG='';   // the server may have reselected the previous pack
+      toast(ENG_NAME[t]+' stopped while loading'+(why?': '+String(why).slice(0,220):'')+(le.reselected?'. Selected '+le.reselected+' again.':''),'err',0,{sticky:true,actions:[{label:'Open log',run:()=>setTab(t)}]});
     }
   }
 }
