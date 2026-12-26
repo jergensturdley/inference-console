@@ -11,9 +11,10 @@ from ..routing import RouteTable
 from ..config import _save_config_secure, CFG
 from ..procs import _engine_locked, _redact_cmd, ENGINE_LOCK, unit_log_for_port
 from ..hardware import _gpu_busy
-from ..engines.strata import (_parse_ctx_words, _strata_port, _strata_remember, _strata_run,
-                              strata_bin, strata_build_args, STRATA_INSTALL_CMD, STRATA_LOG,
-                              strata_log, strata_presets, strata_status, StrataLaunchBody)
+from ..engines.strata import (_parse_ctx_words, _strata_form, _strata_launching, _strata_port,
+                              _strata_remember, _strata_run, _strata_why, strata_bin, strata_build_args,
+                              STRATA_DEFAULT_PORT, STRATA_INSTALL_CMD, STRATA_LOG, strata_log,
+                              strata_other_port, strata_presets, strata_status, StrataLaunchBody)
 
 # Defined in modules that load after this one. panel.py binds them (_late_bind) as soon
 # as they exist, so call sites resolve them at call time exactly as in the single file.
@@ -43,34 +44,48 @@ def api_strata_preset_delete(b: StrataPresetDeleteBody):
         raise HTTPException(400, "preset name required")
     r = _strata_run(["launch", "--delete-preset", name, "--output", "json"], timeout=30)
     if not r["ok"]:
-        raise HTTPException(502, _redact_cmd(r["error"] or r["stderr"] or r["stdout"] or "delete-preset failed"))
+        raise HTTPException(502, _strata_why(r, "delete-preset failed"))
     strata_log(f"deleted preset {name}")
     return {"deleted": name, **strata_presets()}
+
+def _strata_server_key() -> dict:
+    """The running Strata's own key: {"key", "source": launch | unit, "open": the unit has none, "error"}."""
+    err = ""
+    if strata_bin():
+        r = _strata_run(["launch", "--show-key"], timeout=15)
+        key = (r["stdout"] or "").strip().splitlines()[-1] if r["ok"] and r["stdout"] else ""
+        if key:
+            return {"key": key, "source": "launch", "open": False, "error": ""}
+        err = r["error"] or r["stderr"]
+    # A server the panel did not launch (the strata-server systemd unit): its key is
+    # on its command line or in its run config, and "none" is a real answer there.
+    from .. import strata_profiles
+    u = strata_profiles.unit_api_key()
+    return {"key": u["key"], "source": "unit" if u["found"] else "launch", "open": u["found"] and not u["key"], "error": err}
+
+def with_strata_key(tgt):
+    """A local chat target with Strata's own key filled in, for the panel's Chat and benchmarks. Those
+    two routes call this and nothing else does: _chat_target() also feeds the agent, the proxy and
+    status polls, and agent configs must never get a key nobody put there. It is asked for on every
+    use and never stored. A strata_api_key from Settings still wins."""
+    if not tgt or tgt[1] or not isinstance(tgt[0], int):
+        return tgt
+    s = strata_status()
+    return (tgt[0], _strata_server_key()["key"]) if s.get("running") and s.get("port") == tgt[0] else tgt
 
 @router.get("/api/strata/key")
 def api_strata_key(reveal: bool = False):
     """`strata launch --show-key` for the running launch. Masked by default; reveal=1 returns
     the raw key for the operator who is already authenticated against the panel."""
-    key, source = "", "launch"
-    if strata_bin():
-        r = _strata_run(["launch", "--show-key"], timeout=15)
-        key = (r["stdout"] or "").strip().splitlines()[-1] if r["ok"] and r["stdout"] else ""
-    else:
-        r = {"error": "", "stderr": ""}
-    if not key:
-        # A server the panel did not launch (the strata-server systemd unit): its key is
-        # on its command line or in its run config, and "none" is a real answer there.
-        from .. import strata_profiles
-        u = strata_profiles.unit_api_key()
-        if u["found"]:
-            key, source = u["key"], "unit"
-            if not key:
-                return {"key_set": False, "open": True, "masked": "", "key": "", "source": source,
-                        "note": "strata-server runs without an API key: any client that can reach the port can use it"}
+    k = _strata_server_key()
+    key, source = k["key"], k["source"]
+    if k["open"]:
+        return {"key_set": False, "open": True, "masked": "", "key": "", "source": source,
+                "note": "strata-server runs without an API key: any client that can reach the port can use it"}
     if not key:
         if not strata_bin():
             raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
-        return {"key_set": False, "masked": "", "note": _redact_cmd(r["error"] or r["stderr"] or "no key reported")}
+        return {"key_set": False, "masked": "", "note": _redact_cmd(k["error"] or "no key reported")}
     masked = (key[:4] + "…" + key[-4:]) if len(key) >= 8 else "(short key)"
     return {"key_set": True, "masked": masked, "key": key if reveal else "", "source": source}
 
@@ -102,17 +117,27 @@ def _strata_launch(b: StrataLaunchBody):
     busy = None if b.plan else _gpu_busy("strata")
     if busy:
         raise HTTPException(409, f"Stop {busy} first — Strata needs its GPU VRAM.")
+    moved = None if b.plan else strata_other_port(b)
+    if moved:
+        b = b.model_copy(update={"port": moved})
+        strata_log(f"port {STRATA_DEFAULT_PORT} is in use by another program; launching on {moved}")
     args = strata_build_args(b, plan=b.plan)
     # A plan is read-only, so it is worth the long timeout; a real launch downloads and
     # loads a model and must not be cut off mid-download by a short client-side wait.
-    r = _strata_run(args, timeout=60 if b.plan else 900)
+    if b.plan:
+        r = _strata_run(args, timeout=60)
+    else:
+        _strata_launching["form"] = _strata_form(b)
+        try:
+            r = _strata_run(args, timeout=900)
+        finally:
+            _strata_launching["form"] = None
     cmd = _redact_cmd(shlex.join(["strata"] + args))
     if b.plan:
         return {"plan": True, "cmd": cmd, "json": r["json"],
                 "raw": r["stdout"] or r["stderr"] or "", "ok": r["ok"], "error": r["error"]}
     if not r["ok"]:
-        raise HTTPException(502, _redact_cmd(r["error"] or r["stderr"] or r["stdout"]
-                                             or "strata launch failed"))
+        raise HTTPException(502, _strata_why(r, "strata launch failed"))
     j = r["json"] if isinstance(r["json"], dict) else {}
     addr = {"address": j.get("address") or j.get("url"), "port": j.get("port"),
             "model": j.get("model"), "preset": j.get("preset"), "profile": j.get("profile")}
@@ -120,7 +145,11 @@ def _strata_launch(b: StrataLaunchBody):
         m = re.search(r":(\d{2,5})\b", str(addr["address"]))
         if m and not addr.get("port"):
             addr["port"] = int(m.group(1))
+    state = strata_status(refresh=True)
+    # Always written, so a form from an earlier launch never outlives it.
+    addr.update(profile=addr["profile"] or state.get("preset"), form=_strata_form(b))
     _strata_remember(addr)
+    state = strata_status()
     # Remember the context so agent sync advertises the real window, not the config default.
     ctx_src = j.get("context") or b.context
     n = _parse_ctx_words(ctx_src) if ctx_src else None
@@ -131,7 +160,7 @@ def _strata_launch(b: StrataLaunchBody):
     for ln in (r["stdout"] or r["stderr"] or "").splitlines()[-12:]:
         strata_log(ln)
     return {"started": True, "cmd": cmd, "json": r["json"],
-            "raw": r["stdout"] or r["stderr"] or "", "state": strata_status(refresh=True)}
+            "raw": r["stdout"] or r["stderr"] or "", "state": state, "moved_port": moved}
 
 @router.post("/api/strata/stop")
 @_engine_locked
@@ -140,7 +169,7 @@ def api_strata_stop():
         raise HTTPException(503, f"Strata CLI not found. Install it: {STRATA_INSTALL_CMD}")
     r = _strata_run(["launch", "--stop", "--output", "json"], timeout=120)
     if not r["ok"]:
-        raise HTTPException(502, _redact_cmd(r["error"] or r["stderr"] or "strata stop failed"))
+        raise HTTPException(502, _strata_why(r, "strata stop failed"))
     strata_log("stop requested")
     return {"stopped": True, "json": r["json"], "raw": r["stdout"] or r["stderr"] or "",
             "state": strata_status(refresh=True)}
@@ -150,7 +179,7 @@ def api_strata_telemetry():
     """Strata's server exposes /metrics and its own Monitor reads it, but the counter names
     are not llama.cpp's. Parse generically and report the names actually seen, so a mapping
     can be written against real output instead of guessed llama:* names."""
-    port = _strata_port()
+    port = strata_status().get("port") or _strata_port()     # the launcher knows a moved port
     out = {"port": port, "ready": False, "metrics": {}, "metric_keys": []}
     if not port:
         out["note"] = "no Strata address recorded yet — launch one from this tab"
@@ -207,7 +236,7 @@ def api_strata_log():
     launch (the strata-server systemd unit) logs to its unit's journal, so that is read
     from whichever unit owns the listening port."""
     events = list(STRATA_LOG)[-120:]
-    src = unit_log_for_port(_strata_port(), max_lines=300)
+    src = unit_log_for_port(strata_status().get("port") or _strata_port(), max_lines=300)
     lines = src.get("lines") or []
     key = str(CFG.get("strata_api_key") or "")
     text = "\n".join(lines)

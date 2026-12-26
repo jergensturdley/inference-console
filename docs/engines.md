@@ -11,6 +11,38 @@ becomes the chat backend and the coding-agent registry target automatically.
 Engines are GPU-exclusive: starting one is refused while another holds VRAM,
 so there is never a silent OOM.
 
+## Load a model in the engine that runs it
+
+The Models page checks every GGUF against Strata, Avalon and Maya and puts the
+launch on its row: **Load in Strata**, **Load in Avalon** or **Load in Maya**.
+A model the configured llama.cpp build does not know is marked, and the engine
+that can run it takes the place of Load. **Any engine** in the toolbar filters
+by engine, and the command palette has the same launches.
+
+- **Strata** uses the file where it is (`--model-path`). Its read-only plan decides
+  whether the button is offered: a refused model says **Strata can't run this**,
+  and clicking that shows Strata's own reason. The answer is kept for an hour or
+  until the file changes; Rescan asks again. The plan runs once more before a
+  launch, so a download is asked about. If another program holds port 8080, the
+  launch takes the next free port up to 8085. Chat and benchmarks ask Strata for
+  its API key when they need it; the key is not stored, and the agent, the proxy
+  and synced agent configs only get one you set in Settings.
+- **Avalon** pins the pack as its target and starts the selected profile. If the
+  load fails, the previous target is selected again (it is not restarted).
+- **Maya** starts the config that uses the model. If there is none, **Set up for
+  Maya** runs Maya's own `--setup` on your files as a background job, without a
+  model download. Follow or cancel it under **Settings > Engine setup**; when
+  it ends you get a Load button. This covers GLM-5.3 GGUFs, Qwen4 MoE GGUFs,
+  files Maya published (`...-Maya-XS`) and GLM or MiniMax EXL3 folders.
+
+**Also in Strata and Maya**, below the library, lists what those engines have
+outside the model directories, plus `.strata` files and EXL3 folders found in
+them. If another engine or ComfyUI holds the GPU, the launch offers to release
+it and retries. Matching reads file headers, names and configs
+(`engines/match.py`); the engine always has the last word.
+
+## The engines
+
 - **llama.cpp**: launches and supervises a `llama-server` child. Presets for
   dense GPU, MoE CPU/GPU split, vision, and iGPU (Vulkan `--device` resolved
   via `--list-devices`, with a fit guard against free VRAM).

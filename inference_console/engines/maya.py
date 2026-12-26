@@ -12,7 +12,7 @@ from ..config import _atomic_write, APP_DIR, CFG, HOME
 from ..procs import (_engine_locked, _identity_ok, _pid_alive, _proc_identity, _reap, _redact_cmd,
                      _signal_group, _stop_popen, _tail_file_lines, unit_log_for_port)
 from ..library import human_size
-from ..engines.avalon import _egpu_warning, AvalonManager
+from ..engines.avalon import _egpu_warning, AvalonManager, vram_held_message
 
 # Defined in modules that load after this one. panel.py binds them (_late_bind) as soon
 # as they exist, so call sites resolve them at call time exactly as in the single file.
@@ -512,7 +512,8 @@ class MayaMgr:
             log_path = Path(st.get("log") or "") if st.get("log") else None
             lines = _tail_file_lines(log_path, 60) if (log_path and log_path.exists()) else []
             self.last_exit = {"model_name": st.get("model_name"), "config_id": st.get("config_id"),
-                              "at": time.time(), "error": _maya_exit_reason(lines),
+                              "at": time.time(),
+                              "error": _maya_exit_reason(lines) or _maya_exit_reason(self._launcher_lines(st)),
                               "uptime": int(time.time() - st.get("started_at", time.time()))}
             self.proc = None
             self.info = {}
@@ -567,6 +568,17 @@ class MayaMgr:
         if le and time.time() - le["at"] < 3600:
             out["last_exit"] = le
         return out
+
+    @staticmethod
+    def _launcher_lines(st: dict) -> list[str]:
+        """What maya.py itself printed in this run (it fails there before the engine opens its own log).
+        The file is shared by every run, so only the part after this start counts."""
+        try:
+            with open(MAYA_LOG_PATH, "rb") as f:
+                f.seek(int(st["launcher_log_from"]))
+                return f.read(262144).decode(errors="replace").splitlines()
+        except (OSError, KeyError, TypeError, ValueError):
+            return []
 
     def status(self, refresh: bool = False) -> dict:
         now = time.time()
@@ -715,7 +727,7 @@ class MayaMgr:
         if busy:
             raise HTTPException(409, f"Stop {busy} first — Maya needs the GPU VRAM.")
         if self._gpu_conflict() is True:
-            raise HTTPException(409, "Another engine is holding GPU VRAM — stop it first.")
+            raise HTTPException(409, vram_held_message())
         if self.proc is not None and self.proc.poll() is None:
             _stop_popen(self.proc, group=True)   # never orphan a child the panel still owns
         self.proc = None
@@ -730,6 +742,7 @@ class MayaMgr:
         self.log(f"starting maya {pub['model_name']} ({pub['id']}) on :{pub['port']}: {cmd_str}")
         MAYA_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         log_fh = open(MAYA_LOG_PATH, "a", encoding="utf-8", errors="replace")
+        log_from = os.fstat(log_fh.fileno()).st_size
         try:
             self.proc = subprocess.Popen(
                 argv,
@@ -755,6 +768,7 @@ class MayaMgr:
             "log": pub["log"],
             "started_at": time.time(),
             "adopted": False,
+            "launcher_log_from": log_from,
             "cmd": cmd_str,
         }
         self._save_state()

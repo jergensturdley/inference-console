@@ -1,7 +1,7 @@
 """Strata engine: CLI wrapper, launch arguments, status and presets.
 
 Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
-import json, os, re, shutil, subprocess, tempfile, time
+import json, os, re, shutil, socket, subprocess, sys, tempfile, time
 from collections import deque
 from pathlib import Path
 
@@ -111,6 +111,13 @@ def _strata_run(args: list[str], timeout: int = 25) -> dict:
             "json": parsed if isinstance(parsed, (dict, list)) else None,
             "stdout": out[:6000], "stderr": err[:2000], "error": None}
 
+def _strata_why(r: dict, fallback: str) -> str:
+    """The reason a CLI call failed: Strata's own message when it sent one, not the JSON around it."""
+    j = r["json"] if isinstance(r["json"], dict) else {}
+    err = j.get("error")
+    msg = err.get("message") if isinstance(err, dict) else None
+    return _redact_cmd(str(msg or r["error"] or r["stderr"] or r["stdout"] or fallback))
+
 class StrataLaunchBody(BaseModel):
     preset: str | None = None
     family: str | None = None
@@ -186,11 +193,56 @@ def strata_build_args(b: "StrataLaunchBody", plan: bool) -> list[str]:
         args += ["--yes", "--no-tui", "--output", "json"]
     return args
 
+STRATA_DEFAULT_PORT = 8080
+
+def _port_taken(port: int) -> bool:
+    """Something listens on `port`, on any address: Strata binds them all when it serves the LAN."""
+    with socket.socket() as s:
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    with socket.socket() as s:
+        if sys.platform.startswith("linux"):   # there it only skips finished connections, never a listener
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", port))
+        except OSError:
+            return True
+    return False
+
+def strata_other_port(b: "StrataLaunchBody") -> int | None:
+    """A free port for a launch whose default one belongs to another program, else None (Strata's
+    own choice stands). Strata on that port is left to Strata: it replaces it or says why not."""
+    if b.port or not _port_taken(STRATA_DEFAULT_PORT) or _strata_identity(STRATA_DEFAULT_PORT):
+        return None
+    if b.preset:                               # a preset has its own port; only its plan tells which
+        r = _strata_run(strata_build_args(b, plan=True), timeout=40)
+        plan = (r["json"] if isinstance(r["json"], dict) else {}).get("plan")
+        settings = plan.get("settings") if isinstance(plan, dict) else None
+        if not isinstance(settings, dict) or settings.get("port") != STRATA_DEFAULT_PORT:
+            return None
+    for p in range(STRATA_DEFAULT_PORT + 1, STRATA_DEFAULT_PORT + 6):     # stops short of Avalon's 8086
+        if not _port_taken(p) or (b.restart and _strata_identity(p)):     # the Strata a restart replaces
+            return p
+    return None
+
+# What the panel launched, so a library row can say it is the one running: Strata reports only a
+# profile name. "form" is the launch's family/model/model_path.
+_strata_launching: dict = {"form": None}
+
+def _strata_form(b: "StrataLaunchBody") -> dict:
+    return {k: v for k in ("family", "model", "model_path") if (v := getattr(b, k))}
+
+def _strata_running_form(st: dict) -> dict | None:
+    if _strata_launching["form"]:
+        return _strata_launching["form"]
+    last = CFG.get("strata_last") or {}
+    return last.get("form") if last.get("profile") and last["profile"] == st.get("preset") else None
+
 def _strata_remember(addr: dict):
     """Persist the address a launch reported, so liveness and agent sync can find the
     server after a panel restart. The key is never stored in the clear here."""
     st = dict(CFG.get("strata_last") or {})
-    for k in ("address", "port", "model", "profile", "preset"):
+    for k in ("address", "port", "model", "profile", "preset", "form"):
         if addr.get(k) not in (None, ""):
             st[k] = addr[k]
     if st:
@@ -266,12 +318,14 @@ def strata_status(refresh: bool = False) -> dict:
     if not refresh and cached is not None and now - _strata_cache["ts"] < _STRATA_TTL:
         out = dict(cached)
         out["health"] = strata_health(out.get("port"))
-        out["running"] = out["running"] and out["health"] in ("ready", "loading")
+        # A loading Strata does not answer on its port yet; that is not a stop.
+        out["running"] = out["running"] and (out["health"] in ("ready", "loading") or out.get("state") == "loading")
+        out["form"] = _strata_running_form(out)
         return out
     st = _strata_status_now()
     _strata_cache["ts"] = now
     _strata_cache["data"] = st
-    return dict(st)
+    return {**st, "form": _strata_running_form(st)}
 
 def _strata_status_now() -> dict:
     b = strata_bin()
@@ -318,7 +372,7 @@ def _strata_status_now() -> dict:
             except (TypeError, ValueError):
                 pass
             if r0.get("state") in ("ready", "loading"):
-                out["running"] = True
+                out["running"], out["state"] = True, r0["state"]
         serving = j.get("serving")
         if isinstance(serving, bool):
             out["running"] = serving

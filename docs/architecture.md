@@ -12,7 +12,7 @@ inference_console/auth.py         sessions, login limiter, sudo/PAM check, CSRF 
 inference_console/pages.py        login and index pages, /static assets
 inference_console/routing.py      RouteTable: route decorators replayed on the app in order
 inference_console/engines/        llama.py (ServerManager, MGR), avalon.py (SMGR), maya.py (MAYA),
-                                  strata.py (Strata CLI), targets.py (which engine serves chat)
+                                  strata.py (Strata CLI), match.py (which engine runs which model), targets.py (which engine serves chat)
 inference_console/routes/         API routes per area: llama, avalon, strata, maya, models, hf,
                                   chats, bench, eval, agent, coding_agents, system (settings, setup)
 web/index.html, web/login.html    page shells ({{asset:NAME}} links to web/static)

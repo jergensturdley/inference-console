@@ -1,7 +1,7 @@
 """Vitals, settings, panel ping/restart and the setup (install/build) jobs.
 
 Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
-import os, platform, re, shutil, subprocess, sys, tarfile, threading, time, zipfile
+import os, platform, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time, zipfile
 from collections import deque
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from ..routing import RouteTable
 from ..config import _save_config_secure, APP_DIR, BIN, CFG, CONFIG_PATH, HOME, PORT
-from ..procs import _lan_ip, _normalize_model_host, model_server_host
+from ..procs import _lan_ip, _normalize_model_host, _redact_cmd, _signal_group, model_server_host
 from ..library import _model_cache, bin_caps
 from ..engines.avalon import AVALON_BIN
 from ..hardware import vitals
@@ -329,6 +329,26 @@ def _install_llama(variant: str = "auto"):
     _setup_log(f"llama.cpp: installed {caps.get('version') or tag} at {binary}")
     _setup_log("server_binary updated in config — the llama.cpp tab now uses this build")
 
+def _setup_stream(argv: list[str], cwd: str, env: dict | None = None):
+    """Run a long setup command, logging each line as it comes. It gets its own process group so
+    Cancel stops the compilers it started too."""
+    _setup_log("$ " + _redact_cmd(shlex.join(argv)))
+    p = subprocess.Popen(argv, cwd=cwd, env={**os.environ, **(env or {})}, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                         start_new_session=True)
+    SETUP_JOB["proc"] = p
+    try:
+        for ln in p.stdout:
+            if ln.strip():
+                _setup_log(_redact_cmd(ln.rstrip()[:400]))
+        rc = p.wait()
+    finally:
+        SETUP_JOB["proc"] = None
+    if SETUP_JOB.pop("cancelled", False):
+        raise HTTPException(409, "cancelled")
+    if rc != 0:
+        raise HTTPException(502, f"{Path(argv[1]).name} exited {rc}")
+
 def _install_strata():
     _setup_log("Strata: running the official installer")
     try:
@@ -383,6 +403,7 @@ def _setup_start(name: str, fn):
             raise HTTPException(409, f"setup job already running: {SETUP_JOB['name']}")
         SETUP_JOB.update(name=name, state="running", started=time.time())
         SETUP_JOB["log"].clear()
+        SETUP_JOB.pop("cancelled", None)
     threading.Thread(target=_setup_job_wrap, args=(fn,), daemon=True).start()
     return {"started": name}
 
@@ -391,6 +412,15 @@ class SetupInstallBody(BaseModel):
     variant: str = "auto"       # llama only: auto | cpu | vulkan | cuda
     confirm: bool = False
 
+_release_cache: dict = {"ts": 0.0, "rel": None}
+
+def _cached_release():
+    """The UI polls the status every 1.5 s during a job; GitHub allows 60 anonymous calls an hour."""
+    c = _release_cache
+    if not c["ts"] or time.time() - c["ts"] > (900 if c["rel"] else 120):
+        c.update(rel=_latest_llama_release(), ts=time.time())
+    return c["rel"]
+
 @router.get("/api/setup/status")
 def api_setup_status():
     bin_path = CFG.get("server_binary", BIN)
@@ -398,7 +428,7 @@ def api_setup_status():
     latest = None
     updatable = False
     if caps.get("exists"):
-        rel = _latest_llama_release()
+        rel = _cached_release()
         if rel:
             latest = rel[0]
             # Release tags look like "b12430"; `--version` reports "build 12430" —
@@ -416,8 +446,18 @@ def api_setup_status():
         "avalon": {"installed": Path(AVALON_BIN).exists(), "binary": AVALON_BIN,
                    "source": str(HOME / "avalon"), "source_exists": (HOME / "avalon").is_dir()},
         "job": {"name": SETUP_JOB["name"], "state": SETUP_JOB["state"],
-                "log": list(SETUP_JOB["log"])[-60:], "started": SETUP_JOB["started"]},
+                "log": list(SETUP_JOB["log"])[-60:], "started": SETUP_JOB["started"],
+                "cancellable": SETUP_JOB.get("proc") is not None},
     }
+
+@router.post("/api/setup/cancel")
+def api_setup_cancel():
+    p = SETUP_JOB.get("proc")
+    if p is None or p.poll() is not None:
+        raise HTTPException(409, "no cancellable setup is running")
+    SETUP_JOB["cancelled"] = True
+    _signal_group(p.pid, signal.SIGTERM)
+    return {"cancelling": SETUP_JOB["name"]}
 
 @router.post("/api/setup/install")
 def api_setup_install(b: SetupInstallBody):

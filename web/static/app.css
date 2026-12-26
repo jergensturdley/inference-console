@@ -1444,3 +1444,9 @@ video.ig-thumb.hide { display: none; }
 .pb-bulk .hide { display: none; }
 .pb-row.picked { background: color-mix(in oklab, var(--primary) 14%, transparent); }
 .pb-bulk .btn.danger { color: var(--error); border-color: color-mix(in oklab, var(--error) 40%, transparent); }
+
+/* library: launch buttons for the other engines */
+.mrow .tags .eng-btn { padding-block: 0; }
+.eng-off { color: var(--on-surface-variant); }
+.eng-row { align-items: center; flex-wrap: wrap; gap: 0.5rem 0.75rem; cursor: default; }
+.eng-row .eng-main { flex: 1 1 12rem; min-inline-size: 0; overflow-wrap: anywhere; }

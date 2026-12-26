@@ -34,6 +34,12 @@ _avalon_cache: dict = {"at": 0.0, "target": None}
 def _avalon_target_invalidate():
     _avalon_cache["at"] = 0.0
 
+def _pin_avalon_model(model: str):
+    """Select the pack Avalon runs ("" = auto)."""
+    CFG["avalon_model"] = model
+    _save_config_secure()
+    _avalon_target_invalidate()
+
 def _avalon_scan() -> list:
     """All complete Flash-Next packs in the model dirs, newest first.
     Complete = split packs have every -of-N shard; partial packs are invisible."""
@@ -194,6 +200,22 @@ def _egpu_warning() -> str | None:
     _egpu_device()
     return _egpu_cache.get("warning")
 
+def _clean_tune(tune: dict | None) -> dict:
+    """The fields a tune really sets. The form sends blanks for "profile default" (None, "", and 0
+    where 0 cannot be meant), and older configs and snapshots may have those saved."""
+    return {k: v for k, v in (tune or {}).items()
+            if v is not None and v != "" and not (v == 0 and k in ("ctx", "parallel", "n_cmoe", "threads"))}
+
+def vram_held_message() -> str:
+    """Who holds the GPU when none of the panel's engines does (ComfyUI, a desktop app)."""
+    try:
+        import vram_stack
+        segs = [s for g in vram_stack.stack(refresh=True)["gpus"][:1] for s in g["segments"] if s["used_mb"] >= 512]
+        held = ", ".join(f"{s['label']} ({s['used_mb'] / 1024:.1f} GB)" for s in sorted(segs, key=lambda s: -s["used_mb"])[:3])
+    except Exception:
+        held = ""
+    return f"GPU memory is held by {held or 'another program'} — release it first."
+
 class AvalonManager:
     """Runs the Avalon llama-server (Qwen3.8-Flash-Next 125B) on port 8086."""
 
@@ -266,6 +288,11 @@ class AvalonManager:
                     lines = _tail_file_lines(Path(lp), 200) if lp and Path(lp).exists() else list(self.logbuf)
                     self.last_exit = {"rc": rc, "ts": time.time(), "model": st.get("model") or "",
                                       "profile": st.get("profile"), "tail": _exit_tail(lines)}
+                    # Never became ready: undo the selection this launch made, unless it changed since.
+                    if st.get("previous") is not None and not st.get("ready") and CFG.get("avalon_model") == st.get("model"):
+                        _pin_avalon_model(st["previous"])
+                        self.last_exit["reselected"] = _avalon_target()["base"]
+                        self.log(f"load failed: selected {self.last_exit['reselected'] or 'auto'} again")
                 self.proc, self.info = None, {}
                 AVALON_STATE_PATH.unlink(missing_ok=True)
                 st = {}
@@ -279,6 +306,8 @@ class AvalonManager:
             if warn:
                 out["gpu_warning"] = warn
             return out
+        if st and state == "ready":
+            st["ready"] = True
         out = {
             "running": True, "state": state,
             "pid": st.get("pid"), "profile": st.get("profile"), "port": AVALON_PORT,
@@ -297,10 +326,8 @@ class AvalonManager:
         tgt = target or _avalon_target()
         defs = dict(p.get("defaults", {}))
         saved_tune = (CFG.get("avalon_tune") or {}).get(profile, {})
-        if saved_tune:
-            defs.update({k: v for k, v in saved_tune.items() if v is not None})
-        if tune_override:
-            defs.update({k: v for k, v in tune_override.items() if v is not None})
+        defs.update(_clean_tune(saved_tune))
+        defs.update(_clean_tune(tune_override))
         ctx = int(defs.get("ctx", 262144))
         batch = int(defs.get("batch", 9536))
         ubatch = int(defs.get("ubatch", batch))
@@ -348,7 +375,8 @@ class AvalonManager:
         return args
 
     @_engine_locked
-    def start(self, profile: str, tune: dict | None = None):
+    def start(self, profile: str, tune: dict | None = None, previous: str | None = None):
+        """`previous`: the selection to go back to if this load dies before it is ready (None = keep)."""
         opt = globals().get("OPT_AGENT")
         if opt is not None and getattr(opt, "thermal_lockout", False):
             raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
@@ -365,7 +393,7 @@ class AvalonManager:
             if busy:
                 raise HTTPException(409, f"Stop {busy} first — Avalon needs its GPU VRAM.")
         if p["exclusive"] and not self.status().get("running") and self._gpu_conflict() is True:
-            raise HTTPException(409, "Stop the llama.cpp server first — this profile needs its VRAM.")
+            raise HTTPException(409, vram_held_message())
         if self.status()["running"] or not self._port_free():
             self.stop()
         if self.proc is not None and self.proc.poll() is None:
@@ -377,7 +405,8 @@ class AvalonManager:
             time.sleep(0.1)
         else:
             raise HTTPException(503, f"port {AVALON_PORT} is still busy — stop the running Avalon server first.")
-        if tune:
+        if tune is not None:
+            tune = {k: v for k, v in _clean_tune(tune).items() if k != "profile"}
             CFG.setdefault("avalon_tune", {})[profile] = tune
             _save_config_secure()
         args = self.build_args(profile, tune, target=tgt)
@@ -394,7 +423,7 @@ class AvalonManager:
         self._start_follower(AVALON_LOG_PATH, 0, self.proc, self.proc.pid)
         self.info = {"profile": profile, "pid": self.proc.pid, "cmd": _redact_cmd(cmd_str),
                      "host": _host_from_cmd(cmd_str), "model": str(tgt["model"]),
-                     "log": str(AVALON_LOG_PATH),
+                     "log": str(AVALON_LOG_PATH), "previous": previous,
                      "started_at": time.time(), "adopted": False}
         self._save_state()
         return self.status()

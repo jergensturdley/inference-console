@@ -563,6 +563,20 @@ def test_eval_running_state_cancel_and_bench_elapsed():
 # ----------------------------------------------------------------- item 23: strata confirm
 def test_strata_confirm_only_when_download_needed():
     fn = js_func(main_script(), "stLaunchConfirm")
-    assert "plan:true" in fn
-    assert "if(m&&m.own_files)local=true" in fn
-    assert "if(!local&&!await confirmDlg('Launch Strata'" in fn
+    assert "plan:true" in fn and "stPlanVerdict(" in fn
+    if not NODE:
+        pytest.skip("node not on PATH")
+
+    def plan(own, gb):
+        return {"ok": True, "json": {"plan": {"model": {"title": "M", "own_files": own, "model_gb": 9},
+                                              "download": {"gb": gb}}}}
+    cases = [plan(True, None), plan(False, 0), plan(False, 5.5), plan(False, None),
+             {"ok": False, "json": {"ok": False, "error": {"message": "pruned model"}}},
+             {"ok": False, "json": None, "error": "strata timed out after 60s"}]
+    js = js_func(main_script(), "stPlanVerdict") + "\nconsole.log(JSON.stringify(" + json.dumps(cases) + ".map(stPlanVerdict)))"
+    own, installed, partial, unknown, refused, timeout = json.loads(
+        subprocess.run([NODE, "-e", js], capture_output=True, text=True, timeout=30, check=True).stdout)
+    assert own == installed == {"local": True}, "nothing to download: no question"
+    assert "5.5 GB" in partial["msg"] and "9 GB" in unknown["msg"]
+    assert refused == {"refuse": "pruned model"}, "a refusal is shown, not offered as a download"
+    assert "timed out" in timeout["msg"]

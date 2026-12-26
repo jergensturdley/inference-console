@@ -15,6 +15,7 @@ from ..library import (_model_cache, _own_engine_pids, BENCHMARKS_PATH, bin_caps
                        scan_models, SPLIT_RE)
 from ..engines.llama import MGR
 from ..engines.avalon import SMGR
+from ..engines.match import engine_matches
 from ..hardware import vitals
 
 router = RouteTable()
@@ -124,6 +125,12 @@ def api_models():
     data["caps"] = bin_caps(CFG.get("server_binary", BIN))
     data["default_ctx"] = int(CFG.get("ctx", 8192) or 8192)
     return data
+
+@router.get("/api/models/engines")
+def api_model_engines(refresh: bool = False):
+    """Which of Strata, Avalon and Maya can run each library model, plus the models they already
+    have outside the library. Separate from /api/models: it asks the Strata CLI."""
+    return engine_matches(scan_models()["models"], CFG.get("server_binary", BIN), refresh)
 
 class PinBody(BaseModel):
     path: str

@@ -19,6 +19,7 @@ from ..engines.maya import MAYA
 from ..hardware import vitals
 from ..engines.strata import strata_status
 from ..engines.targets import _chat_target, _current_llm
+from .strata import with_strata_key
 
 # Defined in modules that load after this one. panel.py binds them (_late_bind) as soon
 # as they exist, so call sites resolve them at call time exactly as in the single file.
@@ -174,7 +175,7 @@ def api_benchmark_run(b: BenchRunBody):
         if eng:
             raise HTTPException(409, f"{eng} is not ready — cannot benchmark it")
         raise HTTPException(409, "No server ready — load a model or start Avalon first")
-    port, key = tgt
+    port, key = with_strata_key(tgt)
     rmodel = router_mode.model_for(port)
     cur = _current_llm()
     alias = cur[0] if cur else "model"

@@ -170,9 +170,22 @@
         <option value="speed">Fastest (bench tok/s)</option>
         <option value="arch">Architecture</option>
       </select>
+      <select id="mengine" aria-label="Filter by engine">
+        <option value="">Any engine</option>
+        <option value="llama">llama.cpp</option>
+        <option value="strata">Strata</option>
+        <option value="avalon">Avalon</option>
+        <option value="maya">Maya</option>
+      </select>
     </div>
     <div id="modellist" class="mlist"></div>
     <p class="hint" style="margin:12px 0 0">VRAM fit estimates combine model weights, KV cache at default context, and compute buffer against your GPU/RAM budget. Click <b>Tune &amp; Launch</b> on any model for the interactive config optimizer.</p>
+  </div>
+  <div class="card hide" id="enginecard">
+    <div class="hd"><h2>Also in Strata and Maya</h2><span class="tag mut" id="engineinfo"></span></div>
+    <p class="hint" style="margin:0 0 10px">Models these engines can load that are not in the list above.</p>
+    <p class="hint hide" id="engineerr" role="status"></p>
+    <div id="enginelist"></div>
   </div>
 </section>
 
@@ -409,7 +422,7 @@
     <div class="hd"><h2>Launch configuration</h2><span class="tag mut">only filled fields are passed, Strata defaults stay in charge</span></div>
     <div class="form-grid">
       <div class="field"><label>Preset</label><select id="st-preset"><option value="">(none)</option></select></div>
-      <div class="field"><label>Family</label><select id="st-family"><option value="">auto</option><option value="qwen">qwen (Flash-Next)</option><option value="coder">coder</option><option value="unsloth">unsloth</option><option value="gyro">gyro</option><option value="swift">swift</option><option value="nvfp4">nvfp4</option><option value="qwen36">qwen36 (35B)</option></select></div>
+      <div class="field"><label>Family</label><select id="st-family"><option value="">auto</option><option value="qwen">qwen (Flash-Next)</option><option value="coder">coder</option><option value="unsloth">unsloth</option><option value="gyro">gyro</option><option value="swift">swift</option><option value="nvfp4">nvfp4</option><option value="qwen36">qwen36 (35B)</option><option value="qwen4-35b-a3b">qwen4-35b-a3b</option><option value="ornith">ornith</option><option value="hy4-flash">hy4-flash</option><option value="inkling-2-mini">inkling-2-mini</option><option value="ling-3.2-air">ling-3.2-air</option><option value="glimmer">glimmer</option><option value="nemochonk">nemochonk</option></select></div>
       <div class="field"><label>Model / quant</label><input id="st-model" type="text" placeholder="e.g. iq3_xxs, q2_0, UD-Q4_K_XL"></div>
       <div class="field"><label>Model path (files I already have)</label><input id="st-modelpath" type="text" placeholder="/path/to/model folder or .gguf"></div>
       <div class="field"><label>Context</label><select id="st-context"><option value="">default</option><option>8k</option><option>32k</option><option>64k</option><option>128k</option><option>256k</option><option>512k</option></select></div>
@@ -420,7 +433,7 @@
       <div class="field"><label>Drafting mode</label><select id="st-drafting"><option value="">auto</option><option>mtp</option><option>dflash2</option><option>off</option></select></div>
       <div class="field"><label>Tuning</label><select id="st-tune"><option value="">skip (CLI default)</option><option>quick</option><option>thorough</option></select></div>
       <div class="field"><label>Access</label><select id="st-access"><option value="" id="st-access-def">default (127.0.0.1 / local)</option><option>local</option><option>lan</option><option>cloudflare</option><option>tailscale</option></select></div>
-      <div class="field"><label>Port</label><input id="st-port" type="number" min="1024" max="65535" placeholder="blank = Strata picks"></div>
+      <div class="field"><label>Port</label><input id="st-port" type="number" min="1024" max="65535" placeholder="blank = 8080 or next free"></div>
       <div class="field"><label>GPU cards (--gpu)</label><input id="st-gpu" type="text" placeholder="e.g. 0,1 (blank = all)"></div>
       <div class="field"><label>Save as preset</label><input id="st-savepreset" type="text" placeholder="preset name (optional)"></div>
       <div class="field" style="grid-column:1 / -1"><label>Advanced engine settings (--set, space-separated key=value)</label><input id="st-set" type="text" placeholder="e.g. prefill=65536 STRATA_PIN_BY_NEED=1"></div>
@@ -990,7 +1003,7 @@
     <div class="cmdbox hide" id="tk-show" style="margin-top:10px"></div>
   </div>
   <div class="card" style="margin-bottom:16px">
-    <div class="hd"><h2>Engine setup</h2><span class="tag mut" id="setupjobchip">idle</span></div>
+    <div class="hd"><h2>Engine setup</h2><div class="meta"><button class="btn xs danger hide" id="setup-cancel">Cancel</button><span class="tag mut" id="setupjobchip">idle</span></div></div>
     <p class="hint" style="margin:0 0 12px">One-click installs pull official upstream artifacts (llama.cpp GitHub releases, the official Strata installer). Avalon builds from your local source tree. Each action asks for confirmation and streams its log below.</p>
     <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
       <div class="setup-card">

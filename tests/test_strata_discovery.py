@@ -63,3 +63,18 @@ def test_configured_port_wins_over_discovery(monkeypatch):
 def test_non_json_health_is_not_strata(monkeypatch):
     _setup(monkeypatch, {8080: ValueError("not json")})
     assert strata._strata_port() is None
+
+
+def test_cached_status_keeps_a_loading_server_running(monkeypatch):
+    """The port answers only once the model is loaded; the launcher's "loading" must hold until then."""
+    _setup(monkeypatch, {})
+    run = {"name": "m", "state": "loading", "port": 9001}
+    monkeypatch.setattr(strata, "_strata_run", lambda *a, **k: {
+        "json": {"ok": True, "running": [run]}, "ok": True, "error": "", "stdout": "", "stderr": ""})
+    monkeypatch.setattr(strata, "_strata_cache", {"ts": 0.0, "data": None})
+    assert strata.strata_status(refresh=True)["running"] is True
+    assert strata.strata_status()["running"] is True
+    # a server that was ready and no longer answers did stop
+    run["state"] = "ready"
+    strata.strata_status(refresh=True)
+    assert strata.strata_status()["running"] is False
