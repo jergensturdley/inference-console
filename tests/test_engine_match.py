@@ -307,6 +307,57 @@ def test_avalon_untouched_form_keeps_profile_defaults(env, monkeypatch):
     assert a[a.index("-c") + 1] == "32768"
 
 
+def test_avalon_starts_other_models_with_a_safe_batch_and_the_fast_load(env, monkeypatch, tmp_path):
+    def args(name, profile="compact", tune=None):
+        return panel.SMGR.build_args(profile, tune, target={"model": Path(f"/m/{name}.gguf"), "draft": None, "mmproj": None, "base": name})
+    ub = lambda a: a[a.index("-ub") + 1]  # noqa: E731
+    exe = tmp_path / "llama-server"
+    monkeypatch.setattr(panel, "AVALON_BIN", str(exe))
+    exe.write_bytes(b"x\0LLAMA_ARG_CTX_SIZE\0")                     # a build without the load mode option
+    assert "-lm" not in args("Qwen4-35B")
+    exe.write_bytes(b"x\0LLAMA_ARG_CTX_SIZE\0LLAMA_ARG_LOAD_MODE\0")
+    a = args("Qwen4-35B", tune={"batch": 4096, "ubatch": 4096})
+    assert ub(a) == "1024" and a[a.index("-b") + 1] == "4096" and a[a.index("-lm") + 1] == "none"
+    assert ub(args("Qwen4-35B", "everyday")) == "512"
+    flash = args("Qwen3.8-Flash-Next-IQ4", tune={"ubatch": 4096})     # tuned for these settings: left alone
+    assert ub(flash) == "4096" and "-lm" not in flash
+
+
+@pytest.mark.parametrize("name,suggested", [("Qwen4-35B", "everyday"), ("Qwen3.8-Flash-Next-IQ4", "flagship")])
+def test_avalon_page_suggests_the_profile_that_suits_the_model(env, name, suggested):
+    env.c.post("/api/avalon/target", json={"model": str(gguf(env.lib / f"{name}.gguf", "qwen4exp"))})
+    rows = {p["key"]: p for p in env.c.get("/api/avalon/profiles").json()}
+    assert [k for k, p in rows.items() if p["suggested"]] == [suggested]
+    assert [k for k, p in rows.items() if p["warning"]] == (["flagship", "prefast", "compact"] if suggested == "everyday" else [])
+
+
+def test_avalon_load_progress_counts_every_shard(tmp_path, monkeypatch):
+    for i in (1, 2):
+        (tmp_path / f"m-0000{i}-of-00002.gguf").write_bytes(b"0" * 500)
+    (tmp_path / "other.gguf").write_bytes(b"0" * 5000)
+    io = tmp_path / "io"
+    monkeypatch.setattr(panel.sys.modules["inference_console.engines.avalon"], "Path",
+                        lambda p: io if str(p).startswith("/proc/") else Path(p))
+    head = str(tmp_path / "m-00001-of-00002.gguf")
+    seen = []
+    for rchar, disk in ((400, 0), (10, 250), (9000, 0)):
+        io.write_text(f"rchar: {rchar}\nwchar: 0\nread_bytes: {disk}\n")
+        seen.append(panel._load_progress(1, head))
+    io.unlink()
+    assert seen == [40, 25, 99] and panel._load_progress(1, head) is None
+
+
+def test_avalon_that_stops_answering_is_not_loading(env, packs):
+    env.c.post("/api/avalon/start", json={"profile": "compact"})
+    packs.health["state"] = "down"
+    assert panel.SMGR.status()["state"] == "loading"        # the port is not open yet
+    packs.health["state"] = "ready"
+    assert panel.SMGR.status()["state"] == "ready"
+    packs.health["state"] = "down"
+    st = panel.SMGR.status()
+    assert st["running"] and st["state"] == "down" and "progress" not in st
+
+
 def test_avalon_snapshot_relaunches_its_own_pack(env, monkeypatch):
     one = gguf(env.lib / "1/Flash-Next-One.gguf", "qwen4exp")
     two = gguf(env.lib / "2/Flash-Next-Two.gguf", "qwen4exp")

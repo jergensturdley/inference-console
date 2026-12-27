@@ -1,7 +1,7 @@
 """Avalon engine: target discovery, profiles, eGPU detection, AvalonManager and SMGR.
 
 Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
-import json, os, re, shlex, signal, socket, subprocess, threading, time
+import json, os, re, shlex, signal, socket, subprocess, sys, threading, time
 from collections import deque
 from pathlib import Path
 
@@ -151,6 +151,7 @@ def _avalon_target() -> dict:
     return tgt
 AVALON_STATE_PATH = APP_DIR / "avalon-state.json"
 AVALON_PORT = 8086
+OTHER_UBATCH_MAX = 1024     # largest micro-batch for models other than Flash-Next
 AVALON_PROFILES = {
     "flagship": {
         "label": "Flash-Next 262k (flagship)",
@@ -249,6 +250,18 @@ def vram_held_message() -> str:
         held = ""
     return f"GPU memory is held by {held or 'another program'} — release it first."
 
+def _load_progress(pid: int | None, model: str) -> int | None:
+    """Percent of the model file a loading server has read so far (Linux only), 99 at most: the rest is setup."""
+    try:
+        head = Path(model)
+        base = SPLIT_RE.sub("", head.stem)
+        parts = [p for p in head.parent.glob("*.gguf") if SPLIT_RE.sub("", p.stem) == base]
+        io = dict(ln.split(": ") for ln in Path(f"/proc/{pid}/io").read_text().splitlines())
+        # rchar counts plain reads, read_bytes also the pages of a mapped file
+        return min(99, max(int(io["rchar"]), int(io["read_bytes"])) * 100 // sum(p.stat().st_size for p in parts))
+    except (OSError, ValueError, KeyError, ZeroDivisionError):
+        return None
+
 class AvalonManager:
     """Runs the Avalon llama-server on port 8086."""
 
@@ -341,6 +354,8 @@ class AvalonManager:
             return out
         if st and state == "ready":
             st["ready"] = True
+        elif st and state == "down" and not st.get("ready"):
+            state = "loading"       # the port is not open yet; "down" is a server that has stopped answering
         out = {
             "running": True, "state": state,
             "pid": st.get("pid"), "profile": st.get("profile"), "port": AVALON_PORT,
@@ -352,6 +367,8 @@ class AvalonManager:
             "cmd": st.get("cmd", ""),
             "adopted": st.get("adopted", False),
         }
+        if state == "loading":
+            out["progress"] = _load_progress(st.get("pid"), st.get("model") or "")
         if warn:
             out["gpu_warning"] = warn
         return out
@@ -370,6 +387,11 @@ class AvalonManager:
         ubatch = int(defs.get("ubatch", batch))
         ctk = str(defs.get("ctk", "q8_0"))
         ctv = str(defs.get("ctv", "q4_0"))
+        other = bool(tgt.get("model")) and not _is_flash_next(tgt["model"])
+        if other:
+            # Avalon's expert layers take extra GPU memory per prompt token in a micro-batch. Qwen4 35B on a
+            # 20 GB card: 2048 and up ran out of memory on the first 4k prompt, 1024 read 34k at 3,700 tokens/s.
+            ubatch = min(ubatch, OTHER_UBATCH_MAX)
         parallel = int(defs.get("parallel", 1))
         draft_n = int(defs.get("draft_n", 2 if p.get("draft") else 0))
         ubd = int(defs.get("ubd", 256))
@@ -391,6 +413,10 @@ class AvalonManager:
                 # Builds from before Dec 25, 2026 (no Muse Glimmer 1.5 yet) encode this one to nothing on ROCm,
                 # and the model says it sees no picture. On the processor they get it right.
                 args += ["--no-mmproj-offload"]
+        if other and _build_names(AVALON_BIN, "LLAMA_ARG_LOAD_MODE", "*llama*", ("LLAMA_ARG_CTX_SIZE",)):
+            # The default maps the file with read-ahead off for the experts, meant for the ones that stay in RAM.
+            # Those that fit on the card then load page by page: 31 GB took 5 minutes, and 10 s this way.
+            args += ["-lm", "none"]
         if ngl is None:
             args += ["-fit", "on"]
         else:
@@ -461,6 +487,14 @@ class AvalonManager:
                 stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
         finally:
             log_fh.close()
+        if sys.platform == "linux":
+            # No core dump: the system reads all of the server's memory for one, and for those 90 seconds
+            # a crashed Avalon is a live process that does not answer.
+            import resource
+            try:
+                resource.prlimit(self.proc.pid, resource.RLIMIT_CORE, (0, 0))
+            except OSError:
+                pass
         self.last_exit = None
         self._start_follower(AVALON_LOG_PATH, 0, self.proc, self.proc.pid)
         self.info = {"profile": profile, "pid": self.proc.pid, "cmd": _redact_cmd(cmd_str),

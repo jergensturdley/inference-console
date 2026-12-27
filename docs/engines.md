@@ -63,14 +63,17 @@ it and retries. Matching reads file headers, names and configs
   `--list-presets` run shows its error in the presets card instead of
   pretending no presets exist.
 - **Avalon**: profiles (`flagship`, `prefast`, `compact` for Flash-Next, `everyday`
-  for any other model; never more context than the model supports) with fit-aware
+  for any other model; never more context than the model supports, and a
+  micro-batch of at most 1,024 for models other than Flash-Next, which run out of
+  GPU memory on long prompts with more) with fit-aware
   launches (`-fit on` places dense + KV on the GPU, MoE experts in system
   memory; no hardcoded full offload), per-profile config optimizer with
   device/offload/`--n-cpu-moe`/FA/threads switches and recommendation hints,
   auto-target: newest complete Flash-Next pack enters the tab on its own (the
   dropdown has every model Avalon can load, pinnable via `avalon_model`), one-click saved
   launch snapshots, LAN/API-key access, GPU-conflict guard against the other
-  engines.
+  engines. While a model loads, the page shows how much of its file has been read
+  and for how long. A server that has stopped answering is shown as such.
 - **Project Maya**: serves GLM and HY4 models from a local Maya checkout
   (default `~/project-maya`) using its HIP/ROCm build (`maya-rocm`). JSON
   model configs are discovered automatically (port, quant, context, MTP, dir

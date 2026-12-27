@@ -934,8 +934,8 @@ function drawHeader(){
     document.title='◌ Loading '+ACTIVE.alias+' — Inference Console';
   }else if(AV&&AV.running){
     p.className='pill warn';
-    t.textContent='avalon · loading…';
-    document.title='◌ Loading Avalon — Inference Console';
+    t.textContent='avalon · '+avLoading();
+    document.title='◌ Avalon '+(AV.state==='down'?'not answering':'loading')+' — Inference Console';
   }else if(STRATA&&STRATA.running){
     p.className='pill warn';
     t.textContent='strata · loading…';
@@ -985,7 +985,9 @@ function noteEngineStates(){
     ['avalon',AV,AV&&AV.state==='ready',AV&&String(AV.model||'').split('/').pop()],
     ['maya',MAYA,MAYA&&MAYA.state==='ready',MAYA&&(MAYA.alias||MAYA.model_name)]]){
     if(!s)continue;
-    const now=s.running?(ready?'ready':'loading'):'stopped',was=ENG_PREV[t];ENG_PREV[t]=now;
+    const now=s.running?(ready||s.state==='down'?'ready':'loading'):'stopped',was=ENG_PREV[t];ENG_PREV[t]=now;
+    if(t==='avalon'&&was==='ready'&&now==='stopped'&&s.last_exit&&Date.now()-USER_STOP_AT>20000)   // only a crash leaves last_exit
+      toast('Avalon crashed: '+exitHeadline(s.last_exit).slice(0,220),'err',0,{sticky:true,actions:[{label:'Open log',run:()=>setTab(t)}]});
     if(was!=='loading'||now==='loading')continue;
     if(now==='ready'){playReadyChime();toast(ENG_NAME[t]+' ready'+(name?': '+name:'')+(s.port?' on :'+s.port:''),'ok',4500)}
     else if(Date.now()-USER_STOP_AT>20000){   // a stop we asked for is not a crash
@@ -2059,25 +2061,28 @@ $('#stlogauto').addEventListener('change',()=>{if($('#stlogauto').checked)$('#st
 $('#stlogcopy').addEventListener('click',()=>copy(STLOGTEXT,'Strata log'));
 
 /* ============================== avalon & optimizer ============================== */
+// "loading 40% · 1m 20s"
+const avLoading=()=>AV.state==='down'?'not answering':'loading'+(AV.progress!=null?' '+AV.progress+'%':'…')+(AV.pid?' · '+fmtUp(AV.uptime||0):'');
 let ASEL=null,ALIST=[],AVSNAPS=[],AVLOGTEXT='',AV_PROF_SIG='',AV_TGT_SIG='',AV_SNAP_SIG='';
 async function loadAvalon(forceAux){
   try{
     ALIST=await api('/api/avalon/profiles');AV=await api('/api/avalon/status');
     if(!ASEL||!ALIST.some(p=>p.key===ASEL))ASEL=(AV&&AV.running&&AV.profile)||'';
-    if(!ASEL&&ALIST.length)ASEL=(ALIST.find(p=>p.available)||ALIST[0]).key;
-    const pSig=JSON.stringify({s:ASEL,r:AV.running,p:AV.profile,a:ALIST.map(x=>[x.key,x.available,x.label])});
+    if(!ASEL&&ALIST.length)ASEL=(ALIST.find(p=>p.suggested)||ALIST[0]).key;
+    const pSig=JSON.stringify({s:ASEL,r:AV.running,p:AV.profile,a:ALIST.map(x=>[x.key,x.available,x.label,x.warning,x.desc])});
     if(pSig!==AV_PROF_SIG){
       AV_PROF_SIG=pSig;
       $('#avalonprofiles').innerHTML=ALIST.map(p=>'<label class="frow" style="align-items:flex-start;padding:10px 11px">'
         +'<input type="radio" name="sprof" value="'+esc(p.key)+'"'+(p.key===ASEL?' checked':'')+(p.available?'':' disabled')+'>'
         +'<span style="flex:1;min-width:0"><b>'+esc(p.label)+'</b>'
+        +(p.suggested&&p.available?' <span class="tag mut">suggested</span>':'')
         +(AV.running&&AV.profile===p.key?' <span class="tag ok">running</span>':'')
         +(p.available?'':' <span class="tag err">config missing</span>')
-        +'<br><span class="hint">'+esc(p.desc)+'</span><br><span class="tag ok" style="margin-top:4px">'+esc(p.speed)+'</span></span></label>').join('');
+        +'<br><span class="hint">'+esc(p.desc)+'</span><br>'+(p.warning?'<span class="hint" style="color:var(--warning)">'+esc(p.warning)+'</span>':'<span class="tag ok" style="margin-top:4px">'+esc(p.speed)+'</span>')+'</span></label>').join('');
       $$('#avalonprofiles input[name=sprof]').forEach(r=>r.addEventListener('change',async()=>{ASEL=r.value;delete $('#avalontunebox').dataset.loaded;await loadAvalon();previewAvalonTune()}));
     }
     const c=$('#avalonchip');
-    c.textContent=AV.running?(AV.state==='ready'?'avalon · ready':'avalon · loading'):'avalon · stopped';
+    c.textContent=AV.running?(AV.state==='ready'?'avalon · ready':'avalon · '+avLoading()):'avalon · stopped';
     c.className='tag '+(AV.running?(AV.state==='ready'?'ok':'warn'):'mut');
     $('#avalondetail').innerHTML=AV.running
       ?[['pid',AV.pid||'?'],AV.adopted?['source','adopted']:null,['up',fmtUp(AV.uptime||0)],
@@ -2188,7 +2193,8 @@ $('#avtargetsel').addEventListener('change',async()=>{
   try{
     const r=await post('/api/avalon/target',{model:v});
     toast('Avalon target: '+(r.base||'auto'),'ok');
-    AV_TGT_SIG='';loadAvalon(true);
+    AV_TGT_SIG='';if(!(AV&&AV.running))ASEL=null;   // the new model may suit another profile
+    delete $('#avalontunebox').dataset.loaded;loadAvalon(true);
   }catch(e){toast('Target change failed: '+e.message,'err');AV_TGT_SIG='';loadAvalonTargets();}
 });
 /* ---- one-click snapshots ---- */
@@ -2248,7 +2254,7 @@ $('#avlogauto').addEventListener('change',()=>{if($('#avlogauto').checked)$('#av
 $('#avlogcopy').addEventListener('click',()=>copy(AVLOGTEXT,'Avalon log'));
 $('#avalonstart').addEventListener('click',async()=>{
   $('#avalonstart').disabled=true;
-  try{await withConflictRetry(()=>post('/api/avalon/start',{profile:ASEL,tune:getAvalonTuneForm()}));toast('Avalon starting. A 125B load takes a while.','ok')}
+  try{await withConflictRetry(()=>post('/api/avalon/start',{profile:ASEL,tune:getAvalonTuneForm()}));toast('Avalon is starting','ok')}
   catch(e){if(!e.cancelled)toast('Start failed: '+e.message,'err',12000)}
   loadAvalon();
 });

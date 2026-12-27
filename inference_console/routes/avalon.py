@@ -11,8 +11,11 @@ from ..routing import RouteTable
 from ..config import _save_config_secure, CFG
 from ..procs import _engine_locked, _lan_ip, _redact_cmd, unit_log_for_port
 from ..library import SPLIT_RE
-from ..engines.avalon import (_avalon_scan, _clean_tune, _avalon_target, _pin_avalon_model, AVALON_BIN,
+from ..engines.avalon import (_avalon_scan, _clean_tune, _avalon_target, _is_flash_next, _pin_avalon_model, AVALON_BIN,
                               AVALON_PORT, AVALON_PROFILES, NO_IMAGES, SMGR)
+
+BIG_PROFILE = ("Made for Flash-Next. Its long context takes graphics memory away from the model, which can make it "
+               "much slower (Gemma 4 26B on a 20 GB card: 35 tokens/s instead of 101).")
 
 router = RouteTable()
 access_router = RouteTable()
@@ -56,6 +59,7 @@ def api_avalon_profiles():
     saved_all = CFG.get("avalon_tune") or {}
     tgt = _avalon_target()
     tgt_label = tgt["base"] if tgt["model"] else "no model selected"
+    other = bool(tgt["model"]) and not _is_flash_next(tgt["model"])
     for key, p in AVALON_PROFILES.items():
         defs = dict(p.get("defaults", {}))
         saved = _clean_tune(saved_all.get(key)) if isinstance(saved_all.get(key), dict) else {}
@@ -65,6 +69,9 @@ def api_avalon_profiles():
             "key": key, "label": p["label"],
             "desc": p["desc"].replace("125B MoE IQ3KS", tgt_label),
             "speed": p["speed"], "exclusive": p["exclusive"],
+            # everyday is sized for any model, the others for Flash-Next
+            "suggested": key == ("everyday" if other else "flagship"),
+            "warning": BIG_PROFILE if other and key != "everyday" else "",
             "draft": p.get("draft", False) and bool(tgt.get("draft")),
             "model": tgt_label, "has_draft": bool(tgt.get("draft")),
             "defaults": defs,

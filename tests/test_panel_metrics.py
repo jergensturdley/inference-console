@@ -247,6 +247,8 @@ def test_api_models_probes_hardware_once():
     panel.vitals = fake_vitals
     panel.MGR, panel.SMGR = St(), St()
     panel.bin_caps = lambda b: {"exists": True, "version": "test"}
+    import vram_stack
+    vram_stack._cache.update(ts=time.time(), data={"gpus": []})    # its own calls are cached apart
     try:
         data = panel.api_models()
         assert len(data["models"]) == n
