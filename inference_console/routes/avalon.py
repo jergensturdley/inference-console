@@ -11,8 +11,11 @@ from ..routing import RouteTable
 from ..config import _save_config_secure, CFG
 from ..procs import _engine_locked, _lan_ip, _redact_cmd, unit_log_for_port
 from ..library import SPLIT_RE
-from ..engines.avalon import (_avalon_scan, _clean_tune, _avalon_target, _pin_avalon_model, AVALON_BIN,
-                              AVALON_PORT, AVALON_PROFILES, SMGR)
+from ..engines.avalon import (_avalon_scan, _clean_tune, _avalon_target, _is_flash_next, _pin_avalon_model, AVALON_BIN,
+                              AVALON_PORT, AVALON_PROFILES, NO_IMAGES, SMGR)
+
+BIG_PROFILE = ("Made for Flash-Next. Its long context takes graphics memory away from the model, which can make it "
+               "much slower (Gemma 4 26B on a 20 GB card: 35 tokens/s instead of 101).")
 
 router = RouteTable()
 access_router = RouteTable()
@@ -23,7 +26,7 @@ def api_avalon_targets():
     packs = _avalon_scan()
     pinned = CFG.get("avalon_model") or ""
     known = {p["path"] for p in packs}
-    out = [{"path": "", "base": "Auto · newest complete pack", "size_h": "", "shards": 0, "draft": None, "current": not pinned}]
+    out = [{"path": "", "base": "Auto · newest Flash-Next model", "size_h": "", "shards": 0, "draft": None, "current": not pinned}]
     for p in packs:
         out.append({"path": p["path"], "base": p["base"], "size_h": p["size_h"], "shards": p["shards"],
                     "draft": p["draft"], "current": pinned == p["path"]})
@@ -31,7 +34,8 @@ def api_avalon_targets():
         bp = Path(pinned)
         out.append({"path": pinned, "base": SPLIT_RE.sub("", bp.stem) + " (pinned)", "size_h": "", "shards": 0,
                     "draft": None, "current": True})
-    return {"targets": out, "has_draft": bool(_avalon_target().get("draft"))}
+    tgt = _avalon_target()
+    return {"targets": out, "has_draft": bool(tgt.get("draft")), "note": NO_IMAGES if tgt.get("no_images") else ""}
 
 class AvalonTargetBody(BaseModel):
     model: str  # "" = back to auto
@@ -54,7 +58,8 @@ def api_avalon_profiles():
     out = []
     saved_all = CFG.get("avalon_tune") or {}
     tgt = _avalon_target()
-    tgt_label = tgt["base"] if tgt["model"] else "no Flash-Next pack detected"
+    tgt_label = tgt["base"] if tgt["model"] else "no model selected"
+    other = bool(tgt["model"]) and not _is_flash_next(tgt["model"])
     for key, p in AVALON_PROFILES.items():
         defs = dict(p.get("defaults", {}))
         saved = _clean_tune(saved_all.get(key)) if isinstance(saved_all.get(key), dict) else {}
@@ -64,6 +69,9 @@ def api_avalon_profiles():
             "key": key, "label": p["label"],
             "desc": p["desc"].replace("125B MoE IQ3KS", tgt_label),
             "speed": p["speed"], "exclusive": p["exclusive"],
+            # everyday is sized for any model, the others for Flash-Next
+            "suggested": key == ("everyday" if other else "flagship"),
+            "warning": BIG_PROFILE if other and key != "everyday" else "",
             "draft": p.get("draft", False) and bool(tgt.get("draft")),
             "model": tgt_label, "has_draft": bool(tgt.get("draft")),
             "defaults": defs,

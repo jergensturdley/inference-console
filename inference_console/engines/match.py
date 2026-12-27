@@ -4,13 +4,13 @@ the models those engines already have that are not in the library.
 File headers, names and each engine's own configs pick the candidates. For Strata its read-only
 `--plan` then has the last word, since it runs only some builds of an architecture. Maya's setup
 checks the files itself."""
-import json, mmap, os, re, threading, time
+import json, os, re, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..config import CFG
-from ..library import human_size
-from .avalon import _avalon_scan, AVALON_BIN
+from ..library import human_size, llama_knows_arch, llama_knows_tokenizer, llama_loads
+from .avalon import _avalon_scan, AVALON_BIN, NO_IMAGES
 from .maya import MAYA
 from .strata import _strata_run, strata_bin, strata_build_args, StrataLaunchBody
 
@@ -34,34 +34,6 @@ _strata_list_cache: dict = {"ts": 0.0, "bin": None, "rows": [], "error": ""}
 _STRATA_REFUSED = (2, 5)     # its exit codes for "no such model" and "these files cannot be used"
 _strata_plan_cache: dict = {}        # launch form + file stamps -> (expires, reason)
 _strata_plan_lock = threading.Lock()
-_llama_arch_cache: dict = {}
-
-
-def llama_knows_arch(binary: str, arch: str) -> bool | None:
-    """Whether this llama.cpp build names `arch` (its architecture table is plain strings in
-    llama-server or the libllama beside it). None when the build cannot be read that way."""
-    if not arch or arch == "?":
-        return None
-    try:
-        exe = Path(binary).resolve(strict=True)
-        files = [exe] + sorted(p for d in {exe.parent, exe.parent.parent / "lib"} if d.is_dir()
-                               for p in d.glob("*llama*") if re.search(r"\.(so|dylib|dll)(\.|$)", p.name))
-        key = (arch, tuple((str(f), f.stat().st_mtime_ns) for f in files))
-    except OSError:
-        return None
-    if key not in _llama_arch_cache:
-        def has(word: str) -> bool:
-            for f in files:
-                try:
-                    with open(f, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                        if mm.find(word.encode() + b"\0") >= 0:
-                            return True
-                except (OSError, ValueError):
-                    continue
-            return False
-        # Two architectures every build has: without them the table is not readable here.
-        _llama_arch_cache[key] = has(arch) if has("qwen2moe") and has("gemma2") else None
-    return _llama_arch_cache[key]
 
 
 # ---------------------------------------------------------------- Strata
@@ -221,7 +193,7 @@ def engine_matches(models: list[dict], binary: str, refresh: bool = False) -> di
     s_ok, a_ok = bool(strata_bin()), Path(AVALON_BIN).exists()
     m_dir = MAYA._maya_dir()
     m_ok, m_setup = m_dir.is_dir(), maya_setup_ready()
-    packs = {p["path"] for p in _avalon_scan()}
+    packs = {p["path"]: p for p in _avalon_scan()}
     configs = []
     for c in MAYA.discover_configs():
         raw = MAYA._read_config_raw(Path(c["path"])) or {}
@@ -248,7 +220,12 @@ def engine_matches(models: list[dict], binary: str, refresh: bool = False) -> di
                         "reason": "" if s_ok else "Strata is not installed"})
         if m["path"] in packs:
             out.append({"engine": "avalon", "state": "ready" if a_ok else "off", "path": m["path"],
+                        "profile": "" if packs[m["path"]]["flash_next"] else "everyday",
+                        "note": NO_IMAGES if packs[m["path"]]["no_images"] else "",
                         "reason": "" if a_ok else "Avalon is not built"})
+        elif a_ok and llama_knows_arch(AVALON_BIN, m.get("arch") or "") and llama_knows_tokenizer(AVALON_BIN, m) is False:
+            out.append({"engine": "avalon", "state": "off", "refused": True, "path": m["path"],
+                        "reason": "this Avalon build is too old for it: it does not know how the model splits text. Update Avalon"})
         hits = [c for c in configs if _uses_model(c["paths"], files, folder, per_dir[str(folder)] == 1)]
         for c in hits:
             c["used"] = True
@@ -257,7 +234,7 @@ def engine_matches(models: list[dict], binary: str, refresh: bool = False) -> di
             out.append({"engine": "maya", "state": "setup" if m_setup else "off", "path": m["path"],
                         "reason": "" if m_setup else ("this Maya checkout cannot set up your own files; update it"
                                                       if m_ok else f"Maya was not found at {m_dir}")})
-        by_path[m["path"]] = {"llama": llama_knows_arch(binary, m.get("arch") or ""), "engines": out}
+        by_path[m["path"]] = {"llama": llama_loads(binary, m), "engines": out}
 
     extra, seen = [], set()
     listed = strata_installed(refresh)

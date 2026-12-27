@@ -1,7 +1,7 @@
 """Avalon engine: target discovery, profiles, eGPU detection, AvalonManager and SMGR.
 
 Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
-import json, os, re, shlex, signal, socket, subprocess, threading, time
+import json, os, re, shlex, signal, socket, subprocess, sys, threading, time
 from collections import deque
 from pathlib import Path
 
@@ -12,7 +12,7 @@ from ..config import _atomic_write, _save_config_secure, APP_DIR, CFG, HOME
 from ..procs import (_engine_locked, _exit_tail, _follow_engine_log, _host_from_cmd, _identity_ok,
                      _open_engine_log, _pid_alive, _proc_identity, _reap, _REAPED, _redact_cmd,
                      _signal_group, _stop_popen, _tail_file_lines, AVALON_LOG_PATH)
-from ..library import find_mmproj, human_size, SPLIT_RE
+from ..library import _build_names, find_mmproj, human_size, llama_knows_projector, llama_loads, mmproj_projector, scan_models, SPLIT_RE
 
 # Defined in modules that load after this one. panel.py binds them (_late_bind) as soon
 # as they exist, so call sites resolve them at call time exactly as in the single file.
@@ -23,10 +23,10 @@ OPT_AGENT = _gpu_busy = None
 AVALON_BIN = str(HOME / "avalon/build/bin/llama-server")
 
 # ---------------------------------------------------------------- avalon target detection
-# The Avalon tab runs one Flash-Next pack. Which pack is resolved automatically:
-# newest complete Flash-Next GGUF (split packs must have all shards) in the model
-# dirs, so a fresh download enters the tab on its own. avalon_model / avalon_draft
-# in config.json pin a specific pack and skip detection.
+# Avalon is a llama.cpp fork tuned for Flash-Next, and it runs any GGUF whose architecture
+# its build knows. With nothing selected the tab takes the newest complete Flash-Next pack
+# (split packs must have all shards), so a fresh download enters it on its own. Any other
+# model is selected by hand: avalon_model / avalon_draft in config.json hold the choice.
 _AVALON_TTL = 60.0
 _AVALON_FLASH_NEXT_RE = re.compile(r"flash[-_.]?next", re.I)
 _avalon_cache: dict = {"at": 0.0, "target": None}
@@ -40,9 +40,34 @@ def _pin_avalon_model(model: str):
     _save_config_secure()
     _avalon_target_invalidate()
 
+def _is_flash_next(path) -> bool:
+    p = Path(path)
+    return bool(_AVALON_FLASH_NEXT_RE.search(p.name) or _AVALON_FLASH_NEXT_RE.search(p.parent.name))
+
+def _avalon_drafts(model: Path) -> list:
+    """MTP files beside a model, closest name first. Only Flash-Next takes one whose name does not
+    match: in a folder with several models it belongs to another one."""
+    flat = lambda n: re.sub(r"[^a-z0-9]", "", n.lower().removeprefix("mtp-"))
+    near = lambda d: len(os.path.commonprefix([flat(model.stem), flat(d.stem)]))
+    found = sorted((d for d in model.parent.glob("mtp-*.gguf") if d.is_file()), key=lambda d: (-near(d), d.name))
+    return [d for d in found if _is_flash_next(model) or near(d) >= 8]     # gemma412b, not just gemma4
+
+NO_IMAGES = "Text only: this Avalon build is too old for the model's image file"
+
+def _avalon_mmproj(model: Path) -> tuple[str | None, bool]:
+    """(the image file to load, whether there is one this build cannot read)."""
+    try:
+        mm = find_mmproj(str(model))
+    except Exception:
+        return None, False
+    if mm and llama_knows_projector(AVALON_BIN, mm) is False:
+        return None, True
+    return mm, False
+
 def _avalon_scan() -> list:
-    """All complete Flash-Next packs in the model dirs, newest first.
-    Complete = split packs have every -of-N shard; partial packs are invisible."""
+    """Every complete model in the model dirs that this Avalon build can load, newest first.
+    Complete = split packs have every -of-N shard; partial packs are invisible. Without a build
+    that can be asked, only Flash-Next is certain."""
     groups: dict = {}  # (dir, base) -> pack accumulator
     for d in CFG["model_dirs"]:
         p = Path(d).expanduser()
@@ -51,8 +76,6 @@ def _avalon_scan() -> list:
         for f in sorted(p.rglob("*.gguf")):
             nl = f.name.lower()
             if "mmproj" in nl or nl.startswith("mtp-"):
-                continue
-            if not _AVALON_FLASH_NEXT_RE.search(f.name) and not _AVALON_FLASH_NEXT_RE.search(str(f.parent.name)):
                 continue
             try:
                 st = f.stat()
@@ -74,26 +97,29 @@ def _avalon_scan() -> list:
             else:
                 groups[(str(f.parent), f.stem)] = {"mtime": st.st_mtime, "head": f, "n": 1, "shards": 1, "size": st.st_size}
     out = []
+    lib = {m["path"]: m for m in scan_models()["models"]}
     for g in groups.values():
         if g["shards"] != g["n"]:
             continue
         head = g["head"]
-        drafts = sorted(d for d in head.parent.glob("mtp-*.gguf") if d.is_file())
-        try:
-            mmproj = find_mmproj(str(head))
-        except Exception:
-            mmproj = None
+        meta, flash = lib.get(str(head)) or {}, _is_flash_next(head)
+        knows = llama_loads(AVALON_BIN, meta)
+        if meta.get("adapter") or not (flash if knows is None else knows):
+            continue
+        drafts = _avalon_drafts(head)
+        mmproj, no_images = _avalon_mmproj(head)
         out.append({
             "path": str(head), "base": SPLIT_RE.sub("", head.stem),
             "mtime": g["mtime"], "size": g["size"], "size_h": human_size(g["size"]),
-            "shards": g["shards"],
-            "draft": str(drafts[0]) if drafts else None, "mmproj": mmproj,
+            "shards": g["shards"], "flash_next": flash,
+            "draft": str(drafts[0]) if drafts else None, "mmproj": mmproj, "no_images": no_images,
         })
     out.sort(key=lambda x: (x["mtime"], x["size"]), reverse=True)
     return out
 
 def _avalon_target() -> dict:
-    """Returns {'model': Path|None, 'draft': Path|None, 'mmproj': str|None, 'base': str}."""
+    """Returns {'model': Path|None, 'draft': Path|None, 'mmproj': str|None, 'base': str,
+    'ctx_len': int}."""
     now = time.time()
     if _avalon_cache["at"] and now - _avalon_cache["at"] < _AVALON_TTL:
         return _avalon_cache["target"]
@@ -103,7 +129,7 @@ def _avalon_target() -> dict:
         tgt["model"] = Path(pinned).expanduser()
         tgt["base"] = SPLIT_RE.sub("", tgt["model"].stem)
     else:
-        packs = _avalon_scan()
+        packs = [p for p in _avalon_scan() if p["flash_next"]]
         if packs:
             p0 = packs[0]
             tgt["model"] = Path(p0["path"])
@@ -115,18 +141,17 @@ def _avalon_target() -> dict:
     if CFG.get("avalon_draft"):
         tgt["draft"] = Path(CFG["avalon_draft"]).expanduser()
     elif tgt["draft"] is None and tgt["model"]:
-        drafts = sorted(d for d in tgt["model"].parent.glob("mtp-*.gguf") if d.is_file())
-        tgt["draft"] = drafts[0] if drafts else None
-    if tgt["model"] and not tgt.get("mmproj"):
-        try:
-            tgt["mmproj"] = find_mmproj(str(tgt["model"]))
-        except Exception:
-            tgt["mmproj"] = None
+        tgt["draft"] = next(iter(_avalon_drafts(tgt["model"])), None)
+    if tgt["model"]:
+        tgt["mmproj"], tgt["no_images"] = _avalon_mmproj(tgt["model"])
+    meta = next((m for m in scan_models()["models"] if m["path"] == str(tgt["model"])), {}) if tgt["model"] else {}
+    tgt["ctx_len"] = int(meta.get("ctx_len") or 0)
     _avalon_cache["at"] = now
     _avalon_cache["target"] = tgt
     return tgt
 AVALON_STATE_PATH = APP_DIR / "avalon-state.json"
 AVALON_PORT = 8086
+OTHER_UBATCH_MAX = 1024     # largest micro-batch for models other than Flash-Next
 AVALON_PROFILES = {
     "flagship": {
         "label": "Flash-Next 262k (flagship)",
@@ -151,6 +176,15 @@ AVALON_PROFILES = {
         "exclusive": True,
         "draft": True,
         "defaults": {"ctx": 65536, "batch": 4096, "ubatch": 4096, "ctk": "q8_0", "ctv": "q8_0", "draft_n": 2, "ubd": 256, "parallel": 1},
+    },
+    "everyday": {
+        "label": "Everyday 32k (any model)",
+        "desc": "125B MoE IQ3KS · 32k context · small batches",
+        "speed": "For models other than Flash-Next: the profiles above reserve far more memory than those need",
+        "exclusive": True,
+        # Drafting off: Qwen4 35B on an RX 7900 XT wrote 115 tokens/s without its MTP file and 85 with it.
+        "draft": False,
+        "defaults": {"ctx": 32768, "batch": 2048, "ubatch": 512, "ctk": "q8_0", "ctv": "q8_0", "draft_n": 0, "ubd": 256, "parallel": 1},
     },
 }
 
@@ -216,8 +250,20 @@ def vram_held_message() -> str:
         held = ""
     return f"GPU memory is held by {held or 'another program'} — release it first."
 
+def _load_progress(pid: int | None, model: str) -> int | None:
+    """Percent of the model file a loading server has read so far (Linux only), 99 at most: the rest is setup."""
+    try:
+        head = Path(model)
+        base = SPLIT_RE.sub("", head.stem)
+        parts = [p for p in head.parent.glob("*.gguf") if SPLIT_RE.sub("", p.stem) == base]
+        io = dict(ln.split(": ") for ln in Path(f"/proc/{pid}/io").read_text().splitlines())
+        # rchar counts plain reads, read_bytes also the pages of a mapped file
+        return min(99, max(int(io["rchar"]), int(io["read_bytes"])) * 100 // sum(p.stat().st_size for p in parts))
+    except (OSError, ValueError, KeyError, ZeroDivisionError):
+        return None
+
 class AvalonManager:
-    """Runs the Avalon llama-server (Qwen3.8-Flash-Next 125B) on port 8086."""
+    """Runs the Avalon llama-server on port 8086."""
 
     def __init__(self):
         self.proc = None
@@ -308,15 +354,21 @@ class AvalonManager:
             return out
         if st and state == "ready":
             st["ready"] = True
+        elif st and state == "down" and not st.get("ready"):
+            state = "loading"       # the port is not open yet; "down" is a server that has stopped answering
         out = {
             "running": True, "state": state,
             "pid": st.get("pid"), "profile": st.get("profile"), "port": AVALON_PORT,
             "host": st.get("host") or _host_from_cmd(st.get("cmd", "")),
             "uptime": int(time.time() - st.get("started_at", time.time())),
-            "model": detail.get("model"), "max_context": detail.get("max_context"),
+            # this server's /health names no model, so say which one was started
+            "model": detail.get("model") or (SPLIT_RE.sub("", Path(st["model"]).stem) if st.get("model") else None),
+            "model_path": st.get("model") or "", "max_context": detail.get("max_context"),
             "cmd": st.get("cmd", ""),
             "adopted": st.get("adopted", False),
         }
+        if state == "loading":
+            out["progress"] = _load_progress(st.get("pid"), st.get("model") or "")
         if warn:
             out["gpu_warning"] = warn
         return out
@@ -329,10 +381,17 @@ class AvalonManager:
         defs.update(_clean_tune(saved_tune))
         defs.update(_clean_tune(tune_override))
         ctx = int(defs.get("ctx", 262144))
+        if tgt.get("ctx_len"):
+            ctx = min(ctx, tgt["ctx_len"])      # more than the model was trained for only wastes memory
         batch = int(defs.get("batch", 9536))
         ubatch = int(defs.get("ubatch", batch))
         ctk = str(defs.get("ctk", "q8_0"))
         ctv = str(defs.get("ctv", "q4_0"))
+        other = bool(tgt.get("model")) and not _is_flash_next(tgt["model"])
+        if other:
+            # Avalon's expert layers take extra GPU memory per prompt token in a micro-batch. Qwen4 35B on a
+            # 20 GB card: 2048 and up ran out of memory on the first 4k prompt, 1024 read 34k at 3,700 tokens/s.
+            ubatch = min(ubatch, OTHER_UBATCH_MAX)
         parallel = int(defs.get("parallel", 1))
         draft_n = int(defs.get("draft_n", 2 if p.get("draft") else 0))
         ubd = int(defs.get("ubd", 256))
@@ -349,6 +408,15 @@ class AvalonManager:
         args = [AVALON_BIN, "-m", str(tgt["model"]), "--device", device]
         if tgt.get("mmproj"):
             args += ["--mmproj", tgt["mmproj"]]
+            if mmproj_projector(tgt["mmproj"]) == "qwen2.5vl_merger" and \
+                    _build_names(AVALON_BIN, "muse-glimmer-1.5", "*mtmd*", ("gemma3", "pixtral")) is False:
+                # Builds from before Dec 25, 2026 (no Muse Glimmer 1.5 yet) encode this one to nothing on ROCm,
+                # and the model says it sees no picture. On the processor they get it right.
+                args += ["--no-mmproj-offload"]
+        if other and _build_names(AVALON_BIN, "LLAMA_ARG_LOAD_MODE", "*llama*", ("LLAMA_ARG_CTX_SIZE",)):
+            # The default maps the file with read-ahead off for the experts, meant for the ones that stay in RAM.
+            # Those that fit on the card then load page by page: 31 GB took 5 minutes, and 10 s this way.
+            args += ["-lm", "none"]
         if ngl is None:
             args += ["-fit", "on"]
         else:
@@ -387,7 +455,7 @@ class AvalonManager:
         if not Path(AVALON_BIN).exists():
             raise HTTPException(503, "Avalon build not found — build ~/avalon first (cmake --build build --target llama-server).")
         if not tgt["model"] or not tgt["model"].exists():
-            raise HTTPException(404, "no Flash-Next pack detected in the model dirs — finish a download first or set avalon_model in config.json.")
+            raise HTTPException(404, "no model for Avalon yet: choose one on the Avalon page, or press Load in Avalon on the Models page.")
         if p["exclusive"]:
             busy = _gpu_busy("avalon")
             if busy:
@@ -419,6 +487,14 @@ class AvalonManager:
                 stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
         finally:
             log_fh.close()
+        if sys.platform == "linux":
+            # No core dump: the system reads all of the server's memory for one, and for those 90 seconds
+            # a crashed Avalon is a live process that does not answer.
+            import resource
+            try:
+                resource.prlimit(self.proc.pid, resource.RLIMIT_CORE, (0, 0))
+            except OSError:
+                pass
         self.last_exit = None
         self._start_follower(AVALON_LOG_PATH, 0, self.proc, self.proc.pid)
         self.info = {"profile": profile, "pid": self.proc.pid, "cmd": _redact_cmd(cmd_str),

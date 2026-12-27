@@ -39,8 +39,9 @@ def api_hf_search(q: str):
             for m in res if m.get("modelId")]
 
 @router.get("/api/hf/files")
-def api_hf_files(repo: str):
-    r = httpx.get(f"https://huggingface.co/api/models/{repo}/tree/main", headers=_hf_headers(), timeout=15)
+def api_hf_files(repo: str, recursive: bool = False):
+    r = httpx.get(f"https://huggingface.co/api/models/{repo}/tree/main", headers=_hf_headers(), timeout=15,
+                  params={"recursive": "true"} if recursive else None)
     if r.status_code != 200:
         raise HTTPException(404, f"repo not found: {repo}")
     tree = r.json()
@@ -215,9 +216,12 @@ class PullBody(BaseModel):
     files: list[str]
     sizes: dict[str, int] = {}
 
+def pull_dir(repo: str) -> Path:
+    """Where files pulled from this repo go (subfolders are flattened)."""
+    return Path(CFG["model_dirs"][0]).expanduser() / "hf-pulls" / re.sub(r"[^A-Za-z0-9._-]+", "_", repo)
+
 @router.post("/api/hf/pull")
 def api_hf_pull(b: PullBody):
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", b.repo)
     root_dir = Path(CFG["model_dirs"][0]).expanduser()
     root_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -234,7 +238,7 @@ def api_hf_pull(b: PullBody):
         fname = f.split("/")[-1]
         if not fname.lower().endswith(".gguf"):
             continue
-        dest = root_dir / "hf-pulls" / safe / fname
+        dest = pull_dir(b.repo) / fname
         did = f"{b.repo}:{fname}"
         part = dest.with_suffix(dest.suffix + ".part")
         done_b = part.stat().st_size if part.exists() else 0
