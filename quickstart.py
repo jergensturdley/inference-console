@@ -2,13 +2,17 @@
 
 GET  /api/quickstart?use=chat   this computer in plain words, the model to run on it, other good
                                 choices, and the steps it takes to get there
-POST /api/quickstart/start      do those steps: install llama.cpp, download the model, work out the
+POST /api/quickstart/start      do those steps: install the engine, download the model, work out the
                                 settings, start it, check that it answers, optionally auto-tune
 GET  /api/quickstart/job        progress
 POST /api/quickstart/cancel     stop after the current step (downloads pause and can resume)
 
 It owns no engine logic: installing, downloading, tuning and launching are the panel's own
 functions, run in order. Nothing is downloaded or started without the POST.
+
+Two engines: llama.cpp, which it installs, and Avalon where it is already built. Avalon leads for
+Flash-Next, which it is tuned for; other models it runs like the llama.cpp it is a fork of, so there
+it is the second choice.
 """
 from __future__ import annotations
 
@@ -100,7 +104,15 @@ CATALOG: list[dict] = [
      "files": [("Qwen3-Coder-Next-UD-Q4_K_M.gguf", 45.92)], "good": {"chat": 7.5, "coding": 9.2, "docs": 8.2, "vision": 0, "speed": 6.5},
      "blurb": "A very large coding model for computers with a lot of memory.",
      "meta": {"arch": "qwen3next", "blocks": 48, "n_kv": 2, "k_len": 256, "v_len": 256, "experts": 512, "ctx_len": 262144, "attn_layers": 12}},
+    # Avalon's own build of it: stock llama.cpp does not read these quant types. The size is all 33 parts.
+    {"id": "flash-next-avalon", "name": "Qwen3.8 Flash-Next 125B", "repo": "freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF", "active_b": 3,
+     "mmproj": None, "engine": "avalon", "extra": [("MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf", 1.38)],
+     "files": [("Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf", 88.33)],
+     "good": {"chat": 9, "coding": 9.3, "docs": 9, "vision": 0, "speed": 6},
+     "blurb": "A very large model that Avalon was made for: most of it stays in normal memory, the busiest parts on the graphics card.",
+     "meta": {"arch": "qwen4exp", "blocks": 48, "experts": 512, "ctx_len": 262144}},
 ]
+ENGINE_NAMES = {"llama": "llama.cpp", "avalon": "Avalon"}
 
 
 # ---------------------------------------------------------------- this computer
@@ -193,6 +205,32 @@ def _fit(meta: dict, ctx: int, vit: dict) -> dict | None:
         return {"place": "shared", "tight": False, "need_mb": need, "have_mb": have, "outside": 1 - have / need}
     return None
 
+def _avalon_built() -> bool:
+    return Path(P.AVALON_BIN).exists()
+
+
+def _flash_fit(use: str, vit: dict) -> dict | None:
+    """Flash-Next in Avalon, from its own measurements: the experts it cannot keep in memory are read from
+    disk, so 16 GB of each is enough, and a 20 GB card holds the rest with the longest conversation."""
+    vram, ram = float((vit.get("gpu") or {}).get("total_mb") or 0), float((vit.get("mem") or {}).get("total_gb") or 0)
+    if vram < 15500 or ram < 15:
+        return None
+    return {"place": "shared", "tight": False, "need_mb": 15500, "have_mb": vram, "outside": 0.0, "ctx": USES[use]["ctx"], "avalon": True}
+
+
+def _engines_for(meta: dict, use: str, vit: dict, flash: bool, avalon: bool) -> tuple[list[str], dict | None]:
+    """(engines that can run it here, best first; how it fits in the first one)."""
+    fit = _best_fit(meta, use, vit)
+    llama = P.llama_loads(str(P.CFG.get("server_binary") or P.BIN), meta) is not False
+    if flash and avalon:
+        ff = _flash_fit(use, vit)
+        if ff:
+            return ["avalon"] + (["llama"] if llama and fit else []), ff
+        avalon = False
+    names = (["llama"] if llama else []) + (["avalon"] if avalon and (vit.get("gpu") or {}).get("total_mb") else [])
+    return (names, fit) if fit else ([], None)
+
+
 def _best_fit(meta: dict, use: str, vit: dict) -> dict | None:
     """_fit at the conversation length this use wants, or half of it if that is what fully fits."""
     want = min(USES[use]["ctx"], int(meta.get("ctx_len") or 1 << 20))
@@ -209,6 +247,8 @@ def _fit_text(fit: dict, unified: bool) -> str:
     use = f"uses about {plain.gb(fit['need_mb'])} of {plain.gb(fit['have_mb'])}"
     if fit["place"] == "full":
         return f"Fits {'in memory' if unified else 'fully on your graphics card'}{', but only just' if fit['tight'] else ''} ({use})"
+    if fit.get("avalon"):
+        return "Too big for the graphics card alone. Avalon keeps the busiest parts on it and the rest in normal memory or on disk"
     if fit["place"] == "shared":
         return "Too big for the graphics card alone, so it shares normal memory. Works, but slower"
     return f"Runs on the processor ({use})"
@@ -225,7 +265,7 @@ def _speed(fit: dict, active_b: float) -> str:
 def _score(good: float, fit: dict, active_b: float, use: str) -> float:
     s = good - (0.7 if fit["tight"] else 0) - (0.5 if fit["ctx"] < USES[use]["ctx"] else 0)
     if fit["place"] == "shared":
-        s -= (3 if use == "speed" else 1.5) + fit["outside"] * active_b * 0.5
+        s -= (3 if use == "speed" else 0.7 if fit.get("avalon") else 1.5) + fit["outside"] * active_b * 0.5
     if fit["place"] == "cpu":
         s -= max(0.0, active_b - 2) * 0.5      # every active billion is felt on a processor
     return s
@@ -243,16 +283,21 @@ def _known(name: str) -> dict | None:
 def _local_choices(use: str, vit: dict) -> list[dict]:
     out = []
     unified = bool((vit.get("gpu") or {}).get("unified"))
+    packs = {p["path"]: p for p in P._avalon_scan()} if _avalon_built() else {}
     for m in P.scan_models()["models"]:
         size = (m.get("size") or 0) / GB
         if m.get("adapter") or size < 0.4 or re.search(r"\b(embed|rerank|draft|mtp)", m["name"], re.I):
             continue
         if use == "vision" and not m.get("mmproj"):
             continue
-        if P.llama_knows_arch(str(P.CFG.get("server_binary") or P.BIN), m.get("arch") or "") is False:
-            continue
-        fit = _best_fit(m, use, vit)
-        if not fit:
+        part = P.SPLIT_RE.search(Path(m["path"]).stem)
+        if part and len(m.get("shards") or []) < int(part.group(2)):
+            continue                            # still downloading
+        pack = packs.get(m["path"])
+        if pack and use == "vision" and pack["no_images"]:
+            pack = None
+        engines, fit = _engines_for(m, use, vit, bool(pack and pack["flash_next"]), bool(pack))
+        if not engines:
             continue
         e = _known(m["name"])
         num = re.search(r"A(\d+(?:\.\d+)?)B", m["name"]) or re.search(r"(\d+(?:\.\d+)?)B\b", m["name"], re.I)
@@ -262,10 +307,18 @@ def _local_choices(use: str, vit: dict) -> list[dict]:
             continue
         out.append({"id": m["path"], "local": True, "path": m["path"], "name": m["name"], "size_gb": round(size, 1),
                     "why": e["blurb"] if e else "One of the models you already have.",
-                    "fit": fit["place"], "fit_text": _fit_text(fit, unified), "speed": _speed(fit, active), "ctx": fit["ctx"],
+                    "fit": fit["place"], "fit_text": _fit_text(fit, unified), "speed": _speed(fit, active), "ctx": fit["ctx"], "engines": engines,
                     # already here: a new download has to be clearly better to be worth it
                     "score": round(_score(good, fit, active, use) + 1.2, 2)})
     return out
+
+
+def _pulled_gb(repo: str) -> float:
+    """What an earlier, unfinished download of this repo already takes: it does not need that space twice."""
+    try:
+        return sum(f.stat().st_size for f in P.pull_dir(repo).glob("*") if f.is_file()) / GB
+    except OSError:
+        return 0.0
 
 
 def _catalog_choices(use: str, vit: dict, disk: float | None) -> list[dict]:
@@ -275,20 +328,27 @@ def _catalog_choices(use: str, vit: dict, disk: float | None) -> list[dict]:
         good = e["good"].get(use, 0)
         if not good:
             continue
-        mm = e["mmproj"][1] if e["mmproj"] else 0
+        only = e.get("engine")
+        avalon = _avalon_built() and P.llama_knows_arch(P.AVALON_BIN, e["meta"]["arch"]) is not False
+        if only == "avalon" and not avalon:
+            continue
+        mm = (e["mmproj"][1] if e["mmproj"] else 0) + sum(gb for _, gb in e.get("extra", []))
         best = None
         for fname, gb in e["files"][:1 if use == "speed" else None]:      # the largest version that still fits comfortably
             meta = {**e["meta"], "size": int((gb + mm) * GB), "moe": bool(e["meta"].get("experts")), "path": "", "name": fname}
-            fit = _best_fit(meta, use, vit)
-            if not fit or (disk is not None and gb + mm + 2 > disk):
+            engines, fit = _engines_for(meta, use, vit, only == "avalon", avalon)
+            if only:
+                engines = [x for x in engines if x == only]
+            if not engines or (disk is not None and gb + mm + 2 > disk + _pulled_gb(e["repo"])):
                 continue
             if best is None or (fit["place"] == best[2]["place"] == "full" and not fit["tight"] and fit["ctx"] >= best[2]["ctx"]):
-                best = (fname, gb, fit)
+                best = (fname, gb, fit, engines)
         if best:
-            fname, gb, fit = best
+            fname, gb, fit, engines = best
             out.append({"id": e["id"], "local": False, "name": e["name"], "repo": e["repo"], "file": fname, "size_gb": round(gb + mm, 1),
                         "why": e["blurb"], "fit": fit["place"], "fit_text": _fit_text(fit, unified), "speed": _speed(fit, e["active_b"]), "ctx": fit["ctx"],
-                        "score": round(_score(good, fit, e["active_b"], use), 2)})
+                        "engines": engines, # nobody should get a 90 GB download by pressing the default button
+                        "score": round(_score(good, fit, e["active_b"], use) - (1.5 if only else 0), 2)})
     return out
 
 
@@ -300,14 +360,18 @@ def plan(use: str = "chat") -> dict:
     names = {(_known(c["name"]) or {}).get("id") for c in have}
     choices = sorted(have + [c for c in _catalog_choices(use, vit, disk) if c["id"] not in names], key=lambda c: -c["score"])
     caps = P.bin_caps(str(P.CFG.get("server_binary") or P.BIN))
+    alts = choices[1:6]
+    if _avalon_built() and not any(c["engines"][0] == "avalon" for c in choices[:6]):
+        alts += [c for c in choices[6:] if c["engines"][0] == "avalon"][:1]     # what Avalon is for stays in view
     note = ""
     if not choices:
         note = ("There is not enough free disk space for any of the suggested models. Free some space and try again."
                 if disk is not None and disk < 5 else
                 "None of the suggested models fits this computer for that. Try “Everyday chat”, or search for a smaller model in Downloads.")
     return {"use": use, "use_label": USES[use]["label"], "uses": [{"id": k, "label": v["label"]} for k, v in USES.items()],
-            "machine": machine(vit), "engine": {"installed": bool(caps.get("exists")), "version": caps.get("version") or ""},
-            "pick": choices[0] if choices else None, "alternatives": choices[1:6], "note": note,
+            "machine": machine(vit), "engine": {"installed": bool(caps.get("exists")), "version": caps.get("version") or "", "avalon": _avalon_built()},
+            "engine_names": ENGINE_NAMES,
+            "pick": choices[0] if choices else None, "alternatives": alts, "note": note,
             "models_count": len(P.scan_models()["models"])}
 
 
@@ -339,7 +403,11 @@ def _detail(e: Exception) -> str:
     return str(getattr(e, "detail", "") or e or type(e).__name__)
 
 
-def _do_engine() -> None:
+def _do_engine(engine: str = "llama") -> None:
+    if engine == "avalon":
+        if not _avalon_built():
+            raise RuntimeError("Avalon is not built on this computer. Choose llama.cpp, or build Avalon in Settings.")
+        return _set("engine", "done", "Avalon is already installed")
     if P.bin_caps(str(P.CFG.get("server_binary") or P.BIN)).get("exists"):
         return _set("engine", "done", "Already installed")
     _set("engine", "running", "Downloading llama.cpp for this computer")
@@ -360,18 +428,34 @@ def _do_model(pick: dict) -> str:
         return pick["path"]
     e = next(x for x in CATALOG if x["id"] == pick["id"])
     _set("model", "running", "Asking Hugging Face for the file")
-    listed = {f["path"]: int(f["size"] or 0) for f in P.api_hf_files(e["repo"])}
-    want = [pick["file"]] + ([e["mmproj"][0]] if e["mmproj"] else [])
-    if want[0] not in listed:
-        raise RuntimeError(f"{want[0]} is no longer offered by {e['repo']}. Pick another model, or search for one in Downloads.")
-    want = [w for w in want if w in listed]
-    ids = P.api_hf_pull(P.PullBody(repo=e["repo"], files=want, sizes={w: listed[w] for w in want}))["started"]
+    listed = {f["path"]: int(f["size"] or 0) for f in P.api_hf_files(e["repo"], recursive=bool(e.get("extra")))}
+    split = P.SPLIT_RE.search(Path(pick["file"]).stem)
+    parts = [pick["file"].replace(split.group(0), f"-{i:05d}-of-{split.group(2)}") for i in range(1, int(split.group(2)) + 1)] if split else [pick["file"]]
+    gone = next((x for x in parts if x not in listed), None)
+    if gone:
+        raise RuntimeError(f"{gone} is no longer offered by {e['repo']}. Pick another model, or search for one in Downloads.")
+    want = parts + [w for w in ([e["mmproj"][0]] if e["mmproj"] else []) + [f for f, _ in e.get("extra", [])] if w in listed]
     total = sum(listed[w] for w in want) or 1
+    folder = P.pull_dir(e["repo"])
+
+    def here(w: str) -> bool:               # finished by an earlier try: a finished file would start over
+        f = folder / w.split("/")[-1]
+        return listed[w] > 0 and f.is_file() and f.stat().st_size == listed[w]
+    todo = [w for w in want if not here(w)]
+    kept = total - sum(listed[w] for w in todo)
+    ids: list[str] = []
     while True:
         jobs = [P.DOWNLOADS.get(i) or {} for i in ids]
-        done = sum(int(j.get("done") or 0) for j in jobs)
+        room = 4 - sum(j.get("status") in ("queued", "downloading") for j in jobs)      # not 33 connections at once
+        if todo and room > 0 and not JOB.get("cancel") and not any(j.get("status") in ("error", "paused") for j in jobs):
+            batch, todo = todo[:room], todo[room:]
+            ids += P.api_hf_pull(P.PullBody(repo=e["repo"], files=batch, sizes={w: listed[w] for w in batch}))["started"]
+            jobs = [P.DOWNLOADS.get(i) or {} for i in ids]
+        done = kept + sum(int(j.get("done") or 0) for j in jobs)
         if JOB.get("cancel"):
             for i in ids:
+                if (P.DOWNLOADS.get(i) or {}).get("status") == "done":
+                    continue
                 try:
                     P.api_cancel(P.CancelBody(id=i))
                 except HTTPException:
@@ -380,21 +464,21 @@ def _do_model(pick: dict) -> str:
         bad = next((j for j in jobs if j.get("status") in ("error", "paused")), None)
         if bad:
             raise RuntimeError("The download stopped: " + (bad.get("error") or "it was paused") + ". Press Try again to continue where it left off.")
-        if all(j.get("status") == "done" for j in jobs):
+        if not todo and all(j.get("status") == "done" for j in jobs):
             break
         _set("model", "running", f"{done / GB:.1f} of {total / GB:.1f} GB", min(99, round(100 * done / total)))
         time.sleep(POLL_S)
     _set("model", "done", f"{total / GB:.1f} GB downloaded", 100)
-    return P.DOWNLOADS[ids[0]]["dest"]
+    return str(folder / pick["file"].split("/")[-1])
 
 
-def _wait_ready() -> str:
+def _wait_ready(engine: str = "llama") -> str:
     """'' once the server answers, else why it did not."""
     t0 = time.time()
-    while time.time() - t0 < START_TIMEOUT_S:
+    while time.time() - t0 < START_TIMEOUT_S * (1.5 if engine == "avalon" else 1):      # tens of GB to read
         _check_stop()
-        st = P.MGR.status()
-        if st.get("ready"):
+        st = P.SMGR.status() if engine == "avalon" else P.MGR.status()
+        if st.get("ready") or st.get("state") == "ready":
             return ""
         if not st.get("running"):
             return "stopped"
@@ -406,12 +490,60 @@ def _crowded(fit: str, cfg: dict) -> str:
     """Why a model that fits this card would not go fully on it now: something else holds the memory."""
     g = (P.vitals() or {}).get("gpu") or {}
     used = float(g.get("used_mb") or 0)
-    if fit != "full" or used < 2048 or P.MGR.status().get("running"):      # our own model is replaced anyway
+    if fit != "full" or used < 2048 or P.MGR.status().get("running") or P.SMGR.status().get("running"):  # ours is replaced anyway
         return ""
     if plain.placement(cfg, P.OPT_AGENT._blocks_of(cfg))[0].startswith("Fully"):
         return ""
     return (f"Something else is using {plain.gb(used)} of graphics memory, so this model would run slowly. Close it (a game, "
             "browser or image generator, or an engine on the Engines page), then press Try again.")
+
+
+def _launch(engine: str, cfg: dict, use: str) -> dict:
+    """Start it, and after a crash try the agent's fix, twice at most. Returns the settings that worked."""
+    agent = P.OPT_AGENT
+    # The page asked before replacing what runs. Strata and Maya are not quick setup's to stop.
+    if engine == "avalon" and P.MGR.status().get("running"):
+        P.MGR.stop()
+    elif engine == "llama" and P.SMGR.status().get("running"):
+        P.SMGR.stop()
+    busy = P._gpu_busy(engine)
+    if busy:
+        raise RuntimeError(f"{busy} is using the graphics card. Stop it on the Engines page, then press Try again.")
+    for attempt in range(3):
+        _check_stop()
+        _set("start", "running", "Loading the model. Large ones take a few minutes" if not attempt else "Trying again with lighter settings")
+        agent.apply_config(engine=engine, config=cfg, launch=True, goal=USES[use]["goal"], checkpoint_label="Before quick setup")
+        why = _wait_ready(engine)
+        if not why:
+            _set("start", "done", "Running")
+            return cfg
+        diag = agent.diagnose_failure(engine=engine, last_config=cfg, use_llm=False)
+        if why == "timeout" or not diag.get("fix_config"):
+            break
+        cfg = diag["fix_config"]
+    raise RuntimeError(f"The model did not start. {diag['plain']['what']}. {diag['plain']['todo']}.")
+
+
+def _do_start_avalon(path: str, use: str, ctx: int) -> dict:
+    """Avalon places the model itself, so its profiles are the settings. Flash-Next keeps what the person
+    saved for it; other models get their own profile, so they never overwrite that."""
+    flash = P._is_flash_next(path)
+    prof = "compact" if flash else "everyday"
+    saved = {k: v for k, v in P._clean_tune((P.CFG.get("avalon_tune") or {}).get(prof)).items() if k != "profile"}
+    cfg = {"profile": prof, **P.AVALON_PROFILES[prof]["defaults"], **saved}
+    if not flash:
+        cfg["ctx"] = ctx
+    before = P.CFG.get("avalon_model") or ""
+    P._pin_avalon_model(path)
+    try:
+        cfg["ctx"] = min(int(cfg["ctx"]), P._avalon_target().get("ctx_len") or int(cfg["ctx"]))
+        how = "Your saved Avalon settings" if flash and saved else "Avalon decides what goes on the graphics card"
+        _set("settings", "done", how + (f". {P.NO_IMAGES}" if P._avalon_target().get("no_images") else ""))
+        return _launch("avalon", cfg, use)
+    except Exception:
+        if before != path and (not before or Path(before).is_file()):
+            P._pin_avalon_model(before)
+        raise
 
 
 def _do_start(path: str, use: str, ctx: int, fit: str = "") -> dict:
@@ -423,36 +555,25 @@ def _do_start(path: str, use: str, ctx: int, fit: str = "") -> dict:
     cfg = rec["config"]
     _set("settings", "done", rec["plain"]["verdict"])
     busy = P._gpu_busy("llama")
-    if busy:
+    if busy and busy != "Avalon":               # _launch replaces Avalon
         raise RuntimeError(f"{busy} is using the graphics card. Stop it on the Engines page, then press Try again.")
     crowded = _crowded(fit, cfg)
     if crowded:
         raise RuntimeError(crowded)
-    for attempt in range(3):
-        _check_stop()
-        _set("start", "running", "Loading the model. Large ones take a few minutes" if not attempt else "Trying again with lighter settings")
-        agent.apply_config(engine="llama", config=cfg, launch=True, goal=USES[use]["goal"], checkpoint_label="Before quick setup")
-        why = _wait_ready()
-        if not why:
-            _set("start", "done", "Running")
-            return cfg
-        diag = agent.diagnose_failure(engine="llama", last_config=cfg, use_llm=False)
-        if why == "timeout" or not diag.get("fix_config"):
-            break
-        cfg = diag["fix_config"]
-    raise RuntimeError(f"The model did not start. {diag['plain']['what']}. {diag['plain']['todo']}.")
+    return _launch("llama", cfg, use)
 
 
-def _do_check() -> dict:
+def _do_check(engine: str = "llama") -> dict:
     _set("check", "running", "Asking it a short question")
-    r = P.api_benchmark_run(P.BenchRunBody(prompt_key="short", max_tokens=64, engine="llama", warmup=True))
+    r = P.api_benchmark_run(P.BenchRunBody(prompt_key="short", max_tokens=64, engine=engine, warmup=True))
     _set("check", "done", f"{r['tok_s']:g} tokens per second, {plain.speed_feel(r['tok_s'])}")
     return r
 
 
-def _do_tune(path: str, use: str, ctx: int) -> None:
+def _do_tune(path: str, use: str, ctx: int, engine: str = "llama", profile: str = "flagship") -> None:
     _set("tune", "running", "Testing a few settings")
-    P.OPT_AGENT.start_tune(engine="llama", goal=USES[use]["goal"], model=path, constraints={"min_ctx": ctx},
+    P.OPT_AGENT.start_tune(engine=engine, goal=USES[use]["goal"], model=path, profile=profile,
+                           constraints={"min_ctx" if engine == "llama" else "ctx": ctx},
                            max_trials=4, max_seconds=600)
     while True:
         st = P.OPT_AGENT.tune_status()
@@ -469,24 +590,26 @@ def _do_tune(path: str, use: str, ctx: int) -> None:
 
 
 def _run(pick: dict, use: str, tune: bool) -> None:
-    step = "engine"
+    step, engine = "engine", pick["engine"]
     try:
-        _do_engine()
+        _do_engine(engine)
         _check_stop()
         step = "model"
         path = _do_model(pick)
         _check_stop()
         step = "settings"
-        cfg = _do_start(path, use, pick["ctx"], pick["fit"])
+        cfg = _do_start_avalon(path, use, pick["ctx"]) if engine == "avalon" else _do_start(path, use, pick["ctx"], pick["fit"])
         step = "check"
-        bench = _do_check()
+        bench = _do_check(engine)
         if tune:
             step = "tune"
             _check_stop()
-            _do_tune(path, use, pick["ctx"])
+            _do_tune(path, use, cfg["ctx"] if engine == "avalon" else pick["ctx"], engine, cfg.get("profile") or "flagship")
         tok = ((JOB.get("report") or {}).get("after") or {}).get("tok_s") or bench["tok_s"]
+        if engine == "avalon" and not P._avalon_target().get("draft"):
+            cfg = {**cfg, "draft_n": 0}             # the profile asks for a draft; this model has none
         JOB["result"] = {"name": pick["name"], "path": path, "tok_s": tok, "feel": plain.speed_feel(tok),
-                         "settings": plain.explain_config(cfg, blocks=P.OPT_AGENT._blocks_of(cfg))}
+                         "settings": plain.explain_config(cfg, engine=engine, blocks=P.OPT_AGENT._blocks_of(cfg))}
         JOB["state"] = "done"
     except _Stop:
         JOB["state"] = "cancelled"
@@ -522,6 +645,7 @@ def api_job():
 class StartBody(BaseModel):
     use: str = "chat"
     pick: str = ""             # catalog id or local model path; "" = the recommendation
+    engine: str = ""           # one of the pick's engines; "" = its first
     tune: bool = False
     confirm: bool = False      # installs software and downloads gigabytes: the UI says how much first
 
@@ -535,6 +659,9 @@ def api_start(b: StartBody):
     pick = next((x for x in options if not b.pick or x["id"] == b.pick), None)
     if pick is None:
         raise HTTPException(404, pl["note"] or "that model is not one of the suggestions for this computer")
+    if b.engine and b.engine not in pick["engines"]:
+        raise HTTPException(400, f"{ENGINE_NAMES.get(b.engine, b.engine)} cannot run {pick['name']} on this computer")
+    pick = {**pick, "engine": b.engine or pick["engines"][0]}
     with _lock:
         if JOB.get("state") == "running":
             raise HTTPException(409, "quick setup is already running")

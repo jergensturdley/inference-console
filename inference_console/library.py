@@ -2,7 +2,7 @@
 estimate and launch recommendation, iGPU detection.
 
 Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
-import os, re, struct, subprocess, time
+import mmap, os, re, struct, subprocess, time
 from pathlib import Path
 
 import gguf_tensors
@@ -89,7 +89,7 @@ GTYPES = {0:1,1:1,2:1,3:1,4:4,5:4,6:4,7:1,8:None,9:None,10:8,11:8,12:8}  # value
 NAMES = {0:"u8",1:"i8",2:"u16",3:"i16",4:"u32",5:"i32",6:"f32",7:"bool",8:"str",9:"arr",10:"u64",11:"i64",12:"f64"}
 FMT = {0:("<B",1),1:("<b",1),2:("<H",2),3:("<h",2),4:("<I",4),5:("<i",4),6:("<f",4),7:("<?",1),10:("<Q",8),11:("<q",8),12:("<d",8)}
 WANT_GENERIC = {"general.architecture","general.name","general.file_type","general.size_label","general.quantization_imatrix",
-                "general.type"}
+                "general.type", "tokenizer.ggml.model", "tokenizer.ggml.pre", "clip.projector_type", "clip.vision.projector_type"}
 
 def gguf_metadata(path: Path, limit_mb: int = 64):
     """Parse GGUF header KVs. Returns dict of interesting keys. Raises on bad magic."""
@@ -348,6 +348,8 @@ def scan_models():
                 "imatrix": bool(md.get("general.quantization_imatrix", False)),
                 "mmproj": mmproj,
                 "adapter": md.get("general.type") == "adapter",   # a LoRA, not a model
+                # how it splits text; only BPE models (tokenizer "gpt2") name one that a build must know
+                "tok_pre": md.get("tokenizer.ggml.pre") or "" if md.get("tokenizer.ggml.model") == "gpt2" else "",
             }
             if sm:
                 m["shards"] = [{"path": str(f), "size": st.st_size, "name": f.name}]
@@ -366,6 +368,68 @@ def scan_models():
     for stale in [k for k in _model_cache if k[0] not in live_paths]:
         _model_cache.pop(stale, None)
     return {"models": models, "mmproj": accessories}
+
+_llama_arch_cache: dict = {}
+
+
+def _build_names(binary: str, name: str, lib: str, controls: tuple) -> bool | None:
+    """Whether a llama.cpp build (llama-server and the `lib` libraries beside it) contains `name`. Its tables
+    are plain strings. None when they cannot be read that way: `controls` are names every build has."""
+    try:
+        exe = Path(binary).resolve(strict=True)
+        files = [exe] + sorted(p for d in {exe.parent, exe.parent.parent / "lib"} if d.is_dir()
+                               for p in d.glob(lib) if re.search(r"\.(so|dylib|dll)(\.|$)", p.name))
+        key = (name, lib, tuple((str(f), f.stat().st_mtime_ns) for f in files))
+    except OSError:
+        return None
+    if key not in _llama_arch_cache:
+        def has(word: str) -> bool:
+            for f in files:
+                try:
+                    with open(f, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                        if mm.find(word.encode() + b"\0") >= 0:
+                            return True
+                except (OSError, ValueError):
+                    continue
+            return False
+        _llama_arch_cache[key] = has(name) if all(map(has, controls)) else None
+    return _llama_arch_cache[key]
+
+
+def llama_knows_arch(binary: str, arch: str) -> bool | None:
+    return _build_names(binary, arch, "*llama*", ("qwen2moe", "gemma2")) if arch and arch != "?" else None
+
+
+def llama_knows_tokenizer(binary: str, m: dict) -> bool | None:
+    """A build can know a model's architecture and still refuse it over a newer tokenizer (Qwen4)."""
+    return _build_names(binary, m["tok_pre"], "*llama*", ("qwen2", "llama-bpe")) if m.get("tok_pre") else None
+
+
+def llama_loads(binary: str, m: dict) -> bool | None:
+    """Whether this build can load a library model; None when that cannot be told."""
+    return False if llama_knows_tokenizer(binary, m) is False else llama_knows_arch(binary, m.get("arch") or "")
+
+
+_projector_cache: dict = {}
+
+
+def mmproj_projector(mmproj: str) -> str:
+    """The projector type an image file names, "" when it cannot be read."""
+    try:
+        key = (mmproj, os.stat(mmproj).st_mtime_ns)
+        if key not in _projector_cache:
+            md = gguf_metadata(Path(mmproj))
+            _projector_cache[key] = md.get("clip.vision.projector_type") or md.get("clip.projector_type") or ""
+    except Exception:
+        return ""
+    return _projector_cache[key]
+
+
+def llama_knows_projector(binary: str, mmproj: str) -> bool | None:
+    """Whether this build can read an image file. One it cannot read stops the whole model from loading."""
+    name = mmproj_projector(mmproj)
+    return _build_names(binary, name, "*mtmd*", ("gemma3", "pixtral")) if name else None
+
 
 # ---------------------------------------------------------------- VRAM fit & launch profiles
 LAUNCH_PROFILES_PATH = APP_DIR / "launch-profiles.json"

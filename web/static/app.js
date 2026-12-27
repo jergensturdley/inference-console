@@ -287,16 +287,16 @@ async function loadEngineModels(refresh){
 }
 const engOf=m=>(ENG&&ENG.by_path&&ENG.by_path[m.path])||{llama:null,engines:[]};
 // Strata names only a profile; the panel adds the form it launched, which is what a row carries.
-const engRunning=x=>x.engine==='maya'?!!(x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config)
+const engRunning=x=>x.engine==='avalon'?!!(AV&&AV.running&&AV.model_path&&AV.model_path===x.path):x.engine==='maya'?!!(x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config)
   :x.engine==='strata'&&!x.refused&&!!(x.form&&STRATA&&STRATA.running&&STRATA.form)&&['family','model','model_path'].every(k=>String(x.form[k]||'').toLowerCase()===String(STRATA.form[k]||'').toLowerCase());
-const engReady=x=>x.engine==='maya'?MAYA.state==='ready':STRATA.health==='ready';
+const engReady=x=>x.engine==='avalon'?AV.state==='ready':x.engine==='maya'?MAYA.state==='ready':STRATA.health==='ready';
 function engBtnText(x){return engRunning(x)?(engReady(x)?'Running in '+ENG_NAME[x.engine]:'Loading in '+ENG_NAME[x.engine]+'…'):x.state==='setup'?'Set up for '+ENG_NAME[x.engine]+'…':'Load in '+ENG_NAME[x.engine]}
 // ref: "path|index" for a library row, "extra|index" for the list below it
 function engBtnHtml(x,ref,primary){
   // a library row has no room for the reason: the button shows it
   if(x.refused&&!primary)return '<button type="button" class="btn xs ghost eng-btn" data-act="eng" data-eng="'+esc(ref)+'" title="Show why">'+ENG_NAME[x.engine]+' can\'t run this</button>';
   if(x.state==='off')return '<span class="mt eng-off">'+ENG_NAME[x.engine]+': '+esc(x.reason||'not available')+'</span>';
-  const tip=x.config?' title="Config '+esc(x.detail||'')+(x.ctx?' · '+n0(x.ctx)+' ctx':'')+'"':'';
+  const tip=x.note?' title="'+esc(x.note)+'"':x.config?' title="Config '+esc(x.detail||'')+(x.ctx?' · '+n0(x.ctx)+' ctx':'')+'"':'';
   return '<button type="button" class="btn xs'+(primary?' primary':' eng-btn')+'" data-act="eng" data-eng="'+esc(ref)+'"'+tip+(engRunning(x)?' disabled':'')+'>'+esc(engBtnText(x))+'</button>';
 }
 function renderEngineExtras(q){
@@ -328,17 +328,17 @@ async function engLaunch(x,name,btn){
       toast('Setting up '+name+' for Maya','ok',8000,{actions:[{label:'Follow',run:()=>setTab('settings')}]});
       await loadSetup();
     }else if(x.engine==='strata')await stLaunchConfirm(x.form,null,name);
-    else if(x.engine==='avalon')await avLaunchPack(x.path,name);
+    else if(x.engine==='avalon')await avLaunchPack(x.path,name,x.profile,x.note);
     else await mayaLaunch(x.config,name);
   }catch(e){if(!e.cancelled)toast((x.state==='setup'?'Maya setup':ENG_NAME[x.engine]+' start')+' failed: '+e.message,'err',15000)}
   await pollEngines(true);renderModels();   // redraws the button too
 }
-async function avLaunchPack(path,name){
+async function avLaunchPack(path,name,profile,note){
   if(AV&&AV.running&&!await confirmDlg('Replace the Avalon model','Stop Avalon'+(AV.model?' (<b>'+esc(String(AV.model).split('/').pop())+'</b>)':'')+' and load <b>'+esc(name)+'</b>?<br><br>Requests in flight are interrupted.','Stop & load',true))throw cancelled();
-  const prof=ASEL||'flagship';
+  const prof=profile||ASEL||'flagship';   // a model other than Flash-Next brings its own
   await withConflictRetry(()=>post('/api/avalon/start',{profile:prof,model:path}));   // reselects the old pack if this fails
   AV_TGT_SIG='';
-  toast('Avalon is loading '+name+' ('+((ALIST||[]).find(p=>p.key===prof)||{label:prof}).label+')','ok',6000,{actions:[{label:'Open Avalon',run:()=>setTab('avalon')}]});
+  toast('Avalon is loading '+name+' ('+((ALIST||[]).find(p=>p.key===prof)||{label:prof}).label+')'+(note?'. '+note:''),'ok',6000,{actions:[{label:'Open Avalon',run:()=>setTab('avalon')}]});
 }
 async function mayaLaunch(config,name){
   const sw=!!(MAYA&&MAYA.running);
@@ -411,9 +411,10 @@ function modelRow(m,i){
     ?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M6 9l6 6 6-6"/></svg>'
     :'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M9 6l6 6-6 6"/></svg>';
   // other engines: the first one that can start leads when this llama.cpp build cannot read the model
-  const eng=engOf(m),can=st=>eng.engines.findIndex(x=>x.state===st),lead=eng.llama!==false?-1:can('ready')>=0?can('ready'):can('setup');
+  // Avalon runs most GGUFs, so for anything but its own family its button waits in the ⋯ menu
+  const eng=engOf(m),quiet=x=>x.engine==='avalon'&&x.profile&&eng.llama!==false&&!engRunning(x),can=st=>eng.engines.findIndex(x=>x.state===st),lead=eng.llama!==false?-1:can('ready')>=0?can('ready'):can('setup');
   if(eng.llama===false)tags.push('<span class="tag warn" title="The configured llama-server does not list the architecture '+esc(m.arch)+'. A newer build may.">not in this llama.cpp build</span>');
-  eng.engines.forEach((x,k)=>{if(k!==lead&&(x.state!=='off'||eng.llama===false||x.config||x.refused))tags.push(engBtnHtml(x,m.path+'|'+k))});
+  eng.engines.forEach((x,k)=>{if(k!==lead&&!quiet(x)&&(x.state!=='off'||eng.llama===false||x.config||x.refused))tags.push(engBtnHtml(x,m.path+'|'+k))});
   if(sh)tags.push('<button class="btn xs ghost" data-act="shards" title="Show individual shard files">'+chev+' '+m.shards.length+' shards</button>');
   const tps=m.bench&&m.bench.gen_tps;
   return '<div class="mrow'+(running?' run':'')+'" data-i="'+i+'" data-path="'+esc(m.path)+'" data-name="'+esc(m.name)+'" data-size="'+esc(m.size_h)+'"'+(sh?' data-shards="'+m.shards.length+'"':'')+'>'
@@ -434,6 +435,7 @@ function modelRow(m,i){
       'igpu-full|Integrated graphics','igpu-vision|Integrated graphics, with images','cpu-only|Processor only']
       .map(o=>{const p=o.split('|');return '<option value="'+p[0]+'"'+(p[0]===savedP?' selected':'')+'>'+p[1]+'</option>'}).join('')
     +'</select></label>'
+    +eng.engines.map((x,k)=>quiet(x)&&x.state==='ready'?engBtnHtml(x,m.path+'|'+k):'').join('')
     +'<button class="btn xs" data-act="copy" title="'+esc(m.path)+'">Copy path</button>'
     +'<button class="btn xs danger" data-act="del" title="'+(sh?'Delete all shard files of this pack':'Delete model file')+'">Delete…</button></div></details></div></div>';
 }
@@ -971,7 +973,8 @@ async function pollEngines(force){
   await Promise.all([get('strata','/api/strata/status',s=>{STRATA=s}),get('avalon','/api/avalon/status',s=>{AV=s}),get('maya','/api/maya/status',s=>{MAYA=s})]);
   drawHeader();drawChatTarget();
   const run=(MAYA&&MAYA.running&&MAYA.config_path?MAYA.config_path+'|'+MAYA.state:'')   // library rows show what loads or runs
-    +(STRATA&&STRATA.running&&STRATA.form?JSON.stringify(STRATA.form)+STRATA.health:'');
+    +(STRATA&&STRATA.running&&STRATA.form?JSON.stringify(STRATA.form)+STRATA.health:'')
+    +(AV&&AV.running&&AV.model_path?AV.model_path+AV.state:'');
   if(run!==ENG_ROW){ENG_ROW=run;renderModels()}
 }
 let ENG_ROW='';
@@ -2177,7 +2180,7 @@ async function loadAvalonTargets(){
     const sel=$('#avtargetsel');
     sel.innerHTML=(d.targets||[]).map(t=>'<option value="'+esc(t.path)+'"'+(t.current?' selected':'')+'>'
       +esc(t.base)+(t.size_h?' · '+esc(t.size_h):'')+(t.shards>1?' · '+t.shards+' shards':'')+(t.draft?' · MTP':'')+'</option>').join('');
-    $('#avtargetdraft').textContent=d.has_draft?'MTP draft available':'no MTP draft for this pack';
+    $('#avtargetdraft').textContent=(d.note?d.note+' · ':'')+(d.has_draft?'MTP draft available':'no MTP draft for this model');
   }catch(e){}
 }
 $('#avtargetsel').addEventListener('change',async()=>{
@@ -2206,7 +2209,7 @@ async function loadAvalonSnaps(){
       +'<button class="btn xs danger" data-snapdel="'+esc(s.id)+'" title="Delete snapshot" aria-label="Delete snapshot">'+xSvg+'</button></div>').join('');
     $$('[data-snaplaunch]').forEach(b=>b.addEventListener('click',async()=>{
       b.disabled=true;
-      try{await withConflictRetry(()=>post('/api/avalon/snapshots/launch',{id:b.dataset.snaplaunch}));toast('Avalon starting (125B load takes a while)','ok');AV_TGT_SIG='';loadAvalon();}
+      try{await withConflictRetry(()=>post('/api/avalon/snapshots/launch',{id:b.dataset.snaplaunch}));toast('Avalon is starting. Large models take a few minutes.','ok');AV_TGT_SIG='';loadAvalon();}
       catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',12000)}
       b.disabled=false;
     }));
@@ -3719,7 +3722,7 @@ $$('[data-ag-tpl]').forEach(b=>b.addEventListener('click',()=>openAgentTemplate(
 $('#ag-quickpick').addEventListener('change',e=>{const v=e.target.value;e.target.value='';if(v)openAgentTemplate(v)});
 
 /* ============================== home: quick setup & checkup ============================== */
-let QS=null,QSJ=null,QS_TIMER=null,QS_USE='chat',QS_PICK='',QS_NEW=false,CHK=null;
+let QS=null,QSJ=null,QS_TIMER=null,QS_USE='chat',QS_PICK='',QS_ENGINE='',QS_NEW=false,CHK=null;
 try{QS_USE=localStorage.getItem('ic.use')||'chat'}catch(_){}
 const GLOSS_NAME={moe:'MoE',vram:'VRAM',gguf:'GGUF','kv cache':'KV cache'};
 async function loadHome(){
@@ -3730,7 +3733,7 @@ async function loadHome(){
   $('#qs-machine').innerHTML='<p style="margin:0 0 6px"><b>'+esc(m.sentence)+'.</b></p><p class="hint" style="margin:0 0 10px">'+esc(m.means)+'</p><div class="kvs">'
     +(m.cpu_threads?'<span class="tag">Processor: <b>'+esc(m.cpu_threads)+' threads</b></span>':'')
     +(m.disk_free_gb!=null?'<span class="tag'+(m.disk_free_gb<15?' warn':'')+'">Free disk space: <b>'+esc(m.disk_free_gb)+' GB</b></span>':'')
-    +'<span class="tag'+(QS.engine.installed||ACTIVE?'':' warn')+'">Engine: <b>'+(QS.engine.installed?'llama.cpp ready':ACTIVE?'running':'not installed yet')+'</b></span>'
+    +'<span class="tag'+(QS.engine.installed||QS.engine.avalon||ACTIVE?'':' warn')+'">Engine: <b>'+([QS.engine.installed?'llama.cpp':'',QS.engine.avalon?'Avalon':''].filter(Boolean).join(' and ')+' ready').replace(/^ ready$/,ACTIVE?'running':'not installed yet')+'</b></span>'
     +'<span class="tag">Models: <b>'+n0(QS.models_count)+'</b></span></div>';
   await loadCheckup();
   if(QSJ.state==='running')qsPollJob();
@@ -3747,6 +3750,7 @@ async function loadCheckup(){
 }
 // Quick setup announces its own end; the steps inside it stay quiet.
 const qsOwns=t=>!!(QSJ&&QSJ.started&&t>=QSJ.started-1&&(!QSJ.finished||t<=QSJ.finished));
+const qsEngine=p=>p.engines.includes(QS_ENGINE)?QS_ENGINE:p.engines[0];
 const qsPick=()=>[QS.pick,...QS.alternatives].find(x=>x&&x.id===QS_PICK)||QS.pick;
 function qsStepsHtml(j){
   const ic={done:'✓',running:'●',failed:'✕',cancelled:'–',skipped:'–',pending:'○'};
@@ -3772,16 +3776,18 @@ function qsDraw(){
       +(act.settings&&act.settings.length?'<details class="more"><summary>How it is set up</summary>'+settingsHtml(act.settings)+'</details>':'')
       +(mine&&j.report?'<details class="more"><summary>What fine-tuning found</summary><div class="report">'+tuneReportHtml(j.report)+(j.report.undo_checkpoint?'<div class="actrow"><button class="btn sm" data-qs="undo">Undo</button></div>':'')+'</div></details>':'');
   }else{
-    const p=qsPick(),alts=[QS.pick,...QS.alternatives].filter(Boolean);
+    const p=qsPick(),alts=[QS.pick,...QS.alternatives].filter(Boolean),en=p&&qsEngine(p),inst=en==='llama'&&!QS.engine.installed;
     h='<div class="hd"><h2>'+(QS.models_count?'Start a model':'Let\'s get you started')+'</h2>'+(act?'<button class="btn sm ghost" data-qs="back">Back</button>':'')+'</div>'
       +'<div class="qsform"><div class="field"><label for="qs-use">What do you want to use it for?</label><select id="qs-use">'
       +QS.uses.map(u=>'<option value="'+esc(u.id)+'"'+(u.id===QS.use?' selected':'')+'>'+esc(u.label)+'</option>').join('')+'</select></div>'
       +(p?'<div class="field"><label for="qs-model">Model</label><select id="qs-model">'
-        +alts.map((x,i)=>'<option value="'+esc(x.id)+'"'+(x.id===p.id?' selected':'')+'>'+esc(x.name)+(i?'':' (recommended)')+' · '+(x.local?'already here':x.size_gb.toFixed(1)+' GB')+' · '+esc(x.speed.toLowerCase())+'</option>').join('')+'</select></div>':'')+'</div>'
+        +alts.map((x,i)=>'<option value="'+esc(x.id)+'"'+(x.id===p.id?' selected':'')+'>'+esc(x.name)+(i?'':' (recommended)')+' · '+(x.local?'already here':x.size_gb.toFixed(1)+' GB')+' · '+esc(x.speed.toLowerCase())+'</option>').join('')+'</select></div>':'')
+      +(p&&(p.engines.length>1||en!=='llama')?'<div class="field"><label for="qs-engine">Engine</label><select id="qs-engine">'
+        +p.engines.map((x,i)=>'<option value="'+esc(x)+'"'+(x===en?' selected':'')+'>'+esc(QS.engine_names[x])+(i?'':' (recommended)')+'</option>').join('')+'</select></div>':'')+'</div>'
       +(p?'<div class="qspick"><b>'+esc(p.name)+'</b><p>'+esc(p.why)+'</p><p class="hint">'+esc(p.fit_text)+'. Speed here: '+esc(p.speed.toLowerCase())+'. Remembers about '+n0(Math.round(p.ctx*0.75/1000)*1000)+' words of conversation.</p></div>'
         +'<label class="switch"><input type="checkbox" id="qs-tune"><span class="track"></span><span class="hint">Also fine-tune the speed afterwards (a few more minutes)</span></label>'
         +'<div class="actrow"><button class="btn primary" data-qs="go">'+(p.local?'Start it with the best settings':'Set it up for me')+'</button><span class="hint">'
-        +(p.local?(QS.engine.installed?'':'Installs llama.cpp first. '):'Downloads '+p.size_gb.toFixed(1)+' GB'+(QS.engine.installed?'':' and installs llama.cpp')+'. ')+'The settings are worked out for you.</span></div>'
+        +(p.local?(inst?'Installs llama.cpp first. ':''):'Downloads '+p.size_gb.toFixed(1)+' GB'+(inst?' and installs llama.cpp':'')+'. ')+'The settings are worked out for you.</span></div>'
         :'<p class="verdict warn" style="margin-top:1rem">'+esc(QS.note)+'</p><div class="actrow"><button class="btn" data-qs="search">Search for a model</button></div>');
   }
   const box=$('#qs-body');
@@ -3807,9 +3813,10 @@ async function qsPollJob(){
     await Promise.all([loadModels(),pollStatus(true),loadSetup()]);loadHome();
   })},1500);
 }
-async function qsStart(pick,use,tune){
-  if(ACTIVE&&!await confirmDlg('Replace the running model','<b>'+esc(ACTIVE.alias||'The running model')+'</b> keeps running until the new one is ready to start. Then it is stopped.','Continue',false))return;
-  QSJ=await post('/api/quickstart/start',{use,pick,tune,confirm:true});
+async function qsStart(pick,use,tune,engine){
+  const cur=ACTIVE?ACTIVE.alias||'The running model':AV&&AV.running?(AV.model||'The model')+' in Avalon':'';
+  if(cur&&!await confirmDlg('Replace the running model','<b>'+esc(cur)+'</b> keeps running until the new one is ready to start. Then it is stopped.','Continue',false))return;
+  QSJ=await post('/api/quickstart/start',{use,pick,tune,engine,confirm:true});
   QS_NEW=false;qsDraw();qsPollJob();
 }
 $('#qs-recheck').addEventListener('click',async e=>{const b=e.currentTarget;b.disabled=true;await loadHome();b.disabled=false});
@@ -3817,7 +3824,8 @@ $('#qs-checks').addEventListener('click',async e=>{const b=e.target.closest('[da
   try{await runAgentAction(CHK.findings[+b.dataset.chk].action)}catch(err){toast(err.message,'err')}});
 $('#qs-body').addEventListener('change',e=>{
   if(e.target.id==='qs-use'){QS_USE=e.target.value;QS_PICK='';try{localStorage.setItem('ic.use',QS_USE)}catch(_){}e.target.blur();loadHome()}
-  if(e.target.id==='qs-model'){QS_PICK=e.target.value;e.target.blur();qsDraw()}
+  if(e.target.id==='qs-model'){QS_PICK=e.target.value;QS_ENGINE='';e.target.blur();qsDraw()}
+  if(e.target.id==='qs-engine'){QS_ENGINE=e.target.value;e.target.blur();qsDraw()}
 });
 $('#qs-body').addEventListener('click',async e=>{
   const b=e.target.closest('[data-qs]');if(!b)return;
@@ -3830,9 +3838,9 @@ $('#qs-body').addEventListener('click',async e=>{
   if(a==='back'){QS_NEW=false;return qsDraw()}
   b.disabled=true;
   try{
-    if(a==='go')await qsStart(qsPick().id,QS.use,$('#qs-tune').checked);
-    else if(a==='retry')await qsStart(QSJ.pick.id,QSJ.use,QSJ.tune);
-    else if(a==='undo')await runAgentAction({type:'restore_checkpoint',checkpoint_id:QSJ.report.undo_checkpoint,engine:'llama'});
+    if(a==='go')await qsStart(qsPick().id,QS.use,$('#qs-tune').checked,qsEngine(qsPick()));
+    else if(a==='retry')await qsStart(QSJ.pick.id,QSJ.use,QSJ.tune,QSJ.pick.engine);
+    else if(a==='undo')await runAgentAction({type:'restore_checkpoint',checkpoint_id:QSJ.report.undo_checkpoint,engine:QSJ.pick.engine});
     else if(a==='cancel'){await post('/api/quickstart/cancel');QSJ.cancel=true;qsDraw()}
     else if(a==='tune')await startTune({engine:CHK.env.active.engine,goal:'balanced',model:CHK.env.active.engine==='llama'?CHK.env.active.model:''});
   }catch(err){toast(err.message,'err')}

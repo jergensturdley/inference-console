@@ -399,3 +399,87 @@ def test_vram_conflict_names_the_holder(monkeypatch):
     seg = lambda label, mb: {"label": label, "used_mb": mb, "evict": None}  # noqa: E731
     monkeypatch.setattr(vram_stack, "stack", lambda refresh=False: {"gpus": [{"segments": [seg("Xorg", 90), seg("ComfyUI", 6144)]}]})
     assert panel.vram_held_message() == "GPU memory is held by ComfyUI (6.0 GB) — release it first."
+
+
+def test_avalon_runs_every_model_its_build_knows(env, monkeypatch):
+    exe = env.tmp / "avalon"
+    exe.write_bytes(b"\x7fELF qwen2moe\0gemma2\0llama\0qwen4exp\0")
+    monkeypatch.setattr(panel, "AVALON_BIN", str(exe))
+    plain = gguf(env.lib / "a/Llama-3-8B-Q4_K_M.gguf", "llama")
+    flash = gguf(env.lib / "b/Qwen3.8-Flash-Next-IQ3_S.gguf", "qwen4exp")
+    other = gguf(env.lib / "c/GLM-5.3-Flash-Custom.gguf", "glm5-next")
+    os.utime(plain, (time.time() + 60,) * 2)
+    d = get(env)
+    assert engines(d, plain)["avalon"]["profile"] == "everyday" and engines(d, flash)["avalon"]["profile"] == ""
+    assert "avalon" not in engines(d, other)
+    assert panel._avalon_target()["model"] == flash          # automatic still means Flash-Next, however new the rest
+    assert {t["path"] for t in env.c.get("/api/avalon/targets").json()["targets"]} == {"", str(plain), str(flash)}
+
+
+def test_avalon_draft_belongs_to_the_model(env):
+    a = gguf(env.lib / "Gemma-4-12B-Q4_K_M.gguf", "gemma4")
+    b = gguf(env.lib / "Llama-3-8B-Q4_K_M.gguf", "llama")
+    mtp = gguf(env.lib / "mtp-Gemma-4-12B-Q8_0.gguf", "gemma4")
+    assert panel._avalon_drafts(a) == [mtp] and panel._avalon_drafts(b) == []
+
+
+def test_avalon_context_stops_at_what_the_model_was_trained_for():
+    tgt = {"model": Path("/m/x.gguf"), "draft": None, "mmproj": None, "base": "x", "ctx_len": 32768}
+    a = panel.SMGR.build_args("flagship", target=tgt)
+    assert a[a.index("-c") + 1] == "32768"
+
+
+def _hdr(path, **kv):
+    """A GGUF with only a header: string keys, enough for what the panel reads."""
+    s = lambda t: struct.pack("<Q", len(t)) + t.encode()  # noqa: E731
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = b"".join(s(k) + struct.pack("<I", 8) + s(v) for k, v in kv.items())
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + body + b"\0" * 2_000_000)
+    return path
+
+
+def test_a_build_that_is_too_old_is_told_apart_from_a_bad_model(env, monkeypatch):
+    exe = env.tmp / "avalon"
+    names = (b"qwen2moe", b"gemma2", b"qwen4exp", b"muse-glimmer", b"qwen2", b"llama-bpe", b"qwen35", b"gpt-4o", b"gemma3", b"pixtral")
+    exe.write_bytes(b"\x7fELF\0" + b"\0".join(names) + b"\0")
+    monkeypatch.setattr(panel, "AVALON_BIN", str(exe))
+    tok = lambda arch, pre: {"general.architecture": arch, "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": pre}  # noqa: E731
+    q4 = _hdr(env.lib / "a/Qwen4-35B-A3B-Q4_K_M.gguf", **tok("qwen4exp", "qwen4"))
+    muse = _hdr(env.lib / "b/Muse-Glimmer-1.5-30B-Q4_K_M.gguf", **tok("muse-glimmer", "gpt-4o"))
+    mm = _hdr(env.lib / "b/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", **{"general.architecture": "clip", "clip.vision.projector_type": "muse-glimmer-1.5"})
+    d = get(env)
+    a = engines(d, q4)["avalon"]
+    assert a["state"] == "off" and a["refused"] and "too old" in a["reason"]        # known architecture, unknown tokenizer
+    b = engines(d, muse)["avalon"]
+    assert b["state"] == "ready" and b["note"].startswith("Text only")
+    env.c.post("/api/avalon/target", json={"model": str(muse)})
+    assert "--mmproj" not in panel.SMGR.build_args("everyday") and env.c.get("/api/avalon/targets").json()["note"]
+    exe.write_bytes(exe.read_bytes() + b"qwen4\0muse-glimmer-1.5\0")                  # the updated build
+    os.utime(exe, (1, 1))
+    panel._avalon_target_invalidate()
+    d = get(env)
+    assert engines(d, q4)["avalon"]["state"] == "ready" and engines(d, muse)["avalon"]["note"] == ""
+    assert str(mm) in panel.SMGR.build_args("everyday")
+
+
+@pytest.mark.parametrize("line", ["error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'", "load_hparams: unknown projector type: muse-glimmer-1.5"])
+def test_an_old_engine_is_not_blamed_on_the_model_file(line):
+    r = panel.OPT_AGENT.diagnose_failure(engine="avalon", log_text=f"{line}\nE failed to load model, 'x.gguf'", last_config={}, use_llm=False)
+    assert r["pattern_id"] == "engine_too_old" and "Download" not in r["plain"]["todo"] and "Update the engine" in r["plain"]["todo"]
+
+
+def test_qwen25_vl_reads_images_on_the_processor_in_an_old_avalon(env, monkeypatch):
+    exe = env.tmp / "avalon"
+    monkeypatch.setattr(panel, "AVALON_BIN", str(exe))
+    for proj, extra, cpu in (("qwen2.5vl_merger", b"", True), ("gemma4v", b"", False), ("qwen2.5vl_merger", b"muse-glimmer-1.5\0", False)):
+        exe.write_bytes(b"\x7fELF\0gemma3\0pixtral\0" + extra)
+        mm = _hdr(env.lib / f"mmproj-{proj}.gguf", **{"general.architecture": "clip", "clip.projector_type": proj})
+        a = panel.SMGR.build_args("everyday", target={"model": Path("/m/x.gguf"), "draft": None, "mmproj": str(mm), "base": "x"})
+        assert ("--no-mmproj-offload" in a) is cpu
+
+
+def test_everyday_profile_leaves_the_draft_file_alone(env):
+    mtp = gguf(env.lib / "mtp-Qwen4-35B-A3B-Q4_K_M.gguf", "qwen4exp")
+    tgt = {"model": Path("/m/x.gguf"), "draft": mtp, "mmproj": None, "base": "x"}
+    assert "-md" not in panel.SMGR.build_args("everyday", target=tgt)
+    assert "-md" in panel.SMGR.build_args("everyday", {"draft_n": 2}, target=tgt) and "-md" in panel.SMGR.build_args("compact", target=tgt)

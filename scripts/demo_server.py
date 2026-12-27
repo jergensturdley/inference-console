@@ -273,7 +273,7 @@ if opt.fresh:
 
     panel._install_llama, panel.api_hf_pull, panel.MGR.start = _fake_install, _fake_pull, _fake_start
     panel.probe_engine_gpu = lambda ttl=60: {"name": "Radeon RX 7900 XTX"}
-    panel.api_hf_files = lambda repo: [{"path": f, "size": int(gb * GB)} for e in _QS.CATALOG if e["repo"] == repo
+    panel.api_hf_files = lambda repo, recursive=False: [{"path": f, "size": int(gb * GB)} for e in _QS.CATALOG if e["repo"] == repo
                                        for f, gb in [*e["files"], *([e["mmproj"]] if e["mmproj"] else [])]]
 
 panel._sessions[opt.token] = time.time() + 7 * 86400

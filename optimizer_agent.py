@@ -280,7 +280,7 @@ ENGINE_GUIDES: dict[str, dict[str, str]] = {
     },
     "avalon": {
         "moe": (
-            "Avalon targets large MoE Flash-Next packs. Default `-fit on` automatically keeps dense/attention/KV on GPU "
+            "Avalon is a llama.cpp fork tuned for Flash-Next; other models run as in llama.cpp. Default `-fit on` automatically keeps dense/attention/KV on GPU "
             "and places MoE experts in system RAM. Explicitly setting `ngl` switches to `-ngl N -fit off`; "
             "`n_cmoe` overrides `--n-cpu-moe` explicitly."
         ),
@@ -394,6 +394,13 @@ ERROR_PATTERNS: list[dict[str, Any]] = [
         "severity": "error",
         "title": "Port Already In Use",
         "cause": "Another server process is already bound to the target port.",
+    },
+    {
+        "id": "engine_too_old",      # before model_missing: these logs end in "failed to load model" too
+        "regex": re.compile(r"(unknown pre-tokenizer type|unknown model architecture|unknown projector type)[: ]*'?[\w.+-]*'?", re.I),
+        "severity": "error",
+        "title": "Engine Too Old for This Model",
+        "cause": "This engine build does not know the model's architecture, tokenizer or image projector. The file itself is fine.",
     },
     {
         "id": "model_missing",
@@ -1671,7 +1678,7 @@ class OptimizerAgent:
 
         tune: dict[str, Any] = {"fa": "on", "threads": threads}
         notes: list[str] = [
-            "Avalon runs MoE Flash-Next packs with `-fit on` by default (dense attention + KV on GPU, MoE experts in RAM)."
+            "Avalon runs with `-fit on` by default (dense attention + KV on GPU, MoE experts in RAM)."
         ]
 
         if goal == "fastest":
@@ -1696,6 +1703,10 @@ class OptimizerAgent:
 
         if constraints.get("min_ctx"):
             tune["ctx"] = max(int(tune.get("ctx", 32768)), int(constraints["min_ctx"]))
+        if constraints.get("ctx"):
+            tune["ctx"] = int(constraints["ctx"])
+        if tgt.get("ctx_len"):
+            tune["ctx"] = min(tune["ctx"], int(tgt["ctx_len"]))
         if constraints.get("parallel"):
             tune["parallel"] = max(1, min(8, int(constraints["parallel"])))
 
@@ -3502,6 +3513,19 @@ class OptimizerAgent:
                 except Exception:
                     pass                     # advice only: a failed estimate just drops the tip
             env["active"] = act
+        elif env["running"] and env["running"][0]["engine"] == "avalon":
+            av = h.smgr.status() or {}
+            prof = str(av.get("profile") or "")
+            cfg = {**((h.avalon_profiles.get(prof) or {}).get("defaults") or {}),
+                   **{k: v for k, v in ((h.cfg.get("avalon_tune") or {}).get(prof) or {}).items() if v not in (None, "")}}
+            tgt = h.avalon_target() or {}
+            if cfg.get("ctx") and tgt.get("ctx_len"):
+                cfg["ctx"] = min(int(cfg["ctx"]), int(tgt["ctx_len"]))
+            if not tgt.get("draft"):
+                cfg["draft_n"] = 0
+            env["active"] = {"engine": "avalon", "model": av.get("model_path") or "", "name": av.get("model") or "Avalon",
+                             "ready": av.get("state", "ready") == "ready", "settings": plain.explain_config(cfg, engine="avalon"),
+                             "tok_s": next((b.get("tok_s") for b in benches if b.get("source") == "avalon"), None)}
         elif env["running"]:
             e = env["running"][0]
             env["active"] = {"engine": e["engine"], "model": e.get("model") or "", "name": e.get("model") or e["engine"], "ready": True,
@@ -5225,7 +5249,8 @@ class OptimizerAgent:
 
         # Also consider Avalon Flash-Next for reasoning / coding / long_doc if available
         av_tgt = self.host.avalon_target() or {}
-        if task in ("reasoning", "coding", "long_doc") and av_tgt.get("model") and Path(self.host.avalon_bin).exists():
+        if task in ("reasoning", "coding", "long_doc") and av_tgt.get("model") and Path(self.host.avalon_bin).exists() \
+                and re.search(r"flash[-_.]?next", f"{av_tgt.get('base')} {av_tgt['model']}", re.I):
             av_score = 48.0 + (20.0 if task in ("reasoning", "long_doc") else 10.0)
             if mem_winner and mem_winner.get("engine") == "avalon":
                 av_score += 25.0

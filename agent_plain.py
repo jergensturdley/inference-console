@@ -222,6 +222,7 @@ ERRORS_PLAIN: dict[str, tuple[str, str]] = {
     "fa_required_for_kv": ("Two settings do not work together", "Turn on flash attention, or turn off conversation compression"),
     "draft_mismatch": ("The word-guessing helper does not match this model", "Turn the helper off"),
     "port_in_use": ("Another program is using the same network port", "Stop the other program, or change the port in Settings"),
+    "engine_too_old": ("This engine is too old for this model. The model file is fine", "Update the engine, or start the model in another one"),
     "model_missing": ("The model file is missing or damaged", "Download the model again"),
 }
 

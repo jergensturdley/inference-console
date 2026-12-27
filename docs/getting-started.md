@@ -19,7 +19,7 @@ plain words, a checkup, and one recommended model for what you want to do: chat,
 coding, long documents, images or speed. The button runs these steps and shows
 each one:
 
-1. install llama.cpp if it is missing (CUDA build with its runtime for NVIDIA,
+1. install the engine if it is missing: llama.cpp (CUDA build with its runtime for NVIDIA,
    Metal on a Mac, Vulkan otherwise; if the CUDA build does not see the card, the
    Vulkan build replaces it)
 2. download the model from Hugging Face (**Stop** pauses it, **Try again** resumes)
@@ -28,14 +28,21 @@ each one:
 5. ask it a short question and measure the speed
 6. optionally auto-tune
 
+Where Avalon is built, an **Engine** choice appears for every model both engines
+can run. Avalon is the recommendation for Qwen3.8 Flash-Next, which it is tuned for;
+other models run in it as in llama.cpp, so there llama.cpp stays first. With at least
+16 GB of graphics memory and 16 GB of normal memory, Avalon's own 90 GB build of
+Flash-Next is offered as a download, never as the default. Starting one of the two
+engines stops the other; Strata and Maya have to be stopped by hand.
+
 Models already on disk are preferred over downloads unless a download would be
 clearly better. The suggestions come from a short list in `quickstart.py`: ungated
 GGUF repositories whose architecture official llama.cpp releases support, sized
 with the same memory estimate as the rest of the panel. Any other model is in
 **Models › Downloads**.
 
-API: `GET /api/quickstart?use=chat`, `POST /api/quickstart/start {use, pick, tune,
-confirm: true}`, `GET /api/quickstart/job`, `POST /api/quickstart/cancel`,
+API: `GET /api/quickstart?use=chat`, `POST /api/quickstart/start {use, pick, engine,
+tune, confirm: true}`, `GET /api/quickstart/job`, `POST /api/quickstart/cancel`,
 `GET /api/agent/checkup`.
 
 ## Install by hand

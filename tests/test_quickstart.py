@@ -95,6 +95,7 @@ def box(monkeypatch, tmp_path):
     monkeypatch.setattr(Q, "sys", type("S", (), {"platform": "linux"}))
     monkeypatch.setitem(panel.CFG, "model_dirs", [str(tmp_path)])
     monkeypatch.setitem(panel.CFG, "server_binary", str(tmp_path / "none"))
+    monkeypatch.setattr(panel, "AVALON_BIN", str(tmp_path / "no-avalon"))
     monkeypatch.setattr(Q, "_disk_free_gb", lambda: 500.0)
 
     def setup(gpu_mb, ram, models=(), used=0):
@@ -156,7 +157,7 @@ def job(box, monkeypatch, tmp_path):
         panel.SETUP_JOB.update(state="done", log=deque(["done."]))
     monkeypatch.setattr(panel, "_setup_start", setup_start)
     files = {"gemma-4-12b-it-Q4_K_M.gguf": 100, "mmproj-F16.gguf": 10}
-    monkeypatch.setattr(panel, "api_hf_files", lambda repo: [{"path": p, "size": s} for p, s in files.items()])
+    monkeypatch.setattr(panel, "api_hf_files", lambda repo, recursive=False: [{"path": p, "size": s} for p, s in files.items()])
 
     def pull(b):
         ran.append("download " + ",".join(b.files))
@@ -247,3 +248,156 @@ def test_cancel_pauses_the_download(job):
     Q.api_cancel()
     Q.JOB["thread"].join(5)
     assert Q.job()["state"] == "cancelled" and "pause mmproj-F16.gguf" in job.ran and "bench" not in job.ran
+
+
+# ---------------------------------------------------------------- Avalon
+def _binary(path, *archs):
+    path.write_bytes(b"\x7fELF " + b"".join(a.encode() + b"\0" for a in ("qwen2moe", "gemma2", *archs)))
+    return str(path)
+
+
+@pytest.fixture()
+def avalon(monkeypatch, tmp_path):
+    """An Avalon build that knows Flash-Next, Gemma 4 and Qwen3.5, beside a llama.cpp without Flash-Next."""
+    def built():                                    # after `box`, which starts without one
+        monkeypatch.setattr(panel, "AVALON_BIN", _binary(tmp_path / "avalon", "qwen4exp", "gemma4", "qwen35"))
+        monkeypatch.setitem(panel.CFG, "server_binary", _binary(tmp_path / "llama", "gemma4", "qwen35"))
+    return built
+
+
+def _file(tmp_path, name, arch, gb=5.0, **kw):
+    f = tmp_path / f"{name}.gguf"
+    with open(f, "wb") as fh:
+        fh.truncate(2_000_000)
+    return {"path": str(f), "name": name, "size": int(gb * Q.GB), "arch": arch, "blocks": 32, "n_kv": 4, "k_len": 256, "v_len": 256,
+            "attn_layers": 8, "ctx_len": 262144, "moe": False, "vl": False, "mmproj": None, "weight_split": None, **kw}
+
+
+def _all(p):
+    return [x for x in [p["pick"], *p["alternatives"]] if x]
+
+
+def test_avalon_leads_for_flash_next_and_is_offered_for_other_models(box, avalon, tmp_path):
+    flash = _file(tmp_path, "Qwen3.8-Flash-Next-UD-IQ4_XS", "qwen4exp", 87, moe=True, experts=512)
+    dense = _file(tmp_path, "Qwen3.5-9B-Q6_K", "qwen35", 6.95)
+    odd = _file(tmp_path, "Other-8B-Q4_K_M", "nemochonk", 5)
+    plan = box(20464, 62, [flash, dense, odd])
+    assert "avalon" not in str([c["engines"] for c in _all(plan("chat"))])          # not built: as before
+    avalon()
+    got = {c["name"]: c for c in _all(plan("chat"))}
+    assert got["Qwen3.8-Flash-Next-UD-IQ4_XS"]["engines"] == ["avalon"]              # this llama.cpp cannot read it
+    assert got["Qwen3.5-9B-Q6_K"]["engines"] == ["llama", "avalon"]
+    assert "Other-8B-Q4_K_M" not in got                                              # neither build knows it
+    small = box(8188, 16, [flash])("chat")
+    assert not any(c["engines"][0] == "avalon" for c in _all(small))                 # too small for Flash-Next
+
+
+def test_the_avalon_download_shows_only_where_avalon_can_run_it(box, avalon):
+    plan, there = box(20464, 62), lambda p: [c for c in _all(p) if c["id"] == "flash-next-avalon"]
+    assert not there(plan("chat"))
+    avalon()
+    for use in ("chat", "coding", "docs", "speed"):
+        assert there(plan(use))[0]["engines"] == ["avalon"], use
+    assert plan("chat")["pick"]["id"] != "flash-next-avalon"                         # 90 GB is a choice, not the default
+
+
+def test_a_half_downloaded_pack_is_not_offered_as_a_model(box, avalon, tmp_path):
+    part = _file(tmp_path, "Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033", "qwen4exp", 36, moe=True)
+    part["shards"] = [{"path": part["path"], "size": 1, "name": "x"}]
+    plan = box(20464, 62, [part])
+    avalon()
+    assert not any(c["local"] for c in _all(plan("chat")))
+
+
+@pytest.fixture()
+def avjob(job, avalon, monkeypatch, tmp_path):
+    avalon()
+    ran, av = job.ran, {"running": False}
+    flash = _file(tmp_path, "Qwen3.8-Flash-Next-UD-IQ4_XS", "qwen4exp", 87, moe=True)
+    dense = _file(tmp_path, "Qwen3.5-9B-Q6_K", "qwen35", 6.95)
+    monkeypatch.setattr(panel, "vitals", lambda refresh=False: {"mem": {"total_gb": 62}, "gpu": {"name": "Card", "total_mb": 20464, "used_mb": 0}})
+    monkeypatch.setattr(panel, "scan_models", lambda: {"models": [flash, dense], "mmproj": []})
+    monkeypatch.setattr(panel, "bin_caps", lambda b: {"exists": True})
+    monkeypatch.setattr(panel, "_save_config_secure", lambda *a, **k: None)
+    for k, v in {"avalon_model": "", "avalon_draft": "", "avalon_tune": {"compact": {"ctx": 131072, "draft_n": 0}}}.items():
+        monkeypatch.setitem(panel.CFG, k, v)
+    panel._avalon_target_invalidate()
+    monkeypatch.setattr(panel.SMGR, "status", lambda: dict(av))
+    monkeypatch.setattr(panel.SMGR, "stop", lambda: ran.append("stop avalon") or av.update(running=False, state="") or {})
+    llama = {"running": True, "ready": True}
+    monkeypatch.setattr(panel.MGR, "status", lambda: dict(llama))
+    monkeypatch.setattr(panel.MGR, "stop", lambda: ran.append("stop llama") or llama.update(running=False, ready=False) or {})
+
+    def apply(**k):
+        c = k["config"]
+        ran.append((k["engine"], c.get("profile"), c["ctx"], Path(str(panel._avalon_target()["model"])).stem if k["engine"] == "avalon" else ""))
+        ok = job.state["crashes"] <= 0
+        job.state["crashes"] -= 1
+        (av if k["engine"] == "avalon" else llama).update(running=ok, ready=ok, state="ready" if ok else "")
+    monkeypatch.setattr(panel.OPT_AGENT, "apply_config", apply)
+    yield type("A", (), dict(go=job.go, ran=ran, state=job.state, flash=flash["path"], dense=dense["path"], av=av, llama=llama))
+    panel._avalon_target_invalidate()
+
+
+def test_flash_next_starts_in_avalon_with_the_saved_settings(avjob):
+    j = avjob.go(pick=avjob.flash)
+    assert j["state"] == "done", j["error"]
+    assert avjob.ran == ["stop llama", ("avalon", "compact", 131072, "Qwen3.8-Flash-Next-UD-IQ4_XS"), "bench"]
+    assert panel.CFG["avalon_model"] == avjob.flash and j["pick"]["engine"] == "avalon"
+
+
+def test_another_model_can_be_sent_to_avalon_and_back(avjob):
+    j = avjob.go(pick=avjob.dense, engine="avalon")
+    assert j["state"] == "done", j["error"]
+    assert avjob.ran[1] == ("avalon", "everyday", 16384, "Qwen3.5-9B-Q6_K")            # its own profile and size
+    assert panel.CFG["avalon_tune"] == {"compact": {"ctx": 131072, "draft_n": 0}}
+    assert next(s for s in j["result"]["settings"] if s["key"] == "draft")["value"] == "Off"      # it has no draft file
+    env = panel.OPT_AGENT.environment()["active"]
+    assert (env["engine"], env["ready"]) == ("avalon", True) and next(s for s in env["settings"] if s["key"] == "draft")["value"] == "Off"
+    avjob.ran.clear()
+    assert avjob.go(pick=avjob.dense)["state"] == "done"                              # default engine: llama.cpp
+    assert avjob.ran[0] == "stop avalon" and avjob.ran[1][0] == "llama"
+
+
+def test_avalon_goes_back_to_its_previous_model_after_a_failed_start(avjob):
+    panel.CFG["avalon_model"] = avjob.dense
+    panel._avalon_target_invalidate()
+    avjob.state.update(crashes=9, fix=None)
+    j = avjob.go(pick=avjob.flash)
+    assert j["state"] == "failed" and panel.CFG["avalon_model"] == avjob.dense
+
+
+def test_only_an_engine_that_can_run_the_model_is_accepted(avjob):
+    with pytest.raises(HTTPException) as e:
+        Q.api_start(Q.StartBody(confirm=True, pick=avjob.flash, engine="llama"))
+    assert e.value.status_code == 400 and "llama.cpp cannot run" in e.value.detail and avjob.ran == []
+
+
+def test_a_split_download_gets_every_part_a_few_at_a_time_and_keeps_finished_ones(box, monkeypatch, tmp_path):
+    box(20464, 62)
+    monkeypatch.setattr(Q, "POLL_S", 0.001)
+    e = next(x for x in Q.CATALOG if x["id"] == "flash-next-avalon")
+    parts = [e["files"][0][0].replace("00001-of", f"{i:05d}-of") for i in range(1, 34)]
+    monkeypatch.setattr(panel, "api_hf_files", lambda repo, recursive=False: [{"path": p, "size": 10} for p in parts + [e["extra"][0][0]] * recursive])
+    folder = panel.pull_dir(e["repo"])
+    folder.mkdir(parents=True)
+    (folder / parts[1]).write_bytes(b"x" * 10)
+    batches = []
+
+    def pull(b):
+        batches.append(list(b.files))
+        for f in b.files:
+            panel.DOWNLOADS[f] = {"id": f, "status": "done", "done": 10}
+        return {"started": list(b.files)}
+    monkeypatch.setattr(panel, "api_hf_pull", pull)
+    Q.JOB.clear()
+    Q.JOB.update(state="running", steps=[{"id": "model", "state": "pending"}])
+    try:
+        path = Q._do_model({"id": e["id"], "file": parts[0]})
+    finally:
+        Q.JOB.clear()
+        Q.JOB["state"] = "idle"
+        panel.DOWNLOADS.clear()
+    asked = [f for b in batches for f in b]
+    assert path == str(folder / parts[0]) and max(map(len, batches)) <= 4
+    assert sorted(asked) == sorted([p for p in parts if p != parts[1]] + [e["extra"][0][0]])

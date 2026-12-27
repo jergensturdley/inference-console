@@ -15,6 +15,7 @@ so there is never a silent OOM.
 
 The Models page checks every GGUF against Strata, Avalon and Maya and puts the
 launch on its row: **Load in Strata**, **Load in Avalon** or **Load in Maya**.
+For a model llama.cpp can load too, Avalon's button is in the row's **⋯** menu.
 A model the configured llama.cpp build does not know is marked, and the engine
 that can run it takes the place of Load. **Any engine** in the toolbar filters
 by engine, and the command palette has the same launches.
@@ -28,8 +29,12 @@ by engine, and the command palette has the same launches.
   its API key when they need it, and so does the proxy, as long as it has a key of
   its own or only this machine can reach it. The key is not stored. The agent and
   synced agent configs only get one you set in Settings.
-- **Avalon** pins the pack as its target and starts the selected profile. If the
-  load fails, the previous target is selected again (it is not restarted).
+- **Avalon** is a llama.cpp fork, so it is offered for every GGUF whose architecture
+  its build knows. The panel selects the model and starts it: Flash-Next with the
+  profile chosen on the Avalon page, anything else with `everyday`. If the load
+  fails, the previous model is selected again (it is not restarted). A build that
+  is too old for a model's tokenizer says so instead of offering it, and one that
+  is too old for its image file loads the model as text only.
 - **Maya** starts the config that uses the model. If there is none, **Set up for
   Maya** runs Maya's own `--setup` on your files as a background job, without a
   model download. Follow or cancel it under **Settings > Engine setup**; when
@@ -57,12 +62,13 @@ it and retries. Matching reads file headers, names and configs
   `doctor --live`, `update --check`, masked API key. A failed
   `--list-presets` run shows its error in the presets card instead of
   pretending no presets exist.
-- **Avalon**: profiles (`flagship`, `prefast`, `compact`) with fit-aware
+- **Avalon**: profiles (`flagship`, `prefast`, `compact` for Flash-Next, `everyday`
+  for any other model; never more context than the model supports) with fit-aware
   launches (`-fit on` places dense + KV on the GPU, MoE experts in system
   memory; no hardcoded full offload), per-profile config optimizer with
   device/offload/`--n-cpu-moe`/FA/threads switches and recommendation hints,
-  auto-target: newest complete Flash-Next pack enters the tab on its own
-  (selectable from a dropdown, pinnable via `avalon_model`), one-click saved
+  auto-target: newest complete Flash-Next pack enters the tab on its own (the
+  dropdown has every model Avalon can load, pinnable via `avalon_model`), one-click saved
   launch snapshots, LAN/API-key access, GPU-conflict guard against the other
   engines.
 - **Project Maya**: serves GLM and HY4 models from a local Maya checkout
