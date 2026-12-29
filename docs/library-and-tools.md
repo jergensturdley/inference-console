@@ -34,8 +34,8 @@
   codex, aider, zed, continue, claude-code, hermes, and kimi configs, with
   API-key forwarding for engines that use one
 - **Setup**: Settings installs the latest official llama.cpp release for the
-  current platform (Metal / Vulkan / cpu / cuda), the Strata CLI, or builds
-  Avalon from source, each behind an explicit confirm, with a streamed log
+  current platform (Metal / Vulkan / cpu / cuda), the Strata CLI, Keyhole with its draft
+  model, or builds Avalon from source, each behind an explicit confirm, with a streamed log
 - **Panel restart**: Settings > Panel process, or the command palette, re-execs
   the panel in place. Same PID, engines keep serving, and the tab reconnects
   itself

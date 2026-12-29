@@ -16,6 +16,7 @@ from ..config import _read_json, _save_config_secure, _write_json, APP_DIR, BIN,
 from ..library import BENCHMARKS_PATH, bin_caps, estimate_vram, find_draft, LAUNCH_PROFILES_PATH, scan_models
 from ..engines.llama import MGR
 from ..engines.avalon import _avalon_target, AVALON_BIN, AVALON_PROFILES, SMGR
+from ..engines.keyhole import KMGR
 from ..engines.maya import MAYA
 from ..hardware import vitals
 from ..engines.strata import (_strata_run, strata_bin, strata_build_args, STRATA_LOG, strata_status,
@@ -38,7 +39,7 @@ def _agent_estimate(meta: dict, **kw) -> dict:
     is running is probed once (over HTTP) instead of once per question."""
     if kw.get("srv_running") is None:
         if time.time() - _srv_seen["ts"] > 2.0:
-            _srv_seen.update(running=bool(MGR.status().get("running") or SMGR.status().get("running")), ts=time.time())
+            _srv_seen.update(running=any(x.status().get("running") for x in (MGR, SMGR, KMGR)), ts=time.time())
         kw["srv_running"] = _srv_seen["running"]
     return estimate_vram(meta, **kw)
 
@@ -80,6 +81,7 @@ OPT_AGENT = OptimizerAgent(
         thermal_eval_fn=lambda: THERMAL_GUARD.evaluate_once(),
         strata_doctor_fn=api_strata_doctor,
         maya_mgr=MAYA,
+        keyhole_mgr=KMGR,
         benchmarks_fn=lambda: _read_json(BENCHMARKS_PATH, []),
         setup_plan_fn=lambda use: __import__("quickstart").plan(use),
         engine_update_fn=llama_update_known,
@@ -95,7 +97,7 @@ def _thermal_own_vram():
     """VRAM held by the panel's own engines (DRM fdinfo of their pids), so the guard's
     VRAM-pressure check only counts *external* users of the shared GPU."""
     pids, running = [], False
-    for fn in (MGR.status, SMGR.status, MAYA.status, lambda: strata_status(refresh=False)):
+    for fn in (MGR.status, SMGR.status, KMGR.status, MAYA.status, lambda: strata_status(refresh=False)):
         try:
             st = fn() or {}
         except Exception:

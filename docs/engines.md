@@ -13,8 +13,9 @@ so there is never a silent OOM.
 
 ## Load a model in the engine that runs it
 
-The Models page checks every GGUF against Strata, Avalon and Maya and puts the
-launch on its row: **Load in Strata**, **Load in Avalon** or **Load in Maya**.
+The Models page checks every GGUF against Strata, Avalon, Keyhole and Maya and puts the
+launch on its row: **Load in Strata**, **Load in Avalon**, **Load in Keyhole** or
+**Load in Maya**.
 For a model llama.cpp can load too, Avalon's button is in the row's **⋯** menu.
 A model the configured llama.cpp build does not know is marked, and the engine
 that can run it takes the place of Load. **Any engine** in the toolbar filters
@@ -35,6 +36,8 @@ by engine, and the command palette has the same launches.
   fails, the previous model is selected again (it is not restarted). A build that
   is too old for a model's tokenizer says so instead of offering it, and one that
   is too old for its image file loads the model as text only.
+- **Keyhole** is offered for Qwen4 35B files. Its own `inspect` reads the file's header
+  and has the last word, and it also says which draft file fits.
 - **Maya** starts the config that uses the model. If there is none, **Set up for
   Maya** runs Maya's own `--setup` on your files as a background job, without a
   model download. Follow or cancel it under **Settings > Engine setup**; when
@@ -74,6 +77,23 @@ it and retries. Matching reads file headers, names and configs
   launch snapshots, LAN/API-key access, GPU-conflict guard against the other
   engines. While a model loads, the page shows how much of its file has been read
   and for how long. A server that has stopped answering is shown as such.
+- **Keyhole** ([iTroy0/Keyhole](https://github.com/iTroy0/Keyhole)): runs Qwen4 35B and its
+  fine-tunes through Vulkan, and decides by itself what goes on the card, so there is
+  nothing to tune: pick a model and a conversation length. **Settings > Engine setup**
+  installs it into `~/keyhole` (Linux, x86-64): the release and the draft model this panel
+  was tested with, checked by SHA-256. A newer `Keyhole-<version>` folder unpacked there by
+  hand is used instead. It listens on 127.0.0.1:8087 only; other computers reach it through
+  the [proxy](proxy.md). It answers one request at a time, and the panel starts it text only.
+  Measured on an RX 7900 XT (20 GB) with the same 31 GB Qwen4 35B file and 131,072 tokens of
+  context:
+
+  | | Writes | Reads a long prompt |
+  |---|---:|---:|
+  | Keyhole, with the draft model | 268 to 355 tok/s | about 1,970 tok/s |
+  | Keyhole, without it | 170 tok/s | not measured |
+  | Avalon, without a draft | 117 tok/s | about 3,700 tok/s |
+
+  So quick setup recommends Keyhole for these models, except for long documents.
 - **Project Maya**: serves GLM and HY4 models from a local Maya checkout
   (default `~/project-maya`) using its HIP/ROCm build (`maya-rocm`). JSON
   model configs are discovered automatically (port, quant, context, MTP, dir

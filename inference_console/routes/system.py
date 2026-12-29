@@ -1,7 +1,7 @@
 """Vitals, settings, panel ping/restart and the setup (install/build) jobs.
 
 Moved verbatim from panel.py; panel.py re-exports every name here (see its facade)."""
-import os, platform, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time, zipfile
+import hashlib, os, platform, re, shlex, shutil, signal, subprocess, sys, tarfile, threading, time, zipfile
 from collections import deque
 from pathlib import Path
 
@@ -14,6 +14,7 @@ from ..config import _save_config_secure, APP_DIR, BIN, CFG, CONFIG_PATH, HOME, 
 from ..procs import _lan_ip, _normalize_model_host, _redact_cmd, _signal_group, model_server_host
 from ..library import _model_cache, bin_caps
 from ..engines.avalon import AVALON_BIN
+from ..engines.keyhole import keyhole_bin, KEYHOLE_HOME
 from ..hardware import probe_engine_gpu, vitals
 from ..engines.strata import strata_bin, STRATA_INSTALL_CMD
 from ..auth import _save_sessions
@@ -299,8 +300,8 @@ def _unpack(archive: Path, dest: Path):
             zf.extractall(dest)
     archive.unlink(missing_ok=True)
 
-def _setup_download(url: str, path: Path):
-    _setup_log(f"llama.cpp: downloading {path.name}")
+def _setup_download(url: str, path: Path, who: str = "llama.cpp"):
+    _setup_log(f"{who}: downloading {path.name}")
     got, last_report = 0, 0.0
     with httpx.stream("GET", url, timeout=httpx.Timeout(30, read=300), follow_redirects=True) as r:
         r.raise_for_status()
@@ -419,6 +420,56 @@ def _build_avalon():
     else:
         raise HTTPException(502, "build finished but build/bin/llama-server is missing")
 
+# The release and draft model this panel was tested with. Keyhole releases almost daily: to move on, test
+# the new one, check its .sig (Keyhole's SECURITY.md) and change the version and hash together. A newer
+# Keyhole-<version> folder put in ~/keyhole by hand is used as soon as it is there.
+KEYHOLE_VERSION = "0.1.30"
+KEYHOLE_FILES = (
+    (f"https://github.com/iTroy0/Keyhole/releases/download/v{KEYHOLE_VERSION}/Keyhole-{KEYHOLE_VERSION}-linux-x64.tar.gz",
+     "ab9b77f32b482098d50675fe344364ee1b7adbc2e68cf66610bffe1c7f733a13"),
+    ("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+     "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
+)
+
+def _keyhole_supported() -> bool:
+    return sys.platform == "linux" and platform.machine().lower() in ("x86_64", "amd64")
+
+def _fetch_checked(url: str, sha: str, path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+    _setup_download(url, part, "Keyhole")
+    h = hashlib.sha256()
+    with open(part, "rb") as f:
+        while block := f.read(1 << 20):
+            h.update(block)
+    if h.hexdigest() != sha:
+        part.unlink()
+        raise HTTPException(502, f"{path.name} is not the file this panel was tested with, so it was deleted")
+    part.replace(path)
+
+def _install_keyhole():
+    """The engine, and the draft model that makes Qwen4 35B write about twice as fast."""
+    if not _keyhole_supported():
+        raise HTTPException(400, "Keyhole's engine for this panel is for Linux on an x86-64 processor")
+    (engine, engine_sha), (draft, draft_sha) = KEYHOLE_FILES
+    binary = KEYHOLE_HOME / f"Keyhole-{KEYHOLE_VERSION}/bin/keyhole-engine"
+    if not binary.exists():
+        archive = KEYHOLE_HOME / engine.rsplit("/", 1)[1]
+        _fetch_checked(engine, engine_sha, archive)
+        _unpack(archive, KEYHOLE_HOME)
+        if not binary.exists():
+            raise HTTPException(500, "archive extracted but no keyhole-engine was found")
+    small = KEYHOLE_HOME / "drafts/mtp-Qwen4-35B-A3B-Q4_0.gguf"
+    if not small.exists():
+        big = small.with_name("mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        if not big.exists():
+            _fetch_checked(draft, draft_sha, big)
+        made = small.with_name("making.tmp")        # a half-written one must not be picked up
+        _setup_stream([str(binary), "make", "head-q4", str(big), str(made)], cwd=str(KEYHOLE_HOME))
+        made.replace(small)
+        big.unlink()
+    _setup_log(f"Keyhole: installed at {binary}")
+
 def _setup_job_wrap(fn):
     try:
         fn()
@@ -442,7 +493,7 @@ def _setup_start(name: str, fn):
     return {"started": name}
 
 class SetupInstallBody(BaseModel):
-    engine: str                 # llama | strata | avalon
+    engine: str                 # llama | strata | avalon | keyhole
     variant: str = "auto"       # llama only: auto | cpu | vulkan | cuda
     confirm: bool = False
 
@@ -487,6 +538,8 @@ def api_setup_status():
                    "install_cmd": STRATA_INSTALL_CMD},
         "avalon": {"installed": Path(AVALON_BIN).exists(), "binary": AVALON_BIN,
                    "source": str(HOME / "avalon"), "source_exists": (HOME / "avalon").is_dir()},
+        "keyhole": {"installed": bool(keyhole_bin()), "binary": keyhole_bin() or "", "supported": _keyhole_supported(),
+                    "draft": any((KEYHOLE_HOME / "drafts").glob("mtp-*Q4_0.gguf"))},
         "job": {"name": SETUP_JOB["name"], "state": SETUP_JOB["state"],
                 "log": list(SETUP_JOB["log"])[-60:], "started": SETUP_JOB["started"],
                 "cancellable": SETUP_JOB.get("proc") is not None},
@@ -511,4 +564,6 @@ def api_setup_install(b: SetupInstallBody):
         return _setup_start("Strata", _install_strata)
     if b.engine == "avalon":
         return _setup_start("Avalon build", _build_avalon)
+    if b.engine == "keyhole":
+        return _setup_start("Keyhole", _install_keyhole)
     raise HTTPException(400, f"unknown engine: {b.engine}")

@@ -12,6 +12,7 @@ from ..config import CFG
 from ..library import SPLIT_RE
 from ..engines.llama import MGR
 from ..engines.avalon import _avalon_target, AVALON_PORT, SMGR
+from ..engines.keyhole import KMGR
 from ..engines.maya import MAYA
 from ..engines.strata import strata_status
 
@@ -78,6 +79,9 @@ def _current_llm(prefer: str | None = None):
     if want("avalon") and m.get("running"):  # discovery adopted the systemd avalon on 8086
         return from_server(_avalon_target()["base"].lower() or "qwen3.8-flash-next", AVALON_PORT,
                            m.get("pid"), _proc_ctx(m.get("pid")), CFG.get("avalon_api_key", ""), "avalon")
+    k = KMGR.status()
+    if want("keyhole") and k.get("running"):
+        return from_server(k["model"], k["port"], None, k["ctx"], "", "keyhole")
     s = strata_status()
     if want("strata") and s.get("running") and s.get("port"):
         # The key is only forwarded if the operator set strata_api_key deliberately. Strata
@@ -104,6 +108,9 @@ def _chat_target(target: str = ""):
         return AVALON_PORT, CFG.get("avalon_api_key", "")
     if m.get("running") and m.get("ready"):  # discovery adopted the systemd avalon on 8086
         return AVALON_PORT, CFG.get("avalon_api_key", "")
+    k = KMGR.status()
+    if k.get("running") and k.get("state") == "ready":
+        return k["port"], ""
     s = strata_status()
     if s.get("running") and s.get("port") and s.get("health") == "ready":
         return s["port"], CFG.get("strata_api_key", "")

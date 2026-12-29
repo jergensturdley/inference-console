@@ -1,7 +1,7 @@
 """VRAM stack: who holds each GPU's memory, and one-click eviction of what the panel manages.
 
 GET  /api/vram          per-GPU segments: managed engines, ComfyUI, other processes, free
-POST /api/vram/evict    stop one managed holder (llama | avalon | maya | strata | comfy:<host id>)
+POST /api/vram/evict    stop one managed holder (llama | avalon | keyhole | maya | strata | comfy:<host id>)
 POST /api/vram/reclaim  stop every managed holder, optionally only those on one GPU
 
 Attribution:
@@ -271,7 +271,7 @@ def owners() -> list[dict]:
                         "detail": os.path.basename(str(s.get("model") or ""))})
     except Exception:
         pass
-    for target, label, fn in (("maya", "Maya", lambda: p.MAYA.status()), ("strata", "Strata", lambda: p.strata_status())):
+    for target, label, fn in (("keyhole", "Keyhole", lambda: p.KMGR.status()), ("maya", "Maya", lambda: p.MAYA.status()), ("strata", "Strata", lambda: p.strata_status())):
         try:
             st = fn()
             if st.get("running"):
@@ -425,6 +425,9 @@ def evict(target: str) -> dict:
         return {"target": target, "done": True}
     if target == "avalon":
         p.SMGR.stop()
+        return {"target": target, "done": True}
+    if target == "keyhole":
+        p.KMGR.stop()
         return {"target": target, "done": True}
     if target == "maya":
         p.MAYA.stop()

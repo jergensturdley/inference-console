@@ -205,14 +205,14 @@ $('#logout').addEventListener('click',async()=>{
 /* ============================== tabs & workbench rail ============================== */
 // Same order as the rail, so digit shortcuts 1-9 and 0 (10th) match what the user sees.
 // rail entries first (digits 1-7 follow the rail, 0 is Settings), then the pages under them
-const TABS=['chat','images','engines','models','requests','agent','vitals','settings','server','strata','avalon','maya','remote','hf'];
+const TABS=['chat','images','engines','models','requests','agent','vitals','settings','server','strata','avalon','keyhole','maya','remote','hf'];
 const RAIL_N=TABS.indexOf('settings');
 // pages that live under a rail entry: the rail highlights the parent, a sub-tab strip picks the page
-const TAB_PARENT={server:'engines',strata:'engines',avalon:'engines',maya:'engines',remote:'engines',hf:'models'};
+const TAB_PARENT={server:'engines',strata:'engines',avalon:'engines',keyhole:'engines',maya:'engines',remote:'engines',hf:'models'};
 // 1-9 follow the rail; 0 is always Settings; tabs past the ninth have no digit.
 const tabKey=i=>TABS[i]==='settings'?'0':i<RAIL_N?String(i+1):'';
 const TAB_TITLES={chat:'Chat',images:'Images',engines:'Engines',models:'Models',requests:'Proxy',agent:'Optimizer',vitals:'Vitals',settings:'Settings',
-  server:'llama.cpp',strata:'Strata',avalon:'Avalon',maya:'Maya',remote:'Remote engines',hf:'Downloads',home:'Home'};
+  server:'llama.cpp',strata:'Strata',avalon:'Avalon',keyhole:'Keyhole',maya:'Maya',remote:'Remote engines',hf:'Downloads',home:'Home'};
 let tab='models';
 function closeNav(){document.body.classList.remove('nav-open')}
 $('#mobmenu').addEventListener('click',()=>document.body.classList.toggle('nav-open'));
@@ -235,6 +235,7 @@ function setTab(t){
   if(t==='server'){refreshLog();pollTelemetry();loadBenchmarks();loadEval();}
   if(t==='strata'){loadStrata();loadStrataProfiles();loadStrataPresets();loadStrataKey();pollStrataTelemetry();refreshStrataLog();}
   if(t==='avalon'){loadAvalon(true);loadAvalonAccess();}
+  if(t==='keyhole')loadKeyhole(true);
   if(t==='maya'){loadMaya();refreshMayaLog();}
   if(t==='agent'){loadAgentAll();}
   if(t==='settings'){loadSettings();loadSetup();tkLoad();}
@@ -255,16 +256,17 @@ function openSection(t,id){
 }
 $('#hdrstatus').addEventListener('click',()=>{
   const ct=chatTarget();
-  if(ct)setTab(ct.src==='avalon'?'avalon':ct.src==='strata'?'strata':ct.src==='maya'?'maya':'server');
+  if(ct)setTab(['avalon','keyhole','strata','maya'].includes(ct.src)?ct.src:'server');
   else if(ACTIVE)setTab('server');
   else if(AV&&AV.running)setTab('avalon');
+  else if(KH&&KH.running)setTab('keyhole');
   else if(STRATA&&STRATA.running)setTab('strata');
   else if(MAYA&&MAYA.running)setTab('maya');
   else setTab('models');
 });
 
 /* ============================== models & launch modal ============================== */
-let MODELS=[],MMP=[],ACTIVE=null,AV=null,STRATA=null,MAYA=null,FILTER='all',SORT='smart',CAPS={},DEF_CTX=16384;
+let MODELS=[],MMP=[],ACTIVE=null,AV=null,KH=null,STRATA=null,MAYA=null,FILTER='all',SORT='smart',CAPS={},DEF_CTX=16384;
 const SHX=new Set(); // expanded multi-shard groups
 const STAR_ON='<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
 const STAR_OFF='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
@@ -275,11 +277,11 @@ async function loadModels(refresh){
   renderModels();
   loadEngineModels(refresh);
 }
-/* ---------- which engine runs what (Strata, Avalon, Maya) ---------- */
+/* ---------- which engine runs what (Strata, Avalon, Keyhole, Maya) ---------- */
 // ENG.by_path[library path] = {llama, engines:[entry]}; ENG.extra = models those engines have
 // outside the library. Loaded after the list, since it asks the Strata CLI.
 let ENG=null,MENGINE='';
-const ENG_NAME={llama:'llama.cpp',strata:'Strata',avalon:'Avalon',maya:'Maya'};
+const ENG_NAME={llama:'llama.cpp',strata:'Strata',avalon:'Avalon',keyhole:'Keyhole',maya:'Maya'};
 async function loadEngineModels(refresh){
   try{ENG=await api('/api/models/engines'+(refresh===true?'?refresh=1':''))}
   catch(e){ENG=ENG||{by_path:{},extra:[],engines:{}};ENG.error=e.message}
@@ -287,9 +289,9 @@ async function loadEngineModels(refresh){
 }
 const engOf=m=>(ENG&&ENG.by_path&&ENG.by_path[m.path])||{llama:null,engines:[]};
 // Strata names only a profile; the panel adds the form it launched, which is what a row carries.
-const engRunning=x=>x.engine==='avalon'?!!(AV&&AV.running&&AV.model_path&&AV.model_path===x.path):x.engine==='maya'?!!(x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config)
+const engRunning=x=>x.engine==='avalon'?!!(AV&&AV.running&&AV.model_path&&AV.model_path===x.path):x.engine==='keyhole'?!!(KH&&KH.running&&KH.model_path===x.path):x.engine==='maya'?!!(x.config&&MAYA&&MAYA.running&&MAYA.config_path===x.config)
   :x.engine==='strata'&&!x.refused&&!!(x.form&&STRATA&&STRATA.running&&STRATA.form)&&['family','model','model_path'].every(k=>String(x.form[k]||'').toLowerCase()===String(STRATA.form[k]||'').toLowerCase());
-const engReady=x=>x.engine==='avalon'?AV.state==='ready':x.engine==='maya'?MAYA.state==='ready':STRATA.health==='ready';
+const engReady=x=>x.engine==='avalon'?AV.state==='ready':x.engine==='keyhole'?KH.state==='ready':x.engine==='maya'?MAYA.state==='ready':STRATA.health==='ready';
 function engBtnText(x){return engRunning(x)?(engReady(x)?'Running in '+ENG_NAME[x.engine]:'Loading in '+ENG_NAME[x.engine]+'…'):x.state==='setup'?'Set up for '+ENG_NAME[x.engine]+'…':'Load in '+ENG_NAME[x.engine]}
 // ref: "path|index" for a library row, "extra|index" for the list below it
 function engBtnHtml(x,ref,primary){
@@ -329,6 +331,7 @@ async function engLaunch(x,name,btn){
       await loadSetup();
     }else if(x.engine==='strata')await stLaunchConfirm(x.form,null,name);
     else if(x.engine==='avalon')await avLaunchPack(x.path,name,x.profile,x.note);
+    else if(x.engine==='keyhole')await khLaunch(x.path,name,null,x.note);
     else await mayaLaunch(x.config,name);
   }catch(e){if(!e.cancelled)toast((x.state==='setup'?'Maya setup':ENG_NAME[x.engine]+' start')+' failed: '+e.message,'err',15000)}
   await pollEngines(true);renderModels();   // redraws the button too
@@ -339,6 +342,11 @@ async function avLaunchPack(path,name,profile,note){
   await withConflictRetry(()=>post('/api/avalon/start',{profile:prof,model:path}));   // reselects the old pack if this fails
   AV_TGT_SIG='';
   toast('Avalon is loading '+name+' ('+((ALIST||[]).find(p=>p.key===prof)||{label:prof}).label+')'+(note?'. '+note:''),'ok',6000,{actions:[{label:'Open Avalon',run:()=>setTab('avalon')}]});
+}
+async function khLaunch(path,name,ctx,note){
+  if(KH&&KH.running&&!await confirmDlg('Replace the Keyhole model','Stop Keyhole (<b>'+esc(KH.model)+'</b>) and load <b>'+esc(name)+'</b>?<br><br>Requests in flight are interrupted.','Stop & load',true))throw cancelled();
+  KH=await withConflictRetry(()=>post('/api/keyhole/start',{model:path,ctx}));
+  toast('Keyhole is loading '+name+(note?'. '+note:''),'ok',6000,{actions:[{label:'Open Keyhole',run:()=>setTab('keyhole')}]});
 }
 async function mayaLaunch(config,name){
   const sw=!!(MAYA&&MAYA.running);
@@ -674,6 +682,7 @@ $$('#launchdlg input, #launchdlg select').forEach(el=>el.addEventListener('input
 const CONFLICT_STOPS=[
   [/stop maya first/i,'Maya','/api/maya/stop'],
   [/stop avalon( first)?/i,'Avalon','/api/avalon/stop'],
+  [/stop keyhole first/i,'Keyhole','/api/keyhole/stop'],
   [/stop strata first/i,'Strata','/api/strata/stop'],
   [/stop the llama\.cpp server first/i,'the llama.cpp server','/api/server/stop'],
 ];
@@ -902,6 +911,7 @@ function chatTarget(){
   if(ACTIVE&&ACTIVE.ready&&ACTIVE.port!==ap)return{alias:ACTIVE.alias,port:ACTIVE.port,src:'panel'};
   if(AV&&AV.running&&AV.state==='ready')return{alias:AV.model||'qwen3.8-flash-next',port:ap,src:'avalon'};
   if(ACTIVE&&ACTIVE.ready&&ACTIVE.port===ap)return{alias:'qwen3.8-flash-next',port:ap,src:'avalon'};
+  if(KH&&KH.running&&KH.state==='ready')return{alias:KH.model,port:KH.port,src:'keyhole'};
   if(STRATA&&STRATA.running&&STRATA.health==='ready'&&STRATA.port)return{alias:STRATA.model||'strata',port:STRATA.port,src:'strata'};
   if(MAYA&&MAYA.running&&MAYA.state==='ready'&&MAYA.port)return{alias:MAYA.alias||MAYA.model_name||'maya',port:MAYA.port,src:'maya'};
   return null;
@@ -926,7 +936,7 @@ function drawHeader(){
   const ct=chatTarget();
   if(ct){
     p.className='pill ok';
-    t.textContent=ct.alias+' · :'+ct.port+(ct.src==='avalon'?' · avalon':ct.src==='strata'?' · strata':ct.src==='maya'?' · maya':'');
+    t.textContent=ct.alias+' · :'+ct.port+(ct.src==='panel'?'':['avalon','keyhole','strata','maya'].includes(ct.src)?' · '+ct.src:'');
     document.title='● '+ct.alias+' — Inference Console';
   }else if(ACTIVE){
     p.className='pill warn';
@@ -936,6 +946,10 @@ function drawHeader(){
     p.className='pill warn';
     t.textContent='avalon · '+avLoading();
     document.title='◌ Avalon '+(AV.state==='down'?'not answering':'loading')+' — Inference Console';
+  }else if(KH&&KH.running){
+    p.className='pill warn';
+    t.textContent='keyhole · '+(KH.state==='down'?'not answering':'loading…');
+    document.title='◌ Keyhole '+(KH.state==='down'?'not answering':'loading')+' — Inference Console';
   }else if(STRATA&&STRATA.running){
     p.className='pill warn';
     t.textContent='strata · loading…';
@@ -954,6 +968,7 @@ function drawHeader(){
   const ap=(AV&&AV.port)||8086;
   setDot('#nd-server',(ACTIVE&&ACTIVE.port!==ap)?(ACTIVE.ready?'ok':'warn'):'');
   setDot('#nd-avalon',(AV&&AV.running)?(AV.state==='ready'?'ok':'warn'):(ACTIVE&&ACTIVE.port===ap?(ACTIVE.ready?'ok':'warn'):''));
+  setDot('#nd-keyhole',(KH&&KH.running)?(KH.state==='ready'?'ok':'warn'):'');
   setDot('#nd-strata',(STRATA&&STRATA.running)?(STRATA.health==='ready'?'ok':'warn'):'');
   setDot('#nd-maya',(MAYA&&MAYA.running)?(MAYA.state==='ready'?'ok':'warn'):'');
   enDot();if(tab==='engines')enDraw(false);
@@ -966,28 +981,28 @@ function drawHeader(){
     idleChip.classList.add('hide');srvIdle.classList.add('hide');
   }
 }
-// Strata, Avalon and Maya refresh on their own tab; elsewhere this keeps the header, the chat
+// Strata, Avalon, Keyhole and Maya refresh on their own tab; elsewhere this keeps the header, the chat
 // target and the engines table true, so a load can be left alone and announces itself.
 async function pollEngines(force){
   const get=(t,u,set)=>force||tab!==t?api(u).then(set).catch(()=>{}):null;
-  await Promise.all([get('strata','/api/strata/status',s=>{STRATA=s}),get('avalon','/api/avalon/status',s=>{AV=s}),get('maya','/api/maya/status',s=>{MAYA=s})]);
+  await Promise.all([get('strata','/api/strata/status',s=>{STRATA=s}),get('avalon','/api/avalon/status',s=>{AV=s}),get('keyhole','/api/keyhole/status',s=>{KH=s}),get('maya','/api/maya/status',s=>{MAYA=s})]);
   drawHeader();drawChatTarget();
   const run=(MAYA&&MAYA.running&&MAYA.config_path?MAYA.config_path+'|'+MAYA.state:'')   // library rows show what loads or runs
     +(STRATA&&STRATA.running&&STRATA.form?JSON.stringify(STRATA.form)+STRATA.health:'')
-    +(AV&&AV.running&&AV.model_path?AV.model_path+AV.state:'');
+    +(AV&&AV.running&&AV.model_path?AV.model_path+AV.state:'')+(KH&&KH.running?KH.model_path+KH.state:'');
   if(run!==ENG_ROW){ENG_ROW=run;renderModels()}
 }
 let ENG_ROW='';
-const engLoading=()=>!!(AV&&AV.running&&AV.state!=='ready'||STRATA&&STRATA.running&&STRATA.health!=='ready'||MAYA&&MAYA.running&&MAYA.state!=='ready');
+const engLoading=()=>!!(AV&&AV.running&&AV.state!=='ready'||KH&&KH.running&&KH.state!=='ready'||STRATA&&STRATA.running&&STRATA.health!=='ready'||MAYA&&MAYA.running&&MAYA.state!=='ready');
 const ENG_PREV={};
 function noteEngineStates(){
   for(const [t,s,ready,name] of [['strata',STRATA,STRATA&&STRATA.health==='ready',STRATA&&STRATA.model],
     ['avalon',AV,AV&&AV.state==='ready',AV&&String(AV.model||'').split('/').pop()],
-    ['maya',MAYA,MAYA&&MAYA.state==='ready',MAYA&&(MAYA.alias||MAYA.model_name)]]){
+    ['keyhole',KH,KH&&KH.state==='ready',KH&&KH.model],['maya',MAYA,MAYA&&MAYA.state==='ready',MAYA&&(MAYA.alias||MAYA.model_name)]]){
     if(!s)continue;
     const now=s.running?(ready||s.state==='down'?'ready':'loading'):'stopped',was=ENG_PREV[t];ENG_PREV[t]=now;
-    if(t==='avalon'&&was==='ready'&&now==='stopped'&&s.last_exit&&Date.now()-USER_STOP_AT>20000)   // only a crash leaves last_exit
-      toast('Avalon crashed: '+exitHeadline(s.last_exit).slice(0,220),'err',0,{sticky:true,actions:[{label:'Open log',run:()=>setTab(t)}]});
+    if((t==='avalon'||t==='keyhole')&&was==='ready'&&now==='stopped'&&s.last_exit&&Date.now()-USER_STOP_AT>20000)   // only a crash leaves last_exit
+      toast(ENG_NAME[t]+' crashed: '+exitHeadline(s.last_exit).slice(0,220),'err',0,{sticky:true,actions:[{label:'Open log',run:()=>setTab(t)}]});
     if(was!=='loading'||now==='loading')continue;
     if(now==='ready'){playReadyChime();toast(ENG_NAME[t]+' ready'+(name?': '+name:'')+(s.port?' on :'+s.port:''),'ok',4500)}
     else if(Date.now()-USER_STOP_AT>20000){   // a stop we asked for is not a crash
@@ -1419,7 +1434,7 @@ function drawChatTarget(){
   if(ct){t.className='tag ok';t.textContent=ct.alias+' · :'+ct.port}
   else{t.className='tag warn';t.textContent='no model loaded'}
   $('#sendbtn').disabled=BUSY||!ct;
-  $('#chatnote').textContent=ct?'':'Start a model in the Models, Strata, Avalon, or Maya tab to chat.';
+  $('#chatnote').textContent=ct?'':'Start a model on the Models page to chat.';
 }
 function md(src){
   const blocks=[];
@@ -1601,7 +1616,7 @@ async function send(){
   const q=ta.value.trim();
   if(!q||BUSY)return;
   const ct=chatTarget();
-  if(!ct)return toast('Start a model first (Models, Strata, Avalon or Maya tab), or pick a remote host','warn');
+  if(!ct)return toast('Start a model first on the Models page, or pick a remote host','warn');
   ta.value='';autosize();saveDraft();
   const th=$('#chat');if(th.querySelector('.empty'))th.innerHTML='';
   const um={role:'user',content:q};HIST.push(um);addMsg(um,HIST.length-1);
@@ -1683,7 +1698,7 @@ async function send(){
 }
 
 /* ============================== agents registry ============================== */
-let AGSRC=null; // null = auto (panel first); 'panel' | 'avalon' | 'strata' | 'maya' pins the source
+let AGSRC=null; // null = auto (panel first); 'panel' | 'avalon' | 'keyhole' | 'strata' | 'maya' pins the source
 let AGRES='';  // last Apply's per-agent result rows, kept across post-Apply re-render
 async function openAgentsDlg(source,keepResults){
   AGSRC=source||null;
@@ -1698,7 +1713,7 @@ async function openAgentsDlg(source,keepResults){
     return tgts[s]||null;
   };
   const fmtTarget=t=>t?(esc(t.alias)+' @ :'+t.port+(t.source?' ('+esc(t.source)+')':'')):'nothing running';
-  const srcOpts=['auto','panel','avalon','strata','maya'].map(s=>{
+  const srcOpts=['auto','panel','avalon','keyhole','strata','maya'].map(s=>{
     const t=targetFor(s);
     const up=Boolean(t||(s!=='auto'&&srcs[s]));
     return '<option value="'+s+'"'+(s===selSrc?' selected':'')+'>'+s
@@ -2175,6 +2190,56 @@ $('#avapplystart').addEventListener('click',async()=>{
   try{await post('/api/avalon/tune',getAvalonTuneForm());$('#avalonstart').click();}
   catch(e){toast('Failed: '+e.message,'err')}
 });
+/* ---- keyhole ---- */
+let KHM=null,KHLOGTEXT='';
+async function loadKeyhole(models){
+  try{
+    KH=await api('/api/keyhole/status');
+    if(models||!KHM)KHM=await api('/api/keyhole/models');
+  }catch(e){$('#kh-chip').textContent='unavailable';return}
+  drawKeyhole();drawHeader();drawChatTarget();
+}
+function drawKeyhole(){
+  const c=$('#kh-chip'),on=KH.running,le=KH.last_exit,list=KHM.models,ms=$('#kh-model'),cs=$('#kh-ctx');
+  c.textContent=!KH.installed?'not installed':!on?'stopped':KH.state==='ready'?'ready':KH.state==='down'?'not answering':'loading';
+  c.className='tag '+(on?(KH.state==='ready'?'ok':'warn'):'mut');
+  $('#kh-detail').innerHTML=on?['Model: <b>'+esc(KH.model)+'</b>','Conversation length: <b>'+n0(KH.ctx)+'</b>','Word-guessing helper: <b>'+(KH.draft?'on':'off')+'</b>','Port: <b>'+KH.port+'</b>','Running for: <b>'+fmtUp(KH.uptime)+'</b>'].map(x=>'<span class="tag">'+x+'</span>').join('')
+    :!KH.installed?'<span class="hint">Keyhole is not installed. It is the fastest engine for Qwen4 35B on a 16 GB or larger AMD card. <button class="btn xs" id="kh-setup">Open Engine setup</button></span>'
+    :le?'<span class="tag err">It stopped by itself: '+esc(exitHeadline(le).slice(0,220))+'</span>':'<span class="hint">Keyhole is stopped. It places the model on your card by itself: just press Start.</span>';
+  const mo=list.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+' · '+esc(m.size_h)+'</option>').join('')||'<option value="">No Qwen4 35B model found</option>';
+  if(ms._h!==mo){const v=ms.value||on&&KH.model_path;ms._h=mo;ms.innerHTML=mo;if(list.some(m=>m.path===v))ms.value=v}
+  const co=KHM.ctx_choices.map(n=>'<option value="'+n+'">'+n0(n)+' tokens</option>').join('');
+  if(cs._h!==co){cs._h=co;cs.innerHTML=co;cs.value=KHM.ctx}
+  const m=list.find(x=>x.path===ms.value);
+  $('#kh-note').textContent=!m?'':[m.note,m.draft?'':'No fitting draft model was found, so it writes at about half speed. Settings, Engine setup can add one.'].filter(Boolean).join('. ');
+  $('#kh-start').textContent=on?'Restart with these':'Start';
+  $('#kh-start').disabled=!m||!KH.installed;$('#kh-stop').disabled=!on;
+}
+async function refreshKeyholeLog(){
+  try{KHLOGTEXT=(await api('/api/keyhole/log')).log||'';paintFilteredLog($('#kh-log'),KHLOGTEXT,'#kh-logfilter','#kh-logauto','#kh-logn')}catch(e){}
+}
+$('#kh-model').addEventListener('change',drawKeyhole);
+$('#kh-detail').addEventListener('click',e=>{if(e.target.id==='kh-setup')setTab('settings')});
+$('#kh-logfilter').addEventListener('input',()=>paintFilteredLog($('#kh-log'),KHLOGTEXT,'#kh-logfilter','#kh-logauto','#kh-logn'));
+$('#kh-logauto').addEventListener('change',()=>{if($('#kh-logauto').checked)$('#kh-log').scrollTop=1e9});
+$('#kh-logcopy').addEventListener('click',()=>copy(KHLOGTEXT,'Keyhole log'));
+$('#kh-agents').addEventListener('click',()=>openAgentsDlg('keyhole',false));
+$('#kh-proxy').addEventListener('click',e=>{e.preventDefault();setTab('requests')});
+$('#kh-start').addEventListener('click',async()=>{
+  const m=KHM.models.find(x=>x.path===$('#kh-model').value);if(!m)return;
+  $('#kh-start').disabled=true;
+  try{await khLaunch(m.path,m.name,Number($('#kh-ctx').value),m.note)}
+  catch(e){if(!e.cancelled)toast('Keyhole start failed: '+e.message,'err',12000)}
+  loadKeyhole();
+});
+$('#kh-stop').addEventListener('click',async()=>{
+  if(!await confirmDlg('Stop Keyhole','Stop the Keyhole server? Running requests will be interrupted.','Stop',true))return;
+  USER_STOP_AT=Date.now();$('#kh-stop').disabled=true;
+  try{const r=await post('/api/keyhole/stop');toast(r.stopped?'Keyhole stopped':'Stop requested, but the port is still busy. Check the log.',r.stopped?'ok':'warn')}
+  catch(e){toast('Stop failed: '+e.message,'err')}
+  loadKeyhole();
+});
+
 /* ---- avalon target picker ---- */
 async function loadAvalonTargets(){
   try{
@@ -2600,7 +2665,7 @@ async function loadSetup(){
 }
 function drawSetup(){
   if(!SETUP)return;
-  const L=SETUP.llama||{},S=SETUP.strata||{},A=SETUP.avalon||{},J=SETUP.job||{};
+  const L=SETUP.llama||{},S=SETUP.strata||{},A=SETUP.avalon||{},K=SETUP.keyhole||{},J=SETUP.job||{};
   const chip=(id,ok,txt)=>{const c=$(id);c.textContent=txt;c.className='tag '+(ok?'ok':'err')};
   chip('#setup-llama-chip',L.installed,L.installed?(L.update_available?'update available':'installed'):'not installed');
   $('#setup-llama-detail').innerHTML=[L.version?('version '+L.version):null,L.binary?('bin '+L.binary):null,
@@ -2613,6 +2678,10 @@ function drawSetup(){
   $('#setup-avalon-detail').innerHTML=[A.source?('src '+A.source):null,A.installed?('bin '+A.binary):null]
     .filter(Boolean).map(x=>'<span class="tag">'+esc(x)+'</span>').join('')||'<span class="hint">clone Avalon into ~/avalon first</span>';
   $('#setup-avalon-btn').disabled=!A.source_exists;
+  chip('#setup-keyhole-chip',K.installed,K.installed?(K.draft?'installed':'no draft model'):K.supported?'not installed':'Linux only');
+  $('#setup-keyhole-detail').innerHTML=K.binary?'<span class="tag">bin '+esc(K.binary)+'</span>':'<span class="hint">the fastest engine for Qwen4 35B</span>';
+  $('#setup-keyhole-btn').textContent=K.installed?(K.draft?'Installed':'Add the draft model'):'Install';
+  const khOff=!K.supported||K.installed&&K.draft;
   const jc=$('#setupjobchip');
   jc.textContent=J.state==='running'?(J.name||'job')+'…':J.state;
   jc.className='tag '+(J.state==='running'?'warn':J.state==='failed'?'err':J.state==='done'?'ok':'mut');
@@ -2622,6 +2691,7 @@ function drawSetup(){
   $('#setup-cancel').classList.toggle('hide',!(running&&J.cancellable));
   $$('#t-settings button[id^="setup-"][id$="-btn"]').forEach(b=>b.disabled=running);
   if(!A.source_exists)$('#setup-avalon-btn').disabled=true;
+  if(khOff)$('#setup-keyhole-btn').disabled=true;
   if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{if(!document.hidden)poll('setup',loadSetup);if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
   if(!running&&SETUPTIMER){clearInterval(SETUPTIMER);SETUPTIMER=null}
   // SETUP is replaced on every load, so remember which job outcome was already announced;
@@ -2663,6 +2733,10 @@ $('#setup-strata-btn').addEventListener('click',()=>{
 });
 $('#setup-avalon-btn').addEventListener('click',()=>{
   setupInstall('avalon','auto','Configure and build llama-server from ~/avalon (cmake, full target)? This can take a while.');
+});
+
+$('#setup-keyhole-btn').addEventListener('click',()=>{
+  setupInstall('keyhole','auto','Download Keyhole (65 MB) and its Qwen4 35B draft model (2 GB) into ~/keyhole? Both are checked against the exact files this panel was tested with. Your own models are not changed.');
 });
 
 async function loadSettings(){
@@ -2791,6 +2865,7 @@ function buildPaletteItems(){
       catch(e){if(!e.cancelled)toast('Launch failed: '+e.message,'err',10000)}
     }});
   });
+  if(KH&&KH.running)items.push({label:'Stop Keyhole ('+KH.model+')',sub:':'+KH.port,run:()=>$('#kh-stop').click()});
   if(STRATA&&STRATA.running){
     items.push({label:'Stop Strata ('+(STRATA.model||'model')+')',sub:':'+(STRATA.port||''),run:()=>$('#stratastopbtn').click()});
   }
@@ -2798,7 +2873,7 @@ function buildPaletteItems(){
     items.push({label:'Stop Maya ('+(MAYA.alias||MAYA.model_name||'maya')+')',sub:':'+(MAYA.port||''),run:()=>$('#mayastop').click()});
   }
   items.push({label:'Strata launch options…',sub:'Strata',run:()=>{setTab('strata');if($('#strataformcard').classList.contains('hide'))$('#st-toggleform').click()}});
-  items.push({label:'Engine setup (llama.cpp / Strata / Avalon)',sub:'Settings',run:()=>{setTab('settings');loadSetup()}});
+  items.push({label:'Engine setup (llama.cpp / Strata / Avalon / Keyhole)',sub:'Settings',run:()=>{setTab('settings');loadSetup()}});
   items.push({label:'Restart the panel process',sub:'Panel',run:()=>{setTab('settings');loadPanelProc();$('#panelrestart').click()}});
   items.push({
     label:MODEL_HOST_STATE.lan?'Switch model servers to 127.0.0.1 (this machine only)':'Host model servers on 0.0.0.0 (LAN)',
@@ -3271,7 +3346,7 @@ $('#ag-tune-start')?.addEventListener('click',async()=>{
   try{await startTune(buildAgentPayload())}catch(e){toast('Auto-tune could not start: '+e.message,'err')}
   btn.disabled=false;
 });
-const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Maya'};
+const ENGINE_LABEL={llama:'llama.cpp',avalon:'Avalon',keyhole:'Keyhole',strata:'Strata',maya:'Maya'};
 const goalName=g=>{const o=[...$('#ag-goal').options].find(x=>x.value===g);return o?o.textContent:String(g||'custom')};
 const engName=e=>ENGINE_LABEL[e]||e||'the engine';
 const confirmRelaunch=(what,eng)=>confirmDlg(what,esc(what)+'?<br><br>This restarts <b>'+esc(engName(eng))
@@ -3475,7 +3550,7 @@ function readTemplateFormValues(){
   });
   return vals;
 }
-const OPT_NAMES={llama:'llama.cpp',avalon:'Avalon',strata:'Strata',maya:'Maya',auto:'Automatic',balanced:'Balanced',fastest:'Fastest replies',low_latency:'Quickest to start',
+const OPT_NAMES={llama:'llama.cpp',avalon:'Avalon',keyhole:'Keyhole',strata:'Strata',maya:'Maya',auto:'Automatic',balanced:'Balanced',fastest:'Fastest replies',low_latency:'Quickest to start',
   max_context:'Longest conversations',low_vram:'Lightest',multi_user:'Several people or apps',coding:'Coding',chat:'Everyday chat',fast_chat:'Quick chat',docs:'Long documents',long_doc:'Long documents',
   vision:'Questions about images',reasoning:'Hard questions',speed:'Fastest replies',short:'Quick check',standard:'Normal question',code:'Write code'};
 function openAgentTemplate(actionId){
@@ -3631,7 +3706,7 @@ async function runAgentAction(a){
     await post('/api/hf/pull',{repo:a.repo,files:a.files||[],sizes:a.sizes||{}});
     toast('Queued '+(a.files||[]).length+' file(s) from '+a.repo,'ok');pollDownloads();
   }else if(a.type==='stop_engine'){
-    const ep=a.engine==='avalon'?'/api/avalon/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
+    const ep=a.engine==='avalon'||a.engine==='keyhole'?'/api/'+a.engine+'/stop':(a.engine==='strata'?'/api/strata/stop':(a.engine==='maya'?'/api/maya/stop':'/api/server/stop'));
     USER_STOP_AT=Date.now();await post(ep,{});toast('Stopped '+a.engine,'ok');pollStatus(true);
   }else if(a.type==='stop_all'){
     USER_STOP_AT=Date.now();const r=await post('/api/agent/chat',{message:'Stop all engines',engine:currentAgentEngine(),action_id:'stop_all_engines',tab});
@@ -3739,7 +3814,7 @@ async function loadHome(){
   $('#qs-machine').innerHTML='<p style="margin:0 0 6px"><b>'+esc(m.sentence)+'.</b></p><p class="hint" style="margin:0 0 10px">'+esc(m.means)+'</p><div class="kvs">'
     +(m.cpu_threads?'<span class="tag">Processor: <b>'+esc(m.cpu_threads)+' threads</b></span>':'')
     +(m.disk_free_gb!=null?'<span class="tag'+(m.disk_free_gb<15?' warn':'')+'">Free disk space: <b>'+esc(m.disk_free_gb)+' GB</b></span>':'')
-    +'<span class="tag'+(QS.engine.installed||QS.engine.avalon||ACTIVE?'':' warn')+'">Engine: <b>'+([QS.engine.installed?'llama.cpp':'',QS.engine.avalon?'Avalon':''].filter(Boolean).join(' and ')+' ready').replace(/^ ready$/,ACTIVE?'running':'not installed yet')+'</b></span>'
+    +'<span class="tag'+(QS.engine.installed||QS.engine.avalon||QS.engine.keyhole||ACTIVE?'':' warn')+'">Engine: <b>'+([QS.engine.installed?'llama.cpp':'',QS.engine.avalon?'Avalon':'',QS.engine.keyhole?'Keyhole':''].filter(Boolean).join(', ')+' ready').replace(/^ ready$/,ACTIVE?'running':'not installed yet')+'</b></span>'
     +'<span class="tag">Models: <b>'+n0(QS.models_count)+'</b></span></div>';
   await loadCheckup();
   if(QSJ.state==='running')qsPollJob();
@@ -3778,7 +3853,7 @@ function qsDraw(){
     h='<div class="hd"><h2>'+(act.ready?'You\'re ready to go':'Almost ready')+'</h2></div>'
       +'<p class="verdict '+(act.ready?'ok':'')+'"><b>'+esc(act.name)+'</b> '+(act.ready?'is running on this computer'+(tok?' and writes about '+esc(tok)+' tokens per second':'')+'.':'is starting. Large models can take a few minutes.')+'</p>'
       +'<div class="actrow"><button class="btn primary" data-qs="chat"'+(act.ready?'':' disabled')+'>Start chatting</button>'
-      +'<button class="btn" data-qs="tune">Tune it for me</button><button class="btn" data-qs="apps">Use it in other apps</button><button class="btn ghost" data-qs="new">Set up another model</button></div>'
+      +(act.engine==='keyhole'?'':'<button class="btn" data-qs="tune">Tune it for me</button>')+'<button class="btn" data-qs="apps">Use it in other apps</button><button class="btn ghost" data-qs="new">Set up another model</button></div>'
       +(act.settings&&act.settings.length?'<details class="more"><summary>How it is set up</summary>'+settingsHtml(act.settings)+'</details>':'')
       +(mine&&j.report?'<details class="more"><summary>What fine-tuning found</summary><div class="report">'+tuneReportHtml(j.report)+(j.report.undo_checkpoint?'<div class="actrow"><button class="btn sm" data-qs="undo">Undo</button></div>':'')+'</div></details>':'');
   }else{
@@ -3791,7 +3866,7 @@ function qsDraw(){
       +(p&&(p.engines.length>1||en!=='llama')?'<div class="field"><label for="qs-engine">Engine</label><select id="qs-engine">'
         +p.engines.map((x,i)=>'<option value="'+esc(x)+'"'+(x===en?' selected':'')+'>'+esc(QS.engine_names[x])+(i?'':' (recommended)')+'</option>').join('')+'</select></div>':'')+'</div>'
       +(p?'<div class="qspick"><b>'+esc(p.name)+'</b><p>'+esc(p.why)+'</p><p class="hint">'+esc(p.fit_text)+'. Speed here: '+esc(p.speed.toLowerCase())+'. Remembers about '+n0(Math.round(p.ctx*0.75/1000)*1000)+' words of conversation.</p></div>'
-        +'<label class="switch"><input type="checkbox" id="qs-tune"><span class="track"></span><span class="hint">Also fine-tune the speed afterwards (a few more minutes)</span></label>'
+        +(en==='keyhole'?'<p class="hint">Keyhole sets itself up, so there is nothing to fine-tune. It answers in text only.</p>':'<label class="switch"><input type="checkbox" id="qs-tune"><span class="track"></span><span class="hint">Also fine-tune the speed afterwards (a few more minutes)</span></label>')
         +'<div class="actrow"><button class="btn primary" data-qs="go">'+(p.local?'Start it with the best settings':'Set it up for me')+'</button><span class="hint">'
         +(p.local?(inst?'Installs llama.cpp first. ':''):'Downloads '+p.size_gb.toFixed(1)+' GB'+(inst?' and installs llama.cpp':'')+'. ')+'The settings are worked out for you.</span></div>'
         :'<p class="verdict warn" style="margin-top:1rem">'+esc(QS.note)+'</p><div class="actrow"><button class="btn" data-qs="search">Search for a model</button></div>');
@@ -3820,7 +3895,7 @@ async function qsPollJob(){
   })},1500);
 }
 async function qsStart(pick,use,tune,engine){
-  const cur=ACTIVE?ACTIVE.alias||'The running model':AV&&AV.running?(AV.model||'The model')+' in Avalon':'';
+  const cur=ACTIVE?ACTIVE.alias||'The running model':AV&&AV.running?(AV.model||'The model')+' in Avalon':KH&&KH.running?KH.model+' in Keyhole':'';
   if(cur&&!await confirmDlg('Replace the running model','<b>'+esc(cur)+'</b> keeps running until the new one is ready to start. Then it is stopped.','Continue',false))return;
   QSJ=await post('/api/quickstart/start',{use,pick,tune,engine,confirm:true});
   QS_NEW=false;qsDraw();qsPollJob();
@@ -3844,7 +3919,7 @@ $('#qs-body').addEventListener('click',async e=>{
   if(a==='back'){QS_NEW=false;return qsDraw()}
   b.disabled=true;
   try{
-    if(a==='go')await qsStart(qsPick().id,QS.use,$('#qs-tune').checked,qsEngine(qsPick()));
+    if(a==='go')await qsStart(qsPick().id,QS.use,!!($('#qs-tune')&&$('#qs-tune').checked),qsEngine(qsPick()));
     else if(a==='retry')await qsStart(QSJ.pick.id,QSJ.use,QSJ.tune,QSJ.pick.engine);
     else if(a==='undo')await runAgentAction({type:'restore_checkpoint',checkpoint_id:QSJ.report.undo_checkpoint,engine:QSJ.pick.engine});
     else if(a==='cancel'){await post('/api/quickstart/cancel');QSJ.cancel=true;qsDraw()}
@@ -3896,6 +3971,9 @@ const HELP={
   'lk-fit_target':'Used when llama.cpp places the model itself: how much memory it leaves free on each card.',
   'lk-fit_ctx':'Used when llama.cpp places the model itself: it never goes below this conversation length.',
   'lk-swa_full':'Three switches for special cases. The first uses more memory, the second saves graphics memory but is slower, the last hides llama.cpp\'s own web page.',
+  // keyhole
+  'kh-model':'The Qwen4 35B files in your model folders that Keyhole says it can run.',
+  'kh-ctx':'How much text it can keep in mind at once. The longer ones cost almost no speed on a 20 GB card.',
   // strata
   'st-preset':'A saved set of options. Picking one fills in the rest.',
   'st-family':'Which kind of model to run. Automatic lets Strata decide.',
@@ -4045,6 +4123,7 @@ function tick(){
   if(tab==='strata'){poll('strata',loadStrata);poll('strataTele',pollStrataTelemetry);}
   if(tab==='avalon')poll('avalon',()=>loadAvalon());
   if(tab==='agent')poll('agent',loadAgentStatus);
+  if(tab==='keyhole')poll('keyhole',()=>loadKeyhole());
   if(tab==='maya')poll('maya',loadMaya);
   if(tab==='home'&&TICKS%4===0&&!(QSJ&&QSJ.state==='running'))poll('home',loadCheckup);
   if(TICKS%2===0)poll('jobs',pollJobs);
@@ -4061,6 +4140,7 @@ setInterval(()=>{
 setInterval(()=>{if(!document.hidden&&tab==='server')poll('log',refreshLog)},1500);
 setInterval(()=>{if(!document.hidden&&tab==='strata')poll('stlog',refreshStrataLog)},1500);
 setInterval(()=>{if(!document.hidden&&tab==='avalon')poll('avlog',refreshAvalonLog)},1500);
+setInterval(()=>{if(!document.hidden&&tab==='keyhole')poll('khlog',refreshKeyholeLog)},1500);
 setInterval(()=>{if(!document.hidden&&tab==='maya')poll('mayalog',refreshMayaLog)},1500);
 async function refreshAvalonLog(){
   try{const d=await api('/api/avalon/log');AVLOGTEXT=d.log||'';paintFilteredLog($('#avalonlog'),AVLOGTEXT,'#avlogfilter','#avlogauto','#avlogn')}catch(e){}
@@ -4085,7 +4165,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&document.body.classList.contains('nav-open')){closeNav();return;}
   if(e.key==='/'&&!typing){
     e.preventDefault();
-    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
+    if(tab==='hf')$('#hfq').focus();else if(tab==='server')$('#logfilter').focus();else if(tab==='strata')$('#stlogfilter').focus();else if(tab==='avalon')$('#avlogfilter').focus();else if(tab==='keyhole')$('#kh-logfilter').focus();else if(tab==='maya')$('#mayalogfilter').focus();else if(tab==='chat')$('#csearch').focus();else{setTab('models');$('#msearch').focus()}
     return;
   }
   if(!typing&&(e.key==='h'||e.key==='H')){setTab('home');return;}
@@ -6161,7 +6241,7 @@ wmLoad();
 // One table for every engine on this machine: panel engines, inference systemd units, remote hosts.
 const EN_TONE={ok:'ok',warn:'warn',err:'err',off:''};
 function enDot(){
-  const ds=['#nd-server','#nd-strata','#nd-avalon','#nd-maya','#nd-remote'].map(id=>($(id)||{}).className||'');
+  const ds=['#nd-server','#nd-strata','#nd-avalon','#nd-keyhole','#nd-maya','#nd-remote'].map(id=>($(id)||{}).className||'');
   const st=ds.some(c=>/\bwarn\b/.test(c))?'warn':ds.some(c=>/\bok\b/.test(c))?'ok':'';
   const d=$('#nd-engines');if(d)d.className='ndot'+(st?' '+st:'');
 }
@@ -6175,6 +6255,9 @@ function enRows(){
   const avOn=AV&&AV.running;
   rows.push({name:'Avalon',kind:'panel',tab:'avalon',on:!!avOn,tone:avOn?(AV.state==='ready'?'ok':'warn'):'off',state:avOn?(AV.state||'running'):'stopped',
     model:avOn?String(AV.model||'').split('/').pop():'',ep:avOn&&AV.port?':'+AV.port:'',stop:'/api/avalon/stop'});
+  const khOn=KH&&KH.running;
+  if(khOn||KH&&KH.installed)rows.push({name:'Keyhole',kind:'panel',tab:'keyhole',on:!!khOn,tone:khOn?(KH.state==='ready'?'ok':'warn'):'off',state:khOn?KH.state:'stopped',
+    model:khOn?KH.model:'',ep:khOn?':'+KH.port:'',stop:'/api/keyhole/stop'});
   const stOn=STRATA&&STRATA.running;
   if(STRATA&&STRATA.installed!==false||stOn)rows.push({name:'Strata',kind:'panel',tab:'strata',on:!!stOn,tone:stOn?(STRATA.health==='ready'?'ok':'warn'):'off',
     state:stOn?(STRATA.health||'running'):'stopped',model:stOn?(STRATA.alias||STRATA.model||''):'',ep:stOn&&STRATA.port?':'+STRATA.port:'',stop:'/api/strata/stop'});

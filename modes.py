@@ -5,7 +5,7 @@ alone:
 
   unit:<name>.service   a systemd user unit running llama-server, Strata, Avalon or ComfyUI
                         -> "on" | "off"; ComfyUI units also take "gpu": <ROCm index>
-  panel:<engine>        an engine the panel launched (llama, avalon, maya) -> "off"
+  panel:<engine>        an engine the panel launched (llama, avalon, keyhole, maya) -> "off"
 
 Applying a mode runs a background transition, one step at a time:
   1. refuse to start anything during a thermal lockout (checked again before every start)
@@ -48,7 +48,7 @@ STOP_TIMEOUT_S = 90
 QUEUE_WAIT_MAX_S = 6 * 3600
 POLL_S = 2.0
 NAME_RE = re.compile(r"^[^\x00-\x1f<>]{1,40}$")
-SID_RE = re.compile(r"^(unit:[A-Za-z0-9@_.:-]{1,120}\.service|panel:(llama|avalon|maya))$")
+SID_RE = re.compile(r"^(unit:[A-Za-z0-9@_.:-]{1,120}\.service|panel:(llama|avalon|keyhole|maya))$")
 _lock = threading.Lock()
 JOB: dict = {}                             # the running or last transition
 SNAPSHOT: dict = {}                        # services -> state recorded before it
@@ -139,9 +139,9 @@ def services(unit_dir: Path | None = None) -> list[dict]:
     for s in out:
         if s["kind"] == "comfy":
             s["gpu"] = _comfy_gpu(str(s["unit"]))
-    for eng in ("llama", "avalon", "maya"):
+    for eng in ("llama", "avalon", "keyhole", "maya"):
         run = _panel_running(eng)
-        out.append({"id": "panel:" + eng, "label": {"llama": "llama.cpp (panel)", "avalon": "Avalon (panel)",
+        out.append({"id": "panel:" + eng, "label": {"llama": "llama.cpp (panel)", "avalon": "Avalon (panel)", "keyhole": "Keyhole (panel)",
                                                      "maya": "Maya (panel)"}[eng],
                     "kind": "panel", "engine": eng, "active": bool(run), "unit_of": (run or {}).get("unit"),
                     "detail": (run or {}).get("alias") or ""})
@@ -153,7 +153,7 @@ def _panel_running(eng: str) -> dict | None:
     if p is None:
         return None
     try:
-        st = {"llama": lambda: p.MGR.status(), "avalon": lambda: p.SMGR.status(), "maya": lambda: p.MAYA.status()}[eng]()
+        st = {"llama": lambda: p.MGR.status(), "avalon": lambda: p.SMGR.status(), "keyhole": lambda: p.KMGR.status(), "maya": lambda: p.MAYA.status()}[eng]()
     except Exception:
         return None
     if not st.get("running"):

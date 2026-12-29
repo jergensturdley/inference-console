@@ -35,6 +35,10 @@ other models run in it as in llama.cpp, so there llama.cpp stays first. With at 
 Flash-Next is offered as a download, never as the default. Starting one of the two
 engines stops the other; Strata and Maya have to be stopped by hand.
 
+Where [Keyhole](engines.md#the-engines) is installed (one click in **Settings > Engine setup**), it is
+the recommendation for Qwen4 35B models on a computer with 16 GB of graphics memory and 32 GB of normal
+memory, except for long documents and images. It sets itself up, so the fine-tuning step is skipped.
+
 Models already on disk are preferred over downloads unless a download would be
 clearly better. The suggestions come from a short list in `quickstart.py`: ungated
 GGUF repositories whose architecture official llama.cpp releases support, sized

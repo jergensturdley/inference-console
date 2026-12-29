@@ -15,6 +15,7 @@ from ..config import _read_json, _write_json, CFG
 from ..library import BENCHMARKS_PATH
 from ..engines.llama import MGR
 from ..engines.avalon import _avalon_target, AVALON_PORT, SMGR
+from ..engines.keyhole import KMGR
 from ..engines.maya import MAYA
 from ..hardware import vitals
 from ..engines.strata import strata_status
@@ -52,7 +53,7 @@ class BenchRunBody(BaseModel):
     runs: int = 1              # measured runs, median reported (UI one-click: 1, auto-tune: 3)
     warmup: bool = False       # send one discarded request first (cold caches, lazy allocs)
     prefill_tokens: int = 0    # >0: extra long-prompt (~N tokens) prefill probe for batch/ubatch
-    engine: str = ""           # pin the engine to measure (llama/avalon/strata/maya); "" = chat target
+    engine: str = ""           # pin the engine to measure (llama/avalon/keyhole/strata/maya); "" = chat target
 
 @router.get("/api/benchmarks")
 def api_benchmarks():
@@ -87,6 +88,9 @@ def _bench_engine_target(engine: str):
         if s.get("running") and s.get("port") and s.get("health") == "ready":
             return s["port"], CFG.get("strata_api_key", "")
         return None
+    if engine == "keyhole":
+        k = KMGR.status()
+        return (k["port"], "") if k.get("running") and k.get("state") == "ready" else None
     if engine == "maya":
         my = MAYA.status()
         if my.get("running") and my.get("state") == "ready" and my.get("port"):
@@ -185,6 +189,9 @@ def api_benchmark_run(b: BenchRunBody):
     srv = MGR.status()
     model_path = srv.get("model", "") if source == "panel" else str(_avalon_target().get("model") or "")
     preset = srv.get("preset", "avalon") if source == "panel" else (SMGR.status().get("profile") or "avalon")
+    if source == "keyhole":
+        k = KMGR.status()
+        alias, model_path, preset = k.get("model") or alias, k.get("model_path") or "", "keyhole"
     if rmodel:
         alias, model_path = rmodel, (router_mode.path_for(rmodel) or model_path)
 

@@ -435,7 +435,7 @@ def checkup(env: dict[str, Any]) -> list[dict[str, Any]]:
             tok = _num(act.get("tok_s"))
             where = act.get("placement") or ""
             has_gpu = bool(mach.get("gpu_total_mb"))
-            tune = {"label": "Tune it for me", "type": "start_tune", "engine": act.get("engine") or "llama", "goal": "balanced", "model": act.get("model") or ""}
+            tune = None if act.get("engine") == "keyhole" else {"label": "Tune it for me", "type": "start_tune", "engine": act.get("engine") or "llama", "goal": "balanced", "model": act.get("model") or ""}
             if act.get("engine") == "llama" and has_gpu and where == "On the processor":
                 add("no_gpu", "warn", f"{name} is not using your graphics card", "It runs on the processor, which is much slower.", tune)
             elif where.startswith("Split") and act.get("could_fit"):

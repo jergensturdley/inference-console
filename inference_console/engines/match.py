@@ -1,4 +1,4 @@
-"""Which engines can run which models: links library GGUFs to Strata, Avalon and Maya, and lists
+"""Which engines can run which models: links library GGUFs to Strata, Avalon, Keyhole and Maya, and lists
 the models those engines already have that are not in the library.
 
 File headers, names and each engine's own configs pick the candidates. For Strata its read-only
@@ -11,6 +11,7 @@ from pathlib import Path
 from ..config import CFG
 from ..library import human_size, llama_knows_arch, llama_knows_tokenizer, llama_loads
 from .avalon import _avalon_scan, AVALON_BIN, NO_IMAGES
+from .keyhole import keyhole_bin, keyhole_check, KEYHOLE_FAMILY, KEYHOLE_TEXT_ONLY
 from .maya import MAYA
 from .strata import _strata_run, strata_bin, strata_build_args, StrataLaunchBody
 
@@ -226,6 +227,10 @@ def engine_matches(models: list[dict], binary: str, refresh: bool = False) -> di
         elif a_ok and llama_knows_arch(AVALON_BIN, m.get("arch") or "") and llama_knows_tokenizer(AVALON_BIN, m) is False:
             out.append({"engine": "avalon", "state": "off", "refused": True, "path": m["path"],
                         "reason": "this Avalon build is too old for it: it does not know how the model splits text. Update Avalon"})
+        k = keyhole_check(m["path"]) if m.get("arch") == "qwen4exp" and not m.get("adapter") else None
+        if k and k["family"] == KEYHOLE_FAMILY:         # it answers for its other models too; those were never tried here
+            out.append({"engine": "keyhole", "state": "ready" if k["ok"] else "off", "refused": not k["ok"], "path": m["path"],
+                        "note": KEYHOLE_TEXT_ONLY if m.get("mmproj") else "", "reason": k["reason"]})
         hits = [c for c in configs if _uses_model(c["paths"], files, folder, per_dir[str(folder)] == 1)]
         for c in hits:
             c["used"] = True
@@ -269,7 +274,7 @@ def engine_matches(models: list[dict], binary: str, refresh: bool = False) -> di
                    if e["engine"] == "strata"], refresh)
     return {"by_path": by_path, "extra": extra,
             "engines": {"strata": {"installed": s_ok, "error": listed["error"]},
-                        "avalon": {"installed": a_ok}, "maya": {"installed": m_ok, "dir": str(m_dir)}}}
+                        "avalon": {"installed": a_ok}, "keyhole": {"installed": bool(keyhole_bin())}, "maya": {"installed": m_ok, "dir": str(m_dir)}}}
 
 
 def maya_setup_argv(path: str, models: list[dict]) -> list[str]:
