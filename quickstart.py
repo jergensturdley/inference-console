@@ -10,9 +10,10 @@ POST /api/quickstart/cancel     stop after the current step (downloads pause and
 It owns no engine logic: installing, downloading, tuning and launching are the panel's own
 functions, run in order. Nothing is downloaded or started without the POST.
 
-Two engines: llama.cpp, which it installs, and Avalon where it is already built. Avalon leads for
-Flash-Next, which it is tuned for; other models it runs like the llama.cpp it is a fork of, so there
-it is the second choice.
+Three engines: llama.cpp, which it installs, and Avalon and Keyhole where they are already there.
+Avalon leads for Flash-Next, which it is tuned for; other models it runs like the llama.cpp it is a
+fork of, so there it is the second choice. Keyhole leads for Qwen4 35B, which it writes two to three
+times as fast, but not for long documents: it reads them at half Avalon's speed.
 """
 from __future__ import annotations
 
@@ -112,7 +113,7 @@ CATALOG: list[dict] = [
      "blurb": "A very large model that Avalon was made for: most of it stays in normal memory, the busiest parts on the graphics card.",
      "meta": {"arch": "qwen4exp", "blocks": 48, "experts": 512, "ctx_len": 262144}},
 ]
-ENGINE_NAMES = {"llama": "llama.cpp", "avalon": "Avalon"}
+ENGINE_NAMES = {"llama": "llama.cpp", "avalon": "Avalon", "keyhole": "Keyhole"}
 
 
 # ---------------------------------------------------------------- this computer
@@ -218,6 +219,15 @@ def _flash_fit(use: str, vit: dict) -> dict | None:
     return {"place": "shared", "tight": False, "need_mb": 15500, "have_mb": vram, "outside": 0.0, "ctx": USES[use]["ctx"], "avalon": True}
 
 
+def _keyhole_fit(vit: dict) -> dict | None:
+    """Keyhole splits the model between the card and normal memory by itself. 16 GB of the first and
+    32 GB of the second is the smallest computer its makers recommend."""
+    vram, ram = float((vit.get("gpu") or {}).get("total_mb") or 0), float((vit.get("mem") or {}).get("total_gb") or 0)
+    if vram < 15500 or ram < 30:
+        return None
+    return {"place": "shared", "tight": False, "need_mb": 15500, "have_mb": vram, "outside": 0.0, "ctx": P.KEYHOLE_CTX, "keyhole": True}
+
+
 def _engines_for(meta: dict, use: str, vit: dict, flash: bool, avalon: bool) -> tuple[list[str], dict | None]:
     """(engines that can run it here, best first; how it fits in the first one)."""
     fit = _best_fit(meta, use, vit)
@@ -247,6 +257,8 @@ def _fit_text(fit: dict, unified: bool) -> str:
     use = f"uses about {plain.gb(fit['need_mb'])} of {plain.gb(fit['have_mb'])}"
     if fit["place"] == "full":
         return f"Fits {'in memory' if unified else 'fully on your graphics card'}{', but only just' if fit['tight'] else ''} ({use})"
+    if fit.get("keyhole"):
+        return "Keyhole puts as much as fits on the graphics card and the rest in normal memory"
     if fit.get("avalon"):
         return "Too big for the graphics card alone. Avalon keeps the busiest parts on it and the rest in normal memory or on disk"
     if fit["place"] == "shared":
@@ -255,6 +267,8 @@ def _fit_text(fit: dict, unified: bool) -> str:
 
 
 def _speed(fit: dict, active_b: float) -> str:
+    if fit.get("keyhole"):
+        return "Fast"
     if fit["place"] == "cpu":
         return "Slow" if active_b > 5 else "Moderate"
     if fit["place"] == "shared":
@@ -264,7 +278,7 @@ def _speed(fit: dict, active_b: float) -> str:
 
 def _score(good: float, fit: dict, active_b: float, use: str) -> float:
     s = good - (0.7 if fit["tight"] else 0) - (0.5 if fit["ctx"] < USES[use]["ctx"] else 0)
-    if fit["place"] == "shared":
+    if fit["place"] == "shared" and not fit.get("keyhole"):
         s -= (3 if use == "speed" else 0.7 if fit.get("avalon") else 1.5) + fit["outside"] * active_b * 0.5
     if fit["place"] == "cpu":
         s -= max(0.0, active_b - 2) * 0.5      # every active billion is felt on a processor
@@ -284,6 +298,7 @@ def _local_choices(use: str, vit: dict) -> list[dict]:
     out = []
     unified = bool((vit.get("gpu") or {}).get("unified"))
     packs = {p["path"]: p for p in P._avalon_scan()} if _avalon_built() else {}
+    keyhole = {k["path"] for k in P.keyhole_models()} if use != "vision" and _keyhole_fit(vit) else set()
     for m in P.scan_models()["models"]:
         size = (m.get("size") or 0) / GB
         if m.get("adapter") or size < 0.4 or re.search(r"\b(embed|rerank|draft|mtp)", m["name"], re.I):
@@ -297,6 +312,11 @@ def _local_choices(use: str, vit: dict) -> list[dict]:
         if pack and use == "vision" and pack["no_images"]:
             pack = None
         engines, fit = _engines_for(m, use, vit, bool(pack and pack["flash_next"]), bool(pack))
+        if m["path"] in keyhole:
+            if use == "docs" and engines:
+                engines = [*engines, "keyhole"]
+            else:
+                engines, fit = ["keyhole", *engines], _keyhole_fit(vit)
         if not engines:
             continue
         e = _known(m["name"])
@@ -369,7 +389,7 @@ def plan(use: str = "chat") -> dict:
                 if disk is not None and disk < 5 else
                 "None of the suggested models fits this computer for that. Try “Everyday chat”, or search for a smaller model in Downloads.")
     return {"use": use, "use_label": USES[use]["label"], "uses": [{"id": k, "label": v["label"]} for k, v in USES.items()],
-            "machine": machine(vit), "engine": {"installed": bool(caps.get("exists")), "version": caps.get("version") or "", "avalon": _avalon_built()},
+            "machine": machine(vit), "engine": {"installed": bool(caps.get("exists")), "version": caps.get("version") or "", "avalon": _avalon_built(), "keyhole": bool(P.keyhole_bin())},
             "engine_names": ENGINE_NAMES,
             "pick": choices[0] if choices else None, "alternatives": alts, "note": note,
             "models_count": len(P.scan_models()["models"])}
@@ -408,6 +428,8 @@ def _do_engine(engine: str = "llama") -> None:
         if not _avalon_built():
             raise RuntimeError("Avalon is not built on this computer. Choose llama.cpp, or build Avalon in Settings.")
         return _set("engine", "done", "Avalon is already installed")
+    if engine == "keyhole":
+        return _set("engine", "done", "Keyhole is already installed")
     if P.bin_caps(str(P.CFG.get("server_binary") or P.BIN)).get("exists"):
         return _set("engine", "done", "Already installed")
     _set("engine", "running", "Downloading llama.cpp for this computer")
@@ -477,7 +499,7 @@ def _wait_ready(engine: str = "llama") -> str:
     t0 = time.time()
     while time.time() - t0 < START_TIMEOUT_S * (1.5 if engine == "avalon" else 1):      # tens of GB to read
         _check_stop()
-        st = P.SMGR.status() if engine == "avalon" else P.MGR.status()
+        st = {"avalon": P.SMGR, "keyhole": P.KMGR}.get(engine, P.MGR).status()
         if st.get("ready") or st.get("state") == "ready":
             return ""
         if not st.get("running"):
@@ -490,7 +512,7 @@ def _crowded(fit: str, cfg: dict) -> str:
     """Why a model that fits this card would not go fully on it now: something else holds the memory."""
     g = (P.vitals() or {}).get("gpu") or {}
     used = float(g.get("used_mb") or 0)
-    if fit != "full" or used < 2048 or P.MGR.status().get("running") or P.SMGR.status().get("running"):  # ours is replaced anyway
+    if fit != "full" or used < 2048 or any(x.status().get("running") for x in (P.MGR, P.SMGR, P.KMGR)):  # ours is replaced anyway
         return ""
     if plain.placement(cfg, P.OPT_AGENT._blocks_of(cfg))[0].startswith("Fully"):
         return ""
@@ -498,17 +520,20 @@ def _crowded(fit: str, cfg: dict) -> str:
             "browser or image generator, or an engine on the Engines page), then press Try again.")
 
 
-def _launch(engine: str, cfg: dict, use: str) -> dict:
-    """Start it, and after a crash try the agent's fix, twice at most. Returns the settings that worked."""
-    agent = P.OPT_AGENT
-    # The page asked before replacing what runs. Strata and Maya are not quick setup's to stop.
-    if engine == "avalon" and P.MGR.status().get("running"):
-        P.MGR.stop()
-    elif engine == "llama" and P.SMGR.status().get("running"):
-        P.SMGR.stop()
+def _clear_card(engine: str) -> None:
+    """Stop what this start replaces; the page asked first. Strata and Maya are not quick setup's to stop."""
+    for name, mgr in (("llama", P.MGR), ("avalon", P.SMGR), ("keyhole", P.KMGR)):
+        if name != engine and mgr.status().get("running"):
+            mgr.stop()
     busy = P._gpu_busy(engine)
     if busy:
         raise RuntimeError(f"{busy} is using the graphics card. Stop it on the Engines page, then press Try again.")
+
+
+def _launch(engine: str, cfg: dict, use: str) -> dict:
+    """Start it, and after a crash try the agent's fix, twice at most. Returns the settings that worked."""
+    agent = P.OPT_AGENT
+    _clear_card(engine)
     for attempt in range(3):
         _check_stop()
         _set("start", "running", "Loading the model. Large ones take a few minutes" if not attempt else "Trying again with lighter settings")
@@ -546,6 +571,28 @@ def _do_start_avalon(path: str, use: str, ctx: int) -> dict:
         raise
 
 
+def _do_start_keyhole(path: str) -> dict:
+    """Nothing to work out: Keyhole places the model itself."""
+    _set("settings", "done", "Keyhole decides what goes on the graphics card")
+    _clear_card("keyhole")
+    _set("start", "running", "Loading the model. This takes under a minute")
+    for left in range(9, -1, -1):               # the engine before it may still be giving its memory back
+        _check_stop()
+        try:
+            P.KMGR.start(path)
+            break
+        except HTTPException as e:
+            if not left or not _detail(e).startswith("GPU memory is held"):
+                raise
+            time.sleep(POLL_S)
+    if _wait_ready("keyhole"):
+        tail = (P.KMGR.status().get("last_exit") or {}).get("tail") or ["It took too long"]
+        raise RuntimeError(f"The model did not start. {tail[-1]}")
+    _set("start", "done", "Running")
+    st = P.KMGR.status()
+    return {"ctx": st.get("ctx"), "draft": st.get("draft")}
+
+
 def _do_start(path: str, use: str, ctx: int, fit: str = "") -> dict:
     agent = P.OPT_AGENT
     _set("settings", "running", "Measuring your hardware against the model")
@@ -555,7 +602,7 @@ def _do_start(path: str, use: str, ctx: int, fit: str = "") -> dict:
     cfg = rec["config"]
     _set("settings", "done", rec["plain"]["verdict"])
     busy = P._gpu_busy("llama")
-    if busy and busy != "Avalon":               # _launch replaces Avalon
+    if busy and busy not in ("Avalon", "Keyhole"):      # _launch replaces those
         raise RuntimeError(f"{busy} is using the graphics card. Stop it on the Engines page, then press Try again.")
     crowded = _crowded(fit, cfg)
     if crowded:
@@ -598,10 +645,13 @@ def _run(pick: dict, use: str, tune: bool) -> None:
         path = _do_model(pick)
         _check_stop()
         step = "settings"
-        cfg = _do_start_avalon(path, use, pick["ctx"]) if engine == "avalon" else _do_start(path, use, pick["ctx"], pick["fit"])
+        cfg = _do_start_keyhole(path) if engine == "keyhole" else _do_start_avalon(path, use, pick["ctx"]) if engine == "avalon" \
+            else _do_start(path, use, pick["ctx"], pick["fit"])
         step = "check"
         bench = _do_check(engine)
-        if tune:
+        if tune and engine == "keyhole":
+            _set("tune", "skipped", "Not needed: Keyhole sets itself up")
+        elif tune:
             step = "tune"
             _check_stop()
             _do_tune(path, use, cfg["ctx"] if engine == "avalon" else pick["ctx"], engine, cfg.get("profile") or "flagship")

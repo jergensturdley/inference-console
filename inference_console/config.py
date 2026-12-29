@@ -28,6 +28,7 @@ DEFAULT_CONFIG = {
     "avalon_snapshots": [],      # saved one-click launch profiles (exact tune per snapshot)
     "avalon_model": "",          # pin the Avalon tab to one pack path (empty = auto: newest complete Flash-Next)
     "avalon_draft": "",          # MTP draft override (empty = first mtp-*.gguf next to the detected pack)
+    "keyhole_ctx": 131072,       # conversation length Keyhole was last started with
     # Strata (github.com/Niko1221/Strata). strata_bin empty means "find it on PATH".
     # strata_api_key is only used if you set it deliberately; Strata owns its own key.
     "strata_bin": "",

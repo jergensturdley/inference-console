@@ -22,10 +22,11 @@ def test_home_is_the_first_page_and_shifts_no_shortcut():
 def test_every_setting_says_what_it_does():
     helps = set(re.findall(r"^  '([^']+)':'", _between(JS, "const HELP={", "function addHelp"), re.M))
     pages = "".join(_between(HTML, f'<section id="t-{t}"', "</section>")
-                    for t in ("server", "strata", "avalon", "maya", "agent", "settings", "requests", "remote"))
+                    for t in ("server", "strata", "avalon", "keyhole", "maya", "agent", "settings", "requests", "remote"))
     pages += _between(HTML, '<dialog id="launchdlg"', "</dialog>")
     # switches and status rows whose own text is already the explanation
-    plain = {"ag-route-sync", "ag-prov-fallback", "ld-rpc", "setup-llama-detail", "setup-strata-detail", "setup-avalon-detail"}
+    plain = {"ag-route-sync", "ag-prov-fallback", "ld-rpc", "setup-llama-detail", "setup-strata-detail", "setup-avalon-detail",
+             "setup-keyhole-detail"}
     missing = []
     for m in re.finditer(r'<div class="field[^"]*"', pages):
         c = re.search(r'<(?:input|select|textarea|div)[^>]*\bid="([^"]+)"', pages[m.end():m.end() + 900])

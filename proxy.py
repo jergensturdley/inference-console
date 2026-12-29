@@ -25,7 +25,7 @@ Backend providers (the F4 remote-engine contract)
 
 Optional keys: "state" ("ready" | "loading" | "down"; derived from "ready" when absent;
 "loading" makes requests queue), "hint" (how to start it, shown in 503 errors), "port".
-The panel's local engines (llama.cpp, Avalon, Strata, Maya) are registered by default.
+The panel's local engines (llama.cpp, Avalon, Keyhole, Strata, Maya) are registered by default.
 A provider that raises is skipped for that poll; it never takes the proxy down.
 
 Request inspector: a ring buffer of the last RING_SIZE requests with usage and llama-server
@@ -73,7 +73,7 @@ PARSE_CAP = 8 * 1024 * 1024   # non-SSE bodies larger than this are passed throu
 SNAPSHOT_TTL = 1.0
 KEY_RETRY_S = 30.0       # how long "Strata reports no key" is believed before asking again
 KEY_REFRESH_MIN_S = 5.0  # a refused key is asked for again at most this often
-ENGINE_NAMES = {"llama": "llama.cpp", "avalon": "Avalon", "strata": "Strata", "maya": "Maya"}
+ENGINE_NAMES = {"llama": "llama.cpp", "avalon": "Avalon", "keyhole": "Keyhole", "strata": "Strata", "maya": "Maya"}
 QUEUE_POLL_S = 0.5
 
 V1_ROUTES = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses", "/v1/messages")
@@ -87,6 +87,7 @@ _RESP_DROP = {"content-length", "transfer-encoding", "connection", "keep-alive",
 ENGINE_HINTS = {
     "llama": "load a model on the Models tab (or POST /api/server/start)",
     "avalon": "start it on the Avalon tab (or POST /api/avalon/start)",
+    "keyhole": "start it on the Keyhole tab (or POST /api/keyhole/start)",
     "strata": "launch it on the Strata tab (or POST /api/strata/launch)",
     "maya": "start a config on the Maya tab (or POST /api/maya/start)",
 }
@@ -134,7 +135,7 @@ def make_local_provider(P):
     """Provider for the engines the panel manages, read off the panel module `P`.
 
     Mirrors _chat_target()/_bench_engine_target(): llama.cpp child, Avalon (own manager or
-    the systemd one adopted on AVALON_PORT), Strata, Maya. Stopped engines are listed with
+    the systemd one adopted on AVALON_PORT), Keyhole, Strata, Maya. Stopped engines are listed with
     state "down" so a 503 can say what is down and how to start it."""
     def provider():
         out = []
@@ -183,6 +184,14 @@ def make_local_provider(P):
                     "ready" if m.get("ready") else "loading", [alias, m.get("alias")], 30)
             else:
                 add("avalon", None, "", "down", [], 30)
+        except Exception:
+            pass
+        try:
+            k = P.KMGR.status() or {}
+            if k.get("running"):
+                add("keyhole", k["port"], "", "ready" if k.get("state") == "ready" else "loading", [k.get("model")], 25)
+            else:
+                add("keyhole", None, "", "down", [], 25)
         except Exception:
             pass
         try:

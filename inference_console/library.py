@@ -12,8 +12,8 @@ from .config import APP_DIR, CFG
 
 # Defined in modules that load after this one. panel.py binds them (_late_bind) as soon
 # as they exist, so call sites resolve them at call time exactly as in the single file.
-_LATE = ("MAYA", "MGR", "SMGR", "vitals")
-MAYA = MGR = SMGR = vitals = None
+_LATE = ("KMGR", "MAYA", "MGR", "SMGR", "vitals")
+KMGR = MAYA = MGR = SMGR = vitals = None
 
 # ---------------------------------------------------------------- llama-server capabilities
 _caps_cache: dict = {}
@@ -457,14 +457,14 @@ _own_pids_cache: dict = {"ts": 0.0, "pids": None}
 _own_vram_cache: dict = {"ts": 0.0, "key": None, "mb": None}
 
 def _own_engine_pids(ttl: float = 3.0) -> set:
-    """Pids of engines this panel manages (llama.cpp incl. adopted, Avalon, Maya) plus their
+    """Pids of engines this panel manages (llama.cpp incl. adopted, Avalon, Keyhole, Maya) plus their
     direct children; their VRAM is reclaimable because a relaunch replaces them. Cached for a
     few seconds: status() probes /health, and the Models tab estimates once per model."""
     now = time.time()
     if _own_pids_cache["pids"] is not None and now - _own_pids_cache["ts"] < ttl:
         return set(_own_pids_cache["pids"])
     pids: set = set()
-    for getter in (lambda: MGR.status(), lambda: SMGR.status(),
+    for getter in (lambda: MGR.status(), lambda: SMGR.status(), lambda: KMGR.status(),
                    lambda: globals()["MAYA"].status() if "MAYA" in globals() else {}):
         try:
             st = getter() or {}
@@ -635,7 +635,7 @@ def estimate_vram(model_meta: dict, ctx: int = 8192, ngl: int = 99,
             # Nothing attributable: our own managed server's VRAM is reclaimable on reload,
             # and anything else is assumed to be at most 1 GB.
             if srv_running is None:
-                srv_running = MGR.status().get("running") or SMGR.status().get("running")
+                srv_running = any(x.status().get("running") for x in (MGR, SMGR, KMGR))
             used_other = 0 if srv_running else min(g.get("used_mb", 0), 1024)
             budget_mb = max(0, g["total_mb"] - used_other)
     else:

@@ -139,7 +139,7 @@ async def api_chat(req: Request):
     target = (req.query_params.get("target") or "") if req is not None else ""   # F4: remote:<id>
     tgt = await run_in_threadpool(_chat_target, target) if target else await run_in_threadpool(_chat_target)
     if not tgt:
-        raise HTTPException(409, "no model ready — load one in the Models, Strata, Avalon, or Maya tab")
+        raise HTTPException(409, "no model ready — load one in the Models page")
     tgt = await run_in_threadpool(with_strata_key, tgt)
     MGR.touch()
     port, key = tgt

@@ -573,6 +573,7 @@ class HostContext:
     thermal_eval_fn: Callable[[], dict[str, Any]] | None = None
     strata_doctor_fn: Callable[[], dict[str, Any]] | None = None
     maya_mgr: Any = None
+    keyhole_mgr: Any = None      # places the model itself: the agent sees and stops it, there is nothing to tune
     benchmarks_fn: Callable[[], list[dict[str, Any]]] | None = None
     setup_plan_fn: Callable[[str], dict[str, Any]] | None = None     # quickstart.plan
     engine_update_fn: Callable[[], bool] | None = None
@@ -745,7 +746,7 @@ AGENT_ACTION_TEMPLATES: list[dict[str, Any]] = [
         "description": "Stops one engine and frees its graphics memory.",
         "instant": False,
         "fields": [
-            {"name": "engine", "label": "Engine to stop", "type": "select", "default": "llama", "options": ["llama", "avalon", "strata", "maya"]},
+            {"name": "engine", "label": "Engine to stop", "type": "select", "default": "llama", "options": ["llama", "avalon", "keyhole", "strata", "maya"]},
         ],
         "prompt_template": "Stop {engine} engine",
     },
@@ -2409,6 +2410,8 @@ class OptimizerAgent:
                 return bool((self.host.strata_status(refresh=False) or {}).get("running"))
             if engine == "maya" and self.host.maya_mgr:
                 return bool((self.host.maya_mgr.status() or {}).get("running"))
+            if engine == "keyhole" and self.host.keyhole_mgr:
+                return bool((self.host.keyhole_mgr.status() or {}).get("running"))
         except Exception:
             return False
         return False
@@ -2429,7 +2432,7 @@ class OptimizerAgent:
             self._tune_log(f"Pre-trial stop of {engine} failed: {e}")
 
     def _other_engines_running(self, engine: str) -> list[str]:
-        return [e for e in ENGINES if e != engine and self._engine_running(e)]
+        return [e for e in (*ENGINES, "keyhole") if e != engine and self._engine_running(e)]
 
     def _run_tune_worker(
         self,
@@ -2809,6 +2812,8 @@ class OptimizerAgent:
             return "\n".join(list(getattr(self.host.mgr, "logbuf", []))[-lines:])
         if engine == "avalon":
             return "\n".join(list(getattr(self.host.smgr, "logbuf", []))[-lines:])
+        if engine == "keyhole":
+            return "\n".join(list(getattr(self.host.keyhole_mgr, "logbuf", []))[-lines:])
         if engine == "maya" and self.host.maya_mgr:
             try:
                 t = self.host.maya_mgr.tail_log(max_lines=lines)
@@ -3453,6 +3458,12 @@ class OptimizerAgent:
                 out.append({"engine": "maya", "running": bool(my.get("running")), "model": my.get("config_id") or "", "port": my.get("port")})
             except Exception:
                 out.append({"engine": "maya", "running": False, "model": ""})
+        if self.host.keyhole_mgr:
+            try:
+                k = self.host.keyhole_mgr.status() or {}
+                out.append({"engine": "keyhole", "running": bool(k.get("running")), "model": k.get("model") or "", "port": k.get("port")})
+            except Exception:
+                out.append({"engine": "keyhole", "running": False, "model": ""})
         return out
 
     def environment(self) -> dict[str, Any]:
@@ -3526,6 +3537,11 @@ class OptimizerAgent:
             env["active"] = {"engine": "avalon", "model": av.get("model_path") or "", "name": av.get("model") or "Avalon",
                              "ready": av.get("state", "ready") == "ready", "settings": plain.explain_config(cfg, engine="avalon"),
                              "tok_s": next((b.get("tok_s") for b in benches if b.get("source") == "avalon"), None)}
+        elif env["running"] and env["running"][0]["engine"] == "keyhole":
+            k = h.keyhole_mgr.status() or {}
+            env["active"] = {"engine": "keyhole", "model": k.get("model_path") or "", "name": k.get("model") or "Keyhole", "ready": k.get("state") == "ready",
+                             "settings": plain.explain_config({"ctx": k.get("ctx"), "draft": k.get("draft")}, engine="keyhole"),
+                             "tok_s": next((b.get("tok_s") for b in benches if b.get("source") == "keyhole"), None)}
         elif env["running"]:
             e = env["running"][0]
             env["active"] = {"engine": e["engine"], "model": e.get("model") or "", "name": e.get("model") or e["engine"], "ready": True,
@@ -3886,6 +3902,8 @@ class OptimizerAgent:
                     self.host.strata_stop()
                 elif eng == "maya" and self.host.maya_mgr:
                     self.host.maya_mgr.stop()
+                elif eng == "keyhole" and self.host.keyhole_mgr:
+                    self.host.keyhole_mgr.stop()
                 else:
                     raise ValueError(f"Unknown or unavailable engine: {eng}")
                 reply = f"Stopped **{eng}** engine."
@@ -5109,6 +5127,8 @@ class OptimizerAgent:
         ]
         if self.host.maya_mgr:
             engines.append(("maya", lambda: self.host.maya_mgr.status(), lambda: self.host.maya_mgr.stop()))
+        if self.host.keyhole_mgr:
+            engines.append(("keyhole", lambda: self.host.keyhole_mgr.status(), lambda: self.host.keyhole_mgr.stop()))
         for name, status_fn, stop_fn in engines:
             try:
                 st = status_fn() or {}

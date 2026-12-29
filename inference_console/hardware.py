@@ -9,6 +9,7 @@ import vram_budget
 from .config import BIN, CFG, HOME
 from .engines.llama import MGR
 from .engines.avalon import AVALON_PORT, SMGR
+from .engines.keyhole import KMGR
 from .engines.maya import MAYA
 
 # Defined in modules that load after this one. panel.py binds them (_late_bind) as soon
@@ -18,7 +19,7 @@ strata_status = None
 
 def _gpu_busy(except_engine: str = "") -> str | None:
     """Name of another engine currently holding the eGPU, else None. Every GPU start path
-    (llama.cpp, Avalon, Maya, Strata) asks this same question so they refuse each other
+    (llama.cpp, Avalon, Keyhole, Maya, Strata) asks this same question so they refuse each other
     consistently. A llama.cpp server on a CPU or iGPU preset doesn't count."""
     if except_engine != "llama":
         m = MGR.status()
@@ -27,6 +28,8 @@ def _gpu_busy(except_engine: str = "") -> str | None:
             return "the llama.cpp server"
     if except_engine != "avalon" and SMGR.status().get("running"):
         return "Avalon"
+    if except_engine != "keyhole" and KMGR.status().get("running"):
+        return "Keyhole"
     if except_engine != "maya" and MAYA.status(refresh=True).get("running"):
         return "Maya"
     if except_engine != "strata" and strata_status().get("running"):

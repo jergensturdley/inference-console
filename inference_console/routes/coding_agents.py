@@ -13,6 +13,7 @@ from ..routing import RouteTable
 from ..config import _atomic_write, _read_json, _write_json, APP_DIR, HOME
 from ..engines.llama import MGR
 from ..engines.avalon import AVALON_PORT, SMGR
+from ..engines.keyhole import KMGR
 from ..engines.maya import MAYA
 from ..engines.strata import strata_status
 from ..engines.targets import _current_llm
@@ -525,6 +526,7 @@ def api_agents(source: str | None = None):
     sources = {
         "panel": bool(m.get("running") and m["port"] != AVALON_PORT),
         "avalon": bool(a.get("running") or (m.get("running") and m["port"] == AVALON_PORT)),
+        "keyhole": bool(KMGR.status().get("running")),
         "strata": bool(s.get("running") and s.get("port")),
         "maya": bool(my.get("running") and my.get("port")),
     }
@@ -546,7 +548,7 @@ def api_agents(source: str | None = None):
 
 class AgentSyncBody(BaseModel):
     agents: list[str]
-    source: str | None = None  # auto | panel | avalon | strata | maya
+    source: str | None = None  # auto | panel | avalon | keyhole | strata | maya
     proxy: bool = False        # point agents at the stable proxy port instead of the engine
 
 @router.post("/api/agents/sync")

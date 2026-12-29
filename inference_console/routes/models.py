@@ -14,6 +14,7 @@ from ..library import (_model_cache, _own_engine_pids, BENCHMARKS_PATH, bin_caps
                        human_size, LAUNCH_PROFILES_PATH, MODEL_META_PATH, scan_models, SPLIT_RE)
 from ..engines.llama import MGR
 from ..engines.avalon import SMGR
+from ..engines.keyhole import KMGR
 from ..engines.match import engine_matches
 from ..hardware import vitals
 
@@ -83,7 +84,7 @@ def api_models():
     # One hardware snapshot for the whole list: estimate_vram() would otherwise fork
     # nvidia-smi and probe both servers once per model.
     host_vit = vitals()
-    srv_running = bool(MGR.status().get("running") or SMGR.status().get("running"))
+    srv_running = any(x.status().get("running") for x in (MGR, SMGR, KMGR))
     _g = host_vit.get("gpu") or {}
     own_pids = (_own_engine_pids() if srv_running else set()) \
         if (isinstance(_g.get("procs"), list) or _g.get("source") == "amdgpu-sysfs") else None
@@ -131,7 +132,7 @@ def api_models():
 
 @router.get("/api/models/engines")
 def api_model_engines(refresh: bool = False):
-    """Which of Strata, Avalon and Maya can run each library model, plus the models they already
+    """Which of Strata, Avalon, Keyhole and Maya can run each library model, plus the models they already
     have outside the library. Separate from /api/models: it asks the Strata CLI."""
     return engine_matches(scan_models()["models"], CFG.get("server_binary", BIN), refresh)
 

@@ -1142,7 +1142,7 @@ def test_api_agents_source_pinning():
     try:
         auto = panel.api_agents()
         assert auto["running"] is not None and auto["running"][0] == "local-m"
-        assert auto["sources"] == {"panel": True, "avalon": False, "strata": False, "maya": False}
+        assert auto["sources"] == {"panel": True, "avalon": False, "keyhole": False, "strata": False, "maya": False}
         pinned = panel.api_agents(source="strata")
         assert pinned["running"] is None
     finally:

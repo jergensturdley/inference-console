@@ -80,7 +80,7 @@ prompt cache RAM, context checkpoints, unified KV, slot save path, idle sleep,
 fit margin and fit ctx, `--swa-full`, `--no-kv-offload`, `--no-webui`. The
 dialog, and the running server, export the config as a bash script, systemd
 unit, `docker run` line or `--models-preset` INI section. Knobs and `--rpc`
-are kept on relaunch, and every launch path (llama.cpp, Avalon, Maya, Strata)
+are kept on relaunch, and every launch path (llama.cpp, Avalon, Keyhole, Maya, Strata)
 is refused during a thermal lockout.
 
 Every flag is gated on what the binary advertises in `--help`, so older

@@ -124,6 +124,7 @@
     <button data-t="server"><span class="nl">llama.cpp</span><span class="ndot" id="nd-server" title="llama.cpp status"></span></button>
     <button data-t="strata"><span class="nl">Strata</span><span class="ndot" id="nd-strata" title="Strata status"></span></button>
     <button data-t="avalon"><span class="nl">Avalon</span><span class="ndot" id="nd-avalon" title="Avalon status"></span></button>
+    <button data-t="keyhole"><span class="nl">Keyhole</span><span class="ndot" id="nd-keyhole" title="Keyhole status"></span></button>
     <button data-t="maya"><span class="nl">Maya</span><span class="ndot" id="nd-maya" title="Maya status"></span></button>
     <button data-t="remote"><span class="nl">Remote</span><span class="ndot" id="nd-remote" title="Remote hosts status"></span></button>
   </div>
@@ -154,6 +155,7 @@
       <dt>llama.cpp</dt><dd>Runs almost any model on almost any computer. Quick setup installs it. Start here.</dd>
       <dt>Strata</dt><dd>A separate engine with its own one-command model setup.</dd>
       <dt>Avalon</dt><dd>A version of llama.cpp made for very large models that do not fit on the graphics card. Fastest with Qwen3.8 Flash-Next; it runs most other models too. You build it from source yourself.</dd>
+      <dt>Keyhole</dt><dd>Only for Qwen4 35B, which it writes two to three times as fast as the others on a 16 GB or larger AMD card. Reads long texts more slowly than Avalon, answers one request at a time, and sees no pictures. Linux only; one click in Settings installs it.</dd>
       <dt>Maya</dt><dd>For GLM, Hy4 and similar very large models on AMD cards with ROCm. Needs a local Maya folder.</dd>
       <dt>Remote</dt><dd>llama.cpp running on another computer that you want to use from here.</dd>
     </dl></details>
@@ -196,6 +198,7 @@
         <option value="llama">llama.cpp</option>
         <option value="strata">Strata</option>
         <option value="avalon">Avalon</option>
+        <option value="keyhole">Keyhole</option>
         <option value="maya">Maya</option>
       </select>
     </div>
@@ -599,6 +602,35 @@
   </div>
 </section>
 
+<!-- ==================== KEYHOLE ==================== -->
+<section id="t-keyhole" class="hide">
+  <div class="card">
+    <div class="hd"><h2>Keyhole</h2><span class="tag" id="kh-chip">checking…</span></div>
+    <div id="kh-detail" class="kvs" style="margin-bottom:10px"></div>
+    <div class="form-grid">
+      <div class="field"><label for="kh-model">Model</label><select id="kh-model"><option value="">loading…</option></select></div>
+      <div class="field"><label for="kh-ctx">Conversation length</label><select id="kh-ctx"></select></div>
+    </div>
+    <p class="hint" id="kh-note" style="margin:8px 0 0"></p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
+      <button class="btn primary" id="kh-start">Start</button>
+      <button class="btn danger" id="kh-stop">Stop</button>
+      <button class="btn" id="kh-agents">Connect coding tools…</button>
+      <span class="hint">OpenAI &amp; Anthropic API · this computer only; share it through the <a href="#" id="kh-proxy">Proxy</a></span>
+    </div>
+  </div>
+  <div class="card">
+    <div class="hd"><h2>Keyhole log</h2><span class="tag mut" id="kh-logn"></span></div>
+    <div class="logbar">
+      <div class="search" style="flex:1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="kh-logfilter" type="search" placeholder="Filter Keyhole log…" aria-label="Filter Keyhole log"></div>
+      <label class="switch"><input type="checkbox" id="kh-logauto" checked><span class="track"></span><span class="hint">Follow</span></label>
+      <button class="btn sm" id="kh-logcopy">Copy</button>
+    </div>
+    <pre class="log" id="kh-log" style="max-height:280px"></pre>
+  </div>
+</section>
+
 <!-- ==================== MAYA ==================== -->
 <section id="t-maya" class="hide">
   <div class="card">
@@ -956,6 +988,13 @@
           <div class="kvs" id="setup-avalon-detail" style="margin-top:4px"></div>
         </div>
         <div><button class="btn sm" id="setup-avalon-btn">Build from source</button></div>
+      </div>
+      <div class="setup-card">
+        <div class="field">
+          <label>Keyhole <span id="setup-keyhole-chip" class="tag mut">checking…</span></label>
+          <div class="kvs" id="setup-keyhole-detail" style="margin-top:4px"></div>
+        </div>
+        <div><button class="btn sm" id="setup-keyhole-btn">Install</button></div>
       </div>
     </div>
     <pre class="log hide" id="setuplog" style="max-height:220px;margin-top:12px"></pre>

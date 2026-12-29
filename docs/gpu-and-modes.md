@@ -7,7 +7,7 @@ in the top bar, so they work from any page.
 
 The memory pill in the top bar shows the main GPU's usage. Click it or press
 **V** to see who holds memory on every GPU: the panel's engines (llama.cpp,
-Avalon, Maya, Strata), ComfyUI, and every other process.
+Avalon, Keyhole, Maya, Strata), ComfyUI, and every other process.
 
 ![VRAM stack popover over the model library](img/vram.png)
 
