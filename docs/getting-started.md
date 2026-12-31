@@ -37,7 +37,9 @@ engines stops the other; Strata and Maya have to be stopped by hand.
 
 Where [Keyhole](engines.md#the-engines) is installed (one click in **Settings > Engine setup**), it is
 the recommendation for Qwen4 35B models on a computer with 16 GB of graphics memory and 32 GB of normal
-memory, except for long documents and images. It sets itself up, so the fine-tuning step is skipped.
+memory, except for long documents and images, and for Muse Glimmer 1.5 models that fit on the graphics card,
+except for images. It sets itself up, so the fine-tuning step is skipped. The first start of Muse Glimmer
+downloads its 1.9 GB draft model if it is missing.
 
 Models already on disk are preferred over downloads unless a download would be
 clearly better. The suggestions come from a short list in `quickstart.py`: ungated

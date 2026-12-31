@@ -155,7 +155,7 @@
       <dt>llama.cpp</dt><dd>Runs almost any model on almost any computer. Quick setup installs it. Start here.</dd>
       <dt>Strata</dt><dd>A separate engine with its own one-command model setup.</dd>
       <dt>Avalon</dt><dd>A version of llama.cpp made for very large models that do not fit on the graphics card. Fastest with Qwen3.8 Flash-Next; it runs most other models too. You build it from source yourself.</dd>
-      <dt>Keyhole</dt><dd>Only for Qwen4 35B, which it writes two to three times as fast as the others on a 16 GB or larger AMD card. Reads long texts more slowly than Avalon, answers one request at a time, and sees no pictures. Linux only; one click in Settings installs it.</dd>
+      <dt>Keyhole</dt><dd>Only for Qwen4 35B and Muse Glimmer 1.5, which it writes up to three times as fast as the others on a 16 GB or larger AMD card. Reads long texts with Qwen4 a little more slowly than Avalon, answers one request at a time, and sees no pictures. Linux only; one click in Settings installs it.</dd>
       <dt>Maya</dt><dd>For GLM, Hy4 and similar very large models on AMD cards with ROCm. Needs a local Maya folder.</dd>
       <dt>Remote</dt><dd>llama.cpp running on another computer that you want to use from here.</dd>
     </dl></details>
@@ -418,7 +418,7 @@
       <button class="btn primary hide" id="st-start" title="Launch the last-used preset with the settings it saved">Start</button>
       <button class="btn" id="st-toggleform">Launch options…</button>
       <button class="btn danger" id="stratastopbtn" disabled>Stop</button>
-      <details class="rowmenu menu"><summary class="btn">Tune &amp; fix</summary><div class="rowmenu-pop"><div class="mi"><button class="btn" data-agent-quick="strata:tune">Auto-tune for me</button><span class="hint">Tests settings and keeps the best</span></div><div class="mi"><button class="btn" data-agent-quick="strata:diagnose">What went wrong?</button><span class="hint">Explains the last failure and suggests a fix</span></div><div class="mi"><button class="btn" id="stratadoctor">Run doctor</button><span class="hint">Strata's own health check</span></div><div class="mi"><button class="btn" id="strataupdate">Check update</button><span class="hint">Is there a newer Strata?</span></div></div></details>
+      <details class="rowmenu menu"><summary class="btn">Tune &amp; fix</summary><div class="rowmenu-pop"><div class="mi"><button class="btn" data-agent-quick="strata:tune">Auto-tune for me</button><span class="hint">Tests settings and keeps the best</span></div><div class="mi"><button class="btn" data-agent-quick="strata:diagnose">What went wrong?</button><span class="hint">Explains the last failure and suggests a fix</span></div><div class="mi"><button class="btn" id="stratadoctor">Run doctor</button><span class="hint">Strata's own health check</span></div><div class="mi"><button class="btn" id="strataupdate">Check for updates</button><span class="hint">Is there a newer Strata?</span></div></div></details>
       <button class="btn" id="strataagentsbtn">Connect coding tools…</button>
       <label class="host-toggle" id="stratahostwrap" title="Bind llama.cpp, Avalon and Strata to 0.0.0.0 (LAN/tailnet). Strata launches default to --access lan.">
         <input type="checkbox" switch id="stratahost">
@@ -611,6 +611,7 @@
       <div class="field"><label for="kh-model">Model</label><select id="kh-model"><option value="">loading…</option></select></div>
       <div class="field"><label for="kh-ctx">Conversation length</label><select id="kh-ctx"></select></div>
     </div>
+    <label class="switch" style="margin-top:10px"><input type="checkbox" id="kh-fast"><span class="track"></span><span class="hint">Read long texts faster. It rounds a little while reading. Turn it off if replies to long texts look wrong. Needs Keyhole 0.1.34 or newer</span></label>
     <p class="hint" id="kh-note" style="margin:8px 0 0"></p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center">
       <button class="btn primary" id="kh-start">Start</button>
@@ -957,7 +958,7 @@
 <!-- ==================== SETTINGS ==================== -->
 <section id="t-settings" class="hide">
   <div class="card" style="margin-bottom:16px">
-    <div class="hd"><h2>Engine setup</h2><div class="meta"><button class="btn xs danger hide" id="setup-cancel">Cancel</button><span class="tag mut" id="setupjobchip">idle</span></div></div>
+    <div class="hd"><h2>Engine setup</h2><div class="meta"><button class="btn xs" id="setup-updates">Check for updates</button><button class="btn xs danger hide" id="setup-cancel">Cancel</button><span class="tag mut" id="setupjobchip">idle</span></div></div>
     <p class="hint" style="margin:0 0 12px">Most people only need llama.cpp. Installs come from the official projects, ask first and show their progress below.</p>
     <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
       <div class="setup-card">
@@ -995,6 +996,13 @@
           <div class="kvs" id="setup-keyhole-detail" style="margin-top:4px"></div>
         </div>
         <div><button class="btn sm" id="setup-keyhole-btn">Install</button></div>
+      </div>
+      <div class="setup-card">
+        <div class="field">
+          <label>Maya <span id="setup-maya-chip" class="tag mut">checking…</span></label>
+          <div class="kvs" id="setup-maya-detail" style="margin-top:4px"></div>
+        </div>
+        <div><button class="btn sm" id="setup-maya-btn" disabled>Up to date</button></div>
       </div>
     </div>
     <pre class="log hide" id="setuplog" style="max-height:220px;margin-top:12px"></pre>

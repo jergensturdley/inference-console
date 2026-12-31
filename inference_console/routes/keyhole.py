@@ -3,7 +3,7 @@ from pydantic import BaseModel
 
 from ..routing import RouteTable
 from ..config import CFG
-from ..engines.keyhole import KEYHOLE_CTX, KEYHOLE_CTXS, keyhole_models, KMGR
+from ..engines.keyhole import KEYHOLE_0134, KEYHOLE_CTX, KEYHOLE_CTXS, keyhole_bin, keyhole_models, keyhole_version, KMGR
 
 router = RouteTable()
 
@@ -15,17 +15,20 @@ def api_keyhole_status():
 
 @router.get("/api/keyhole/models")
 def api_keyhole_models():
-    return {"models": keyhole_models(), "ctx": int(CFG.get("keyhole_ctx") or KEYHOLE_CTX), "ctx_choices": list(KEYHOLE_CTXS)}
+    binary = keyhole_bin()
+    return {"models": keyhole_models(), "ctx": int(CFG.get("keyhole_ctx") or KEYHOLE_CTX), "ctx_choices": list(KEYHOLE_CTXS),
+            "fast": bool(CFG.get("keyhole_fast", True)), "can_fast": bool(binary) and keyhole_version(binary) >= KEYHOLE_0134}
 
 
 class KeyholeStartBody(BaseModel):
     model: str
     ctx: int | None = None
+    fast: bool | None = None    # read long prompts faster; None keeps the last choice
 
 
 @router.post("/api/keyhole/start")
 def api_keyhole_start(b: KeyholeStartBody):
-    return KMGR.start(b.model, b.ctx)
+    return KMGR.start(b.model, b.ctx, b.fast)
 
 
 @router.post("/api/keyhole/stop")

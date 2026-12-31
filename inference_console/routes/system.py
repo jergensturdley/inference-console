@@ -15,6 +15,7 @@ from ..procs import _lan_ip, _normalize_model_host, _redact_cmd, _signal_group, 
 from ..library import _model_cache, bin_caps
 from ..engines.avalon import AVALON_BIN
 from ..engines.keyhole import keyhole_bin, KEYHOLE_HOME
+from ..engines.maya import MAYA
 from ..hardware import probe_engine_gpu, vitals
 from ..engines.strata import strata_bin, STRATA_INSTALL_CMD
 from ..auth import _save_sessions
@@ -382,7 +383,8 @@ def _setup_stream(argv: list[str], cwd: str, env: dict | None = None):
     if SETUP_JOB.pop("cancelled", False):
         raise HTTPException(409, "cancelled")
     if rc != 0:
-        raise HTTPException(502, f"{Path(argv[1]).name} exited {rc}")
+        what = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else argv[0]
+        raise HTTPException(502, f"{Path(what).name} exited {rc}")
 
 def _install_strata():
     _setup_log("Strata: running the official installer")
@@ -402,47 +404,49 @@ def _install_strata():
     _setup_log(f"Strata: installed at {b}")
 
 def _build_avalon():
-    src = HOME / "avalon"
+    src = (HOME / "avalon").resolve()       # cmake remembers the real path
     if not src.is_dir():
         raise HTTPException(400, f"no Avalon source at {src} — clone it there first")
     _setup_log("Avalon: configuring cmake build")
     steps = [["cmake", "-B", "build"], ["cmake", "--build", "build", "--config", "Release",
                                         "--target", "llama-server", "-j", str(os.cpu_count() or 4)]]
     for cmd in steps:
-        p = subprocess.run(cmd, cwd=str(src), capture_output=True, text=True, timeout=3600)
-        for ln in ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines()[-40:]:
-            if ln.strip():
-                _setup_log(ln)
-        if p.returncode != 0:
-            raise HTTPException(502, f"{cmd[1] if len(cmd)>1 else cmd[0]} exited {p.returncode}")
+        _setup_stream(cmd, cwd=str(src))
     if Path(AVALON_BIN).exists():
         _setup_log(f"Avalon: built {AVALON_BIN}")
     else:
         raise HTTPException(502, "build finished but build/bin/llama-server is missing")
 
 # The release and draft model this panel was tested with. Keyhole releases almost daily: to move on, test
-# the new one, check its .sig (Keyhole's SECURITY.md) and change the version and hash together. A newer
-# Keyhole-<version> folder put in ~/keyhole by hand is used as soon as it is there.
-KEYHOLE_VERSION = "0.1.30"
+# the new one, check its .sig (Keyhole's SECURITY.md) and change the version and hash together. The Update
+# button (routes/updates.py) gets a newer one next to it, and the newest in ~/keyhole is what starts.
+KEYHOLE_VERSION = "0.1.34"
 KEYHOLE_FILES = (
     (f"https://github.com/iTroy0/Keyhole/releases/download/v{KEYHOLE_VERSION}/Keyhole-{KEYHOLE_VERSION}-linux-x64.tar.gz",
-     "ab9b77f32b482098d50675fe344364ee1b7adbc2e68cf66610bffe1c7f733a13"),
+     "173910e0c349f3dcf040ffc5b33710227850555f9adb45ea8ae9869c9e7abedc"),
     ("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
      "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
 )
 
+# Muse Glimmer's draft model: with it Keyhole wrote code four times as fast here, and chat one and a half times.
+GLIMMER_DRAFT = ("https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/resolve/910b6e20c9764098ef08b708df2e2be98a3c8394/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+                 "0293c28e24edb27727b0609e0bcf26a19dc1b9b3d19bdf5f34274e08a0be1745")
+
 def _keyhole_supported() -> bool:
     return sys.platform == "linux" and platform.machine().lower() in ("x86_64", "amd64")
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1 << 20):
+            h.update(block)
+    return h.hexdigest()
 
 def _fetch_checked(url: str, sha: str, path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
     _setup_download(url, part, "Keyhole")
-    h = hashlib.sha256()
-    with open(part, "rb") as f:
-        while block := f.read(1 << 20):
-            h.update(block)
-    if h.hexdigest() != sha:
+    if _sha256(part) != sha:
         part.unlink()
         raise HTTPException(502, f"{path.name} is not the file this panel was tested with, so it was deleted")
     part.replace(path)
@@ -470,6 +474,15 @@ def _install_keyhole():
         big.unlink()
     _setup_log(f"Keyhole: installed at {binary}")
 
+def _install_glimmer_draft():
+    if not keyhole_bin():
+        raise HTTPException(400, "Install Keyhole first")
+    url, sha = GLIMMER_DRAFT
+    path = KEYHOLE_HOME / "drafts" / url.rsplit("/", 1)[1]
+    if not path.exists():
+        _fetch_checked(url, sha, path)
+    _setup_log(f"Keyhole: the draft model for Muse Glimmer is at {path}")
+
 def _setup_job_wrap(fn):
     try:
         fn()
@@ -493,7 +506,7 @@ def _setup_start(name: str, fn):
     return {"started": name}
 
 class SetupInstallBody(BaseModel):
-    engine: str                 # llama | strata | avalon | keyhole
+    engine: str                 # llama | strata | avalon | keyhole | keyhole-glimmer (its draft model)
     variant: str = "auto"       # llama only: auto | cpu | vulkan | cuda
     confirm: bool = False
 
@@ -540,6 +553,7 @@ def api_setup_status():
                    "source": str(HOME / "avalon"), "source_exists": (HOME / "avalon").is_dir()},
         "keyhole": {"installed": bool(keyhole_bin()), "binary": keyhole_bin() or "", "supported": _keyhole_supported(),
                     "draft": any((KEYHOLE_HOME / "drafts").glob("mtp-*Q4_0.gguf"))},
+        "maya": {"installed": MAYA._maya_dir().is_dir(), "dir": str(MAYA._maya_dir())},
         "job": {"name": SETUP_JOB["name"], "state": SETUP_JOB["state"],
                 "log": list(SETUP_JOB["log"])[-60:], "started": SETUP_JOB["started"],
                 "cancellable": SETUP_JOB.get("proc") is not None},
@@ -566,4 +580,6 @@ def api_setup_install(b: SetupInstallBody):
         return _setup_start("Avalon build", _build_avalon)
     if b.engine == "keyhole":
         return _setup_start("Keyhole", _install_keyhole)
+    if b.engine == "keyhole-glimmer":
+        return _setup_start("Muse Glimmer draft model", _install_glimmer_draft)
     raise HTTPException(400, f"unknown engine: {b.engine}")

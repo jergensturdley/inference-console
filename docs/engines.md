@@ -77,23 +77,40 @@ it and retries. Matching reads file headers, names and configs
   launch snapshots, LAN/API-key access, GPU-conflict guard against the other
   engines. While a model loads, the page shows how much of its file has been read
   and for how long. A server that has stopped answering is shown as such.
-- **Keyhole** ([iTroy0/Keyhole](https://github.com/iTroy0/Keyhole)): runs Qwen4 35B and its
-  fine-tunes through Vulkan, and decides by itself what goes on the card, so there is
-  nothing to tune: pick a model and a conversation length. **Settings > Engine setup**
+- **Keyhole** ([iTroy0/Keyhole](https://github.com/iTroy0/Keyhole)): runs Qwen4 35B, its
+  fine-tunes and Muse Glimmer 1.5 through Vulkan, and decides by itself what goes on the
+  card, so there is nothing to tune: pick a model and a conversation length. The panel asks
+  Keyhole about each such file in your model folders and offers the ones it can run; the
+  Models page says why it refuses one. **Settings > Engine setup**
   installs it into `~/keyhole` (Linux, x86-64): the release and the draft model this panel
-  was tested with, checked by SHA-256. A newer `Keyhole-<version>` folder unpacked there by
-  hand is used instead. It listens on 127.0.0.1:8087 only; other computers reach it through
+  was tested with, checked by SHA-256. The newest version in that folder is the one that
+  starts ([updating](#updating-engines)). It listens on 127.0.0.1:8087 only; other computers reach it through
   the [proxy](proxy.md). It answers one request at a time, and the panel starts it text only.
-  Measured on an RX 7900 XT (20 GB) with the same 31 GB Qwen4 35B file and 131,072 tokens of
-  context:
 
-  | | Writes | Reads a long prompt |
-  |---|---:|---:|
-  | Keyhole, with the draft model | 268 to 355 tok/s | about 1,970 tok/s |
-  | Keyhole, without it | 170 tok/s | not measured |
-  | Avalon, without a draft | 117 tok/s | about 3,700 tok/s |
+  Muse Glimmer needs Keyhole 0.1.34 and, to write fast, its own draft model (1.9 GB). The
+  Keyhole page and quick setup offer to download it. An older file of the same name
+  (`dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`) does not fit: the panel sees that and leaves it out.
+  NemoChonk-Nano and Qwen3.8 Flash-Next, which Keyhole also runs, are not offered, because
+  they were never tried with this panel.
 
-  So quick setup recommends Keyhole for these models, except for long documents.
+  **Read long texts faster** (on by default, from Keyhole 0.1.34) rounds to 16 bits while a
+  prompt is read. Keyhole's makers found no loss of quality. If the engine ends in a way that
+  points to it, as with a graphics driver that cannot run it, the panel switches it off and
+  says so.
+
+  Measured on an RX 7900 XT (20 GB), 131,072 tokens of context in Keyhole, tokens a second:
+
+  | | Writes chat | Writes code | Reads a long prompt |
+  |---|---:|---:|---:|
+  | Qwen4 35B (31 GB file), Keyhole 0.1.34 | 255 | 347 to 362 | 2,801 to 2,895 |
+  | the same without faster reading | 264 | 334 | about 2,057 |
+  | the same in Avalon, without a draft | 117 | not measured | about 3,700 |
+  | Muse Glimmer 1.5 (IQ3_XXS), Keyhole 0.1.34 | 97 | 245 to 270 | 927 to 976 |
+  | the same without the draft model | 60 | 60 | not measured |
+  | the same in llama.cpp, with a draft | 63 | 96 | 780 to 808 |
+  | the same in Avalon, with a draft | 60 | 93 | 865 to 886 |
+
+  So quick setup recommends Keyhole for these models, except for long documents with Qwen4.
 - **Project Maya**: serves GLM and HY4 models from a local Maya checkout
   (default `~/project-maya`) using its HIP/ROCm build (`maya-rocm`). JSON
   model configs are discovered automatically (port, quant, context, MTP, dir
@@ -102,6 +119,24 @@ it and retries. Matching reads file headers, names and configs
   configs, log-parsed telemetry (prefill/generation tok/s, VRAM, routed
   experts), masked API key forwarding, and register-in-coding-agents support.
   Paths are configurable via `maya_dir` / `maya_rocm_path`.
+
+## Updating engines
+
+**Settings > Engine setup** shows the version of every installed engine and an **Update** button
+where a newer one is out. It looks when you open the page, at most every 15 minutes, and when you
+press **Check for updates**. Nothing is updated on its own. The version that works stays until the
+new one has proved itself:
+
+| Engine | What Update does |
+|---|---|
+| llama.cpp | downloads the newest official build next to the old one |
+| Strata | runs `strata update`: a signed download that must load a model before it takes over. Stop any running engine first |
+| Avalon | pulls the newest source into `~/avalon` and builds it. If that fails, the old source and build are put back. Stop Avalon first |
+| Keyhole | downloads the newest release next to the old one. It is used only if Keyhole's maker signed it and it accepts your models with the panel's settings. To go back, delete the newer folder in `~/keyhole` |
+| Maya | moves the checkout to the newest release. Its next start compiles what changed. Stop Maya first |
+
+Avalon and Maya are git checkouts. If you changed files in one of them, the panel names the files
+and leaves the checkout alone.
 
 ## Servers started outside the panel
 

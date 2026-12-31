@@ -14,7 +14,7 @@ inference_console/routing.py      RouteTable: route decorators replayed on the a
 inference_console/engines/        llama.py (ServerManager, MGR), avalon.py (SMGR), keyhole.py (KMGR), maya.py (MAYA),
                                   strata.py (Strata CLI), match.py (which engine runs which model), targets.py (which engine serves chat)
 inference_console/routes/         API routes per area: llama, avalon, keyhole, strata, maya, models, hf,
-                                  chats, bench, eval, agent, coding_agents, system (settings, setup)
+                                  chats, bench, eval, agent, coding_agents, system (settings, setup), updates
 web/index.html, web/login.html    page shells ({{asset:NAME}} links to web/static)
 web/static/                       app.css, app.js, login.css, login.js
 optimizer_agent.py                hybrid engine-config optimization agent
