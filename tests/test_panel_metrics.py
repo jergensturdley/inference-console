@@ -1094,7 +1094,10 @@ def test_agent_toml_invalid_leaves_file_untouched():
         panel._w_codex("model-a", "http://127.0.0.1:8830", 8192)
         after = p.read_text()
         assert "model_providers.inference-console" in after and 'model = "o3"' in after
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:   # Python 3.10
+            import tomli as tomllib
         tomllib.loads(after)
     finally:
         panel.HOME = real_home

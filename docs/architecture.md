@@ -89,3 +89,17 @@ python3 -m pytest tests/
 
 Host probes (nvidia-smi, /proc, llama-server health, Strata CLI) are stubbed,
 so the suite runs on any machine, GPU or not.
+
+## Releases
+
+`.github/workflows/release.yml` runs the tests on every pull request and every push to
+`master`. When they pass on `master`, it publishes a release with a zip and notes listing
+the commits. Nobody edits a version number: `scripts/next_version.sh` works it
+out from the commits since the last tag.
+
+| Commits since the last release | Next version |
+| --- | --- |
+| any `feat!:` / `fix!:` or a `BREAKING CHANGE:` line | 2.0.0 |
+| any `feat:` | 1.1.0 |
+| only `docs:`, `test:`, `ci:`, `chore:`, `style:`, `refactor:` | no release |
+| anything else | 1.0.1 |

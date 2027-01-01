@@ -15,14 +15,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-HOME_TMP = tempfile.mkdtemp(prefix="inference-console-agents-")
-os.environ["HOME"] = HOME_TMP          # must be set before panel is imported
+if "panel" not in sys.modules:
+    os.environ["HOME"] = tempfile.mkdtemp(prefix="inference-console-agents-")   # must be set before panel is imported
 sys.path.insert(0, str(REPO))
-sys.modules.pop("panel", None)         # evict any earlier test's cached panel so panel.HOME binds here
 
 import panel  # noqa: E402
 
-HOME = Path(HOME_TMP)
+HOME = panel.HOME
 ALIAS = "qwen3.8-flash-next"
 BASE = "http://127.0.0.1:8086"
 

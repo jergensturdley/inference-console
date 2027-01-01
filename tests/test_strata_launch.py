@@ -105,6 +105,7 @@ def listen():
 
     def go(port, host="127.0.0.1"):
         s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # Linux holds on to a port an earlier test served
         s.bind((host, port))
         s.listen()
         socks.append(s)

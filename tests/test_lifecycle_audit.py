@@ -27,6 +27,7 @@ os.environ["HOME"] = HOME_TMP  # must be set before importing panel
 sys.path.insert(0, str(REPO))
 
 from fastapi import HTTPException  # noqa: E402
+import launch_knobs  # noqa: E402
 import panel  # noqa: E402
 
 
@@ -66,6 +67,7 @@ def mgr_env(tmp_path, monkeypatch):
     monkeypatch.setattr(panel, "LAUNCH_PROFILES_PATH", tmp_path / "profiles.json")
     monkeypatch.setattr(panel, "scan_models", lambda: {"models": []})
     monkeypatch.setattr(panel, "bin_caps", lambda b: {})
+    monkeypatch.setattr(launch_knobs, "_help_text", lambda b: "")   # the scripts never answer --help
     monkeypatch.setattr(panel, "find_mmproj", lambda m: None)
     monkeypatch.setattr(panel, "_gpu_busy", lambda except_engine="": None)
     monkeypatch.setattr(panel.ServerManager, "_health", staticmethod(lambda port, timeout=1.5: False))

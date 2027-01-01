@@ -471,7 +471,7 @@ class ProxyService:
 
     # ---------------------------------------------------------------- backends
     def invalidate(self):
-        self._snap_ts = 0.0
+        self._snap_ts = float("-inf")   # not 0: monotonic() counts from boot
 
     def protected(self, s=None) -> bool:
         """Whether strangers are kept out: clients need a key, or only this machine can connect.

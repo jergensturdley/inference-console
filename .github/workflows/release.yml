@@ -1,0 +1,70 @@
+name: Test and release
+
+# Every pull request is tested. Every push to master is tested and, when it changes
+# something people run, published as a release (see scripts/next_version.sh).
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# One run at a time per branch, so two merges can't claim the same version. A waiting
+# master run is replaced by a newer one, which covers its commits too.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]   # oldest supported, newest in use
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests/
+
+  release:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the version comes from the tags and commits
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          repo: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          tag=$(scripts/next_version.sh)
+          if [ -z "$tag" ]; then
+            echo "Nothing to release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          name="inference-console-${tag#v}"
+          git tag "$tag"   # local only: lets git archive stamp the version
+          git archive --format=zip --prefix="$name/" -o "$name.zip" "$tag"
+          {
+            echo "Download \`$name.zip\`, unzip it and run \`./start.sh\`. Requires Python 3.10+."
+            echo "See [Getting started]($repo/blob/$tag/docs/getting-started.md)."
+            printf '\n## Changes\n\n'
+            git log --no-merges --format='- %s (%h)' "$last..$tag"
+            printf '\n[Full comparison](%s)\n' "$repo/compare/$last...$tag"
+          } > notes.md
+          gh release create "$tag" "$name.zip" --target "$GITHUB_SHA" --latest \
+            --title "Inference Console ${tag#v}" --notes-file notes.md
+          echo "Released $tag." >> "$GITHUB_STEP_SUMMARY"

@@ -12,10 +12,9 @@ import threading
 import time
 from pathlib import Path
 
-HOME_TMP = tempfile.mkdtemp(prefix="inference-console-persist-")
-os.environ["HOME"] = HOME_TMP          # must be set before panel is imported
+if "panel" not in sys.modules:
+    os.environ["HOME"] = tempfile.mkdtemp(prefix="inference-console-persist-")   # must be set before panel is imported
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("panel", None)
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
@@ -23,7 +22,7 @@ from fastapi import HTTPException  # noqa: E402
 
 import panel  # noqa: E402
 
-HOME = Path(HOME_TMP)
+HOME = panel.HOME
 
 
 def _mode(p):
