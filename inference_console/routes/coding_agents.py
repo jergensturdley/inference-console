@@ -417,7 +417,10 @@ def _w_codex(alias, base, ctx, key=""):
     block = (f"\n[model_providers.{PANEL_PROVIDER_ID}]\nname = \"Inference Console\"\n"
              f"base_url = \"{base}/v1\"\nwire_api = \"chat\"\n{key_ln}"
              f"\n[profiles.{PANEL_PROVIDER_ID}]\nmodel_provider = \"{PANEL_PROVIDER_ID}\"\nmodel = \"{alias}\"\n")
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:   # Python 3.10
+        import tomli as tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
     _atomic_write(path, merged, backup=True)
@@ -498,7 +501,10 @@ def _w_kimi(alias, base, ctx, key):
     block = (f"\n[providers.{PANEL_PROVIDER_ID}]\nname = \"Inference Console\"\ntype = \"openai\"\n"
              f"baseUrl = \"{base}/v1\"\napiKey = \"{key or 'panel'}\"\n"
              f"\n[models.\"{alias}\"]\nprovider = \"{PANEL_PROVIDER_ID}\"\nname = \"{alias} via Inference Console\"\n")
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:   # Python 3.10
+        import tomli as tomllib
     merged = old + block
     tomllib.loads(merged)  # validate before touching the user's config
     _atomic_write(path, merged, backup=True)
