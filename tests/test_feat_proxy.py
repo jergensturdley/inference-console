@@ -231,7 +231,7 @@ def test_an_open_proxy_never_uses_stratas_key(svc, strata):
 
 
 def test_dropping_the_proxy_key_withdraws_stratas_key_at_once(svc, strata, monkeypatch):
-    monkeypatch.setattr(proxy, "SNAPSHOT_TTL", 60)
+    monkeypatch.setattr(proxy, "SNAPSHOT_TTL", time.monotonic() + 60)   # as on a machine that just booted
     svc.cfg["proxy"] = {"bind": "0.0.0.0", "require_key": "mine"}
     assert _ask(svc, "mine").status_code == 200
     svc.update_settings({"require_key": ""})
