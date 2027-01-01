@@ -26,7 +26,7 @@ def test_every_setting_says_what_it_does():
     pages += _between(HTML, '<dialog id="launchdlg"', "</dialog>")
     # switches and status rows whose own text is already the explanation
     plain = {"ag-route-sync", "ag-prov-fallback", "ld-rpc", "setup-llama-detail", "setup-strata-detail", "setup-avalon-detail",
-             "setup-keyhole-detail"}
+             "setup-keyhole-detail", "setup-maya-detail"}
     missing = []
     for m in re.finditer(r'<div class="field[^"]*"', pages):
         c = re.search(r'<(?:input|select|textarea|div)[^>]*\bid="([^"]+)"', pages[m.end():m.end() + 900])

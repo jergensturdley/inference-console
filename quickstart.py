@@ -13,7 +13,7 @@ functions, run in order. Nothing is downloaded or started without the POST.
 Three engines: llama.cpp, which it installs, and Avalon and Keyhole where they are already there.
 Avalon leads for Flash-Next, which it is tuned for; other models it runs like the llama.cpp it is a
 fork of, so there it is the second choice. Keyhole leads for Qwen4 35B, which it writes two to three
-times as fast, but not for long documents: it reads them at half Avalon's speed.
+times as fast, but not for long documents: Avalon reads those faster. It leads for Muse Glimmer 1.5 in both.
 """
 from __future__ import annotations
 
@@ -219,10 +219,15 @@ def _flash_fit(use: str, vit: dict) -> dict | None:
     return {"place": "shared", "tight": False, "need_mb": 15500, "have_mb": vram, "outside": 0.0, "ctx": USES[use]["ctx"], "avalon": True}
 
 
-def _keyhole_fit(vit: dict) -> dict | None:
-    """Keyhole splits the model between the card and normal memory by itself. 16 GB of the first and
-    32 GB of the second is the smallest computer its makers recommend."""
+def _keyhole_fit(vit: dict, m: dict) -> dict | None:
+    """Keyhole splits Qwen4 between the card and normal memory by itself. 16 GB of the first and 32 GB of
+    the second is the smallest computer its makers recommend. Muse Glimmer has to fit on the card: each
+    part of it in normal memory slows every word down."""
     vram, ram = float((vit.get("gpu") or {}).get("total_mb") or 0), float((vit.get("mem") or {}).get("total_gb") or 0)
+    if m.get("arch") == "muse-glimmer":
+        need = m["size"] / (1 << 20) + 1850     # measured: draft model and conversation, less the word table that stays on disk
+        return {"place": "full", "tight": need > 0.9 * vram, "need_mb": need, "have_mb": vram, "outside": 0.0,
+                "ctx": P.KEYHOLE_CTX, "keyhole": True} if need <= 0.95 * vram else None
     if vram < 15500 or ram < 30:
         return None
     return {"place": "shared", "tight": False, "need_mb": 15500, "have_mb": vram, "outside": 0.0, "ctx": P.KEYHOLE_CTX, "keyhole": True}
@@ -257,7 +262,7 @@ def _fit_text(fit: dict, unified: bool) -> str:
     use = f"uses about {plain.gb(fit['need_mb'])} of {plain.gb(fit['have_mb'])}"
     if fit["place"] == "full":
         return f"Fits {'in memory' if unified else 'fully on your graphics card'}{', but only just' if fit['tight'] else ''} ({use})"
-    if fit.get("keyhole"):
+    if fit.get("keyhole"):                      # Qwen4: Glimmer fits fully, which is said above
         return "Keyhole puts as much as fits on the graphics card and the rest in normal memory"
     if fit.get("avalon"):
         return "Too big for the graphics card alone. Avalon keeps the busiest parts on it and the rest in normal memory or on disk"
@@ -298,10 +303,10 @@ def _local_choices(use: str, vit: dict) -> list[dict]:
     out = []
     unified = bool((vit.get("gpu") or {}).get("unified"))
     packs = {p["path"]: p for p in P._avalon_scan()} if _avalon_built() else {}
-    keyhole = {k["path"] for k in P.keyhole_models()} if use != "vision" and _keyhole_fit(vit) else set()
+    keyhole = {k["path"]: k for k in P.keyhole_models()} if use != "vision" else {}
     for m in P.scan_models()["models"]:
         size = (m.get("size") or 0) / GB
-        if m.get("adapter") or size < 0.4 or re.search(r"\b(embed|rerank|draft|mtp)", m["name"], re.I):
+        if m.get("adapter") or size < 0.4 or re.search(r"\b(embed|rerank|draft|mtp|dflash)", m["name"], re.I):
             continue
         if use == "vision" and not m.get("mmproj"):
             continue
@@ -312,11 +317,14 @@ def _local_choices(use: str, vit: dict) -> list[dict]:
         if pack and use == "vision" and pack["no_images"]:
             pack = None
         engines, fit = _engines_for(m, use, vit, bool(pack and pack["flash_next"]), bool(pack))
-        if m["path"] in keyhole:
-            if use == "docs" and engines:
+        k, kfit = keyhole.get(m["path"]), None
+        if k:
+            kfit = _keyhole_fit(vit, m)
+        if kfit:
+            if use == "docs" and engines and m["arch"] == "qwen4exp":     # Avalon reads long texts faster, but not Glimmer's
                 engines = [*engines, "keyhole"]
             else:
-                engines, fit = ["keyhole", *engines], _keyhole_fit(vit)
+                engines, fit = ["keyhole", *engines], kfit
         if not engines:
             continue
         e = _known(m["name"])
@@ -328,6 +336,7 @@ def _local_choices(use: str, vit: dict) -> list[dict]:
         out.append({"id": m["path"], "local": True, "path": m["path"], "name": m["name"], "size_gb": round(size, 1),
                     "why": e["blurb"] if e else "One of the models you already have.",
                     "fit": fit["place"], "fit_text": _fit_text(fit, unified), "speed": _speed(fit, active), "ctx": fit["ctx"], "engines": engines,
+                    "helper_gb": 1.9 if kfit and m["arch"] == "muse-glimmer" and not k["draft"] else 0,
                     # already here: a new download has to be clearly better to be worth it
                     "score": round(_score(good, fit, active, use) + 1.2, 2)})
     return out
@@ -423,23 +432,30 @@ def _detail(e: Exception) -> str:
     return str(getattr(e, "detail", "") or e or type(e).__name__)
 
 
-def _do_engine(engine: str = "llama") -> None:
+def _do_setup(name: str, fn, doing: str) -> str:
+    """Runs one engine setup job to its end. Returns what went wrong, or nothing."""
+    P._setup_start(name, fn)
+    while P.SETUP_JOB["state"] == "running":
+        time.sleep(POLL_S)
+        line = next(iter(reversed(P.SETUP_JOB["log"])), "")
+        _set("engine", "running", doing + (line.strip().removeprefix("…") if "…" in line else ""))
+    return "" if P.SETUP_JOB["state"] == "done" else next(iter(reversed(P.SETUP_JOB["log"])), "").removeprefix("failed: ") or "It did not finish"
+
+
+def _do_engine(engine: str = "llama", helper: bool = False) -> None:
     if engine == "avalon":
         if not _avalon_built():
             raise RuntimeError("Avalon is not built on this computer. Choose llama.cpp, or build Avalon in Settings.")
         return _set("engine", "done", "Avalon is already installed")
     if engine == "keyhole":
-        return _set("engine", "done", "Keyhole is already installed")
+        bad = helper and _do_setup("Muse Glimmer draft model", P._install_glimmer_draft, "Downloading the helper that makes it write faster")
+        return _set("engine", "done", "Keyhole is already installed" + (f". Without the helper it writes more slowly: {bad}" if bad else ""))
     if P.bin_caps(str(P.CFG.get("server_binary") or P.BIN)).get("exists"):
         return _set("engine", "done", "Already installed")
     _set("engine", "running", "Downloading llama.cpp for this computer")
-    P._setup_start("llama.cpp (auto)", lambda: P._install_llama("auto"))
-    while P.SETUP_JOB["state"] == "running":
-        time.sleep(POLL_S)
-        line = next(iter(reversed(P.SETUP_JOB["log"])), "")
-        _set("engine", "running", "Downloading llama.cpp" + (line.strip().removeprefix("…") if "…" in line else ""))
-    if P.SETUP_JOB["state"] != "done":
-        raise RuntimeError("The engine could not be installed. " + next(iter(reversed(P.SETUP_JOB["log"])), "").removeprefix("failed: "))
+    bad = _do_setup("llama.cpp (auto)", lambda: P._install_llama("auto"), "Downloading llama.cpp")
+    if bad:
+        raise RuntimeError("The engine could not be installed. " + bad)
     gpu = P.probe_engine_gpu()
     _set("engine", "done", f"Installed. It will use {gpu['name']}" if gpu else "Installed")
 
@@ -586,8 +602,8 @@ def _do_start_keyhole(path: str) -> dict:
                 raise
             time.sleep(POLL_S)
     if _wait_ready("keyhole"):
-        tail = (P.KMGR.status().get("last_exit") or {}).get("tail") or ["It took too long"]
-        raise RuntimeError(f"The model did not start. {tail[-1]}")
+        end = P.KMGR.status().get("last_exit") or {}
+        raise RuntimeError(f"The model did not start. {(end.get('tail') or ['It took too long'])[-1]} {end.get('note') or ''}".strip())
     _set("start", "done", "Running")
     st = P.KMGR.status()
     return {"ctx": st.get("ctx"), "draft": st.get("draft")}
@@ -639,7 +655,7 @@ def _do_tune(path: str, use: str, ctx: int, engine: str = "llama", profile: str 
 def _run(pick: dict, use: str, tune: bool) -> None:
     step, engine = "engine", pick["engine"]
     try:
-        _do_engine(engine)
+        _do_engine(engine, bool(pick.get("helper_gb")))
         _check_stop()
         step = "model"
         path = _do_model(pick)

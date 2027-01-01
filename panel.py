@@ -140,6 +140,8 @@ _routes_keyhole.router.register(app)
 _routes_coding_agents.router.register(app)
 _routes_llama.control_router.register(app)
 _routes_system.router.register(app)
+_routes_updates = _load("routes.updates")
+_routes_updates.router.register(app)
 _routes_agent = _load("routes.agent")
 # never leave the GPU capped / fan in manual mode when the panel exits
 app.router.on_shutdown.append(THERMAL_GUARD.shutdown)

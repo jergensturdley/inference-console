@@ -29,6 +29,7 @@ DEFAULT_CONFIG = {
     "avalon_model": "",          # pin the Avalon tab to one pack path (empty = auto: newest complete Flash-Next)
     "avalon_draft": "",          # MTP draft override (empty = first mtp-*.gguf next to the detected pack)
     "keyhole_ctx": 131072,       # conversation length Keyhole was last started with
+    "keyhole_fast": True,        # Keyhole reads long prompts rounded to 16 bits, about 40% faster
     # Strata (github.com/Niko1221/Strata). strata_bin empty means "find it on PATH".
     # strata_api_key is only used if you set it deliberately; Strata owns its own key.
     "strata_bin": "",

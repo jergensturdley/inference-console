@@ -11,7 +11,7 @@ from pathlib import Path
 from ..config import CFG
 from ..library import human_size, llama_knows_arch, llama_knows_tokenizer, llama_loads
 from .avalon import _avalon_scan, AVALON_BIN, NO_IMAGES
-from .keyhole import keyhole_bin, keyhole_check, KEYHOLE_FAMILY, KEYHOLE_TEXT_ONLY
+from .keyhole import keyhole_bin, keyhole_check, KEYHOLE_FAMILIES, KEYHOLE_TEXT_ONLY
 from .maya import MAYA
 from .strata import _strata_run, strata_bin, strata_build_args, StrataLaunchBody
 
@@ -227,8 +227,10 @@ def engine_matches(models: list[dict], binary: str, refresh: bool = False) -> di
         elif a_ok and llama_knows_arch(AVALON_BIN, m.get("arch") or "") and llama_knows_tokenizer(AVALON_BIN, m) is False:
             out.append({"engine": "avalon", "state": "off", "refused": True, "path": m["path"],
                         "reason": "this Avalon build is too old for it: it does not know how the model splits text. Update Avalon"})
-        k = keyhole_check(m["path"]) if m.get("arch") == "qwen4exp" and not m.get("adapter") else None
-        if k and k["family"] == KEYHOLE_FAMILY:         # it answers for its other models too; those were never tried here
+        arch = m.get("arch")
+        k = keyhole_check(m["path"], arch) if arch in KEYHOLE_FAMILIES and not m.get("adapter") else None
+        # It answers for its other models too, which were never tried here. A refused Muse Glimmer has no family.
+        if k and (k["family"] == KEYHOLE_FAMILIES[arch] or arch == "muse-glimmer" and not k["ok"]):
             out.append({"engine": "keyhole", "state": "ready" if k["ok"] else "off", "refused": not k["ok"], "path": m["path"],
                         "note": KEYHOLE_TEXT_ONLY if m.get("mmproj") else "", "reason": k["reason"]})
         hits = [c for c in configs if _uses_model(c["paths"], files, folder, per_dir[str(folder)] == 1)]

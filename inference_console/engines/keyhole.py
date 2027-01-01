@@ -1,13 +1,15 @@
-"""Keyhole engine (github.com/iTroy0/Keyhole): Qwen4 35B on one graphics card, through Vulkan.
+"""Keyhole engine (github.com/iTroy0/Keyhole): Qwen4 35B and Muse Glimmer 1.5 on one graphics card,
+through Vulkan.
 
 Keyhole decides by itself which parts of the model sit on the card, so there is nothing to tune:
 a model and a conversation length are the whole launch. Its own `inspect` reads a file's header in
 under a second and says whether the engine runs it and which draft model fits; the panel asks that
 instead of guessing. The panel runs the engine binary only, not Keyhole's app."""
-import json, os, re, shlex, signal, socket, subprocess, sys, threading, time
+import json, os, re, shlex, signal, socket, struct, subprocess, sys, threading, time
 from collections import deque
 from pathlib import Path
 
+import gguf_tensors
 import httpx
 from fastapi import HTTPException
 
@@ -25,28 +27,45 @@ KEYHOLE_PORT = 8087
 KEYHOLE_STATE_PATH = APP_DIR / "keyhole-state.json"
 KEYHOLE_LOG_PATH = APP_DIR / "keyhole-server.log"
 KEYHOLE_WARM = "engine/fixtures/qwen4-35b-warm-wiki-1200.bin"     # which experts to put on the card first
-KEYHOLE_FAMILY = "Qwen4-35B-A3B"        # the only family measured with this panel
+KEYHOLE_FAMILIES = {"qwen4exp": "Qwen4-35B-A3B", "muse-glimmer": "Muse-Glimmer-1.5-30B"}  # measured with this panel
+KEYHOLE_0134 = [0, 1, 34]               # the first with Muse Glimmer, and with faster reading for every card
 KEYHOLE_CTX = 131072                    # as fast as 32k on a 20 GB card
 KEYHOLE_CTXS = (32768, 65536, 131072, 262144)
 KEYHOLE_TEXT_ONLY = "Text only: the panel starts Keyhole without the model's image file"
 _keyhole_checks: dict = {}
 
 
+def keyhole_version(binary) -> list[int]:
+    return [int(n) for n in re.findall(r"\d+", Path(binary).parent.parent.name)]
+
+
 def keyhole_bin() -> str | None:
     """The newest engine under ~/keyhole."""
     found = [p for p in KEYHOLE_HOME.glob("Keyhole-*/bin/keyhole-engine") if p.is_file()]
-    return str(max(found, key=lambda p: [int(n) for n in re.findall(r"\d+", p.parent.parent.name)])) if found else None
+    return str(max(found, key=keyhole_version)) if found else None
 
 
-def _keyhole_drafts(model: str) -> list[str]:
-    """Draft files to try, the model's own first. Keyhole says which one fits."""
+def _glimmer_draft_fits(draft: str) -> bool:
+    """Whether Keyhole starts Muse Glimmer with this draft model. Its `inspect` does not look, and a start
+    with a wrong one ends at once: the older file of the same name has these two tensors in 4 bits."""
+    try:
+        types = {t["name"]: t["type"] for t in gguf_tensors.read_tensor_table(draft)}
+    except (OSError, ValueError, KeyError, struct.error):
+        return False
+    return types.get("selector_predecessor.weight") == types.get("selector_successor.weight") == 30     # BF16
+
+
+def _keyhole_drafts(model: str, arch: str = "qwen4exp") -> list[str]:
+    """Draft files to try, the model's own first."""
+    if arch == "muse-glimmer":
+        return [str(p) for d in (Path(model).parent, KEYHOLE_HOME / "drafts") for p in sorted(d.glob("dflash-*.gguf"))[:4]]
     own = sorted(Path(model).parent.glob("mtp-*.gguf"))[:4]
     stock = sorted((KEYHOLE_HOME / "drafts").glob("mtp-*.gguf"), key=lambda p: ("Q4_0" not in p.name, p.name))
     return [str(p) for p in [*own, *stock]]
 
 
-def _keyhole_inspect(binary: str, model: str, draft: str) -> dict | None:
-    argv = [binary, "inspect", model, *(["--mtp", draft] if draft else ["--no-mtp"]), "--json"]
+def _keyhole_inspect(binary: str, model: str, *flags: str) -> dict | None:
+    argv = [binary, "inspect", model, *flags, "--json"]
     try:
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
         out = json.loads(r.stdout)
@@ -55,12 +74,26 @@ def _keyhole_inspect(binary: str, model: str, draft: str) -> dict | None:
         return None
 
 
-def keyhole_check(model: str) -> dict | None:
+def keyhole_takes(root: Path, model: str, draft: str, arch: str) -> bool:
+    """Whether the Keyhole in this folder would start a model with the panel's own flags and draft model."""
+    binary = str(root / "bin/keyhole-engine")
+    args, env = keyhole_launch(binary, model, draft, int(CFG.get("keyhole_ctx") or KEYHOLE_CTX), arch)
+    qwen = arch == "qwen4exp"
+    try:
+        r = subprocess.run([binary, "inspect", model, *(["--warm", *args[3:]] if qwen else args[3:]), "--json"], cwd=root, env={**os.environ, **env},
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        out = json.loads(r.stdout)
+        return bool(out["ok"]) and (not draft or not qwen or (out.get("mtp") or {}).get("file") == draft)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return False
+
+
+def keyhole_check(model: str, arch: str = "qwen4exp") -> dict | None:
     """{"ok", "family", "reason", "draft"} for one file, or None when Keyhole gave no answer."""
     binary = keyhole_bin()
     if not binary:
         return None
-    drafts = _keyhole_drafts(model)
+    drafts = _keyhole_drafts(model, arch)
     try:
         key = (binary, *((p, os.stat(p).st_mtime_ns, os.stat(p).st_size) for p in [model, *drafts]))
     except OSError:
@@ -68,12 +101,15 @@ def keyhole_check(model: str) -> dict | None:
     if key in _keyhole_checks:
         return _keyhole_checks[key]
     out = None
-    for d in [*drafts, ""]:
-        got = _keyhole_inspect(binary, model, d)
+    glimmer = arch == "muse-glimmer"
+    for d in [next(filter(_glimmer_draft_fits, drafts), "")] if glimmer else [*drafts, ""]:
+        got = _keyhole_inspect(binary, model, *([] if glimmer else ["--mtp", d] if d else ["--no-mtp"]))
         if got is None:
             continue
-        fits = bool(d) and (got.get("mtp") or {}).get("file") == d
+        fits = bool(d) and (glimmer or (got.get("mtp") or {}).get("file") == d)
         why = str((got.get("errors") or [""])[0]).replace(model + ": ", "")
+        if glimmer and keyhole_version(binary) < KEYHOLE_0134:
+            why = "this Keyhole is too old for it. Update Keyhole in Settings, under Engine setup"
         out = {"ok": bool(got.get("ok")), "family": str(got.get("family") or ""), "reason": why[:300], "draft": d if fits else ""}
         if fits or not out["ok"]:
             break
@@ -89,14 +125,14 @@ def keyhole_models() -> list[dict]:
     """Complete library models Keyhole can serve."""
     out = []
     for m in scan_models()["models"] if keyhole_bin() else []:
-        if m.get("arch") != "qwen4exp" or m.get("adapter"):
+        if m.get("arch") not in KEYHOLE_FAMILIES or m.get("adapter"):
             continue
         part = SPLIT_RE.search(Path(m["path"]).stem)
         if part and len(m.get("shards") or []) < int(part.group(2)):
             continue                            # still downloading
-        c = keyhole_check(m["path"])
-        if c and c["ok"] and c["family"] == KEYHOLE_FAMILY:
-            out.append({"path": m["path"], "name": m["name"], "size_h": m.get("size_h") or "", "draft": c["draft"],
+        c = keyhole_check(m["path"], m["arch"])
+        if c and c["ok"] and c["family"] == KEYHOLE_FAMILIES[m["arch"]]:
+            out.append({"path": m["path"], "name": m["name"], "arch": m["arch"], "size_h": m.get("size_h") or "", "draft": c["draft"],
                         "note": KEYHOLE_TEXT_ONLY if m.get("mmproj") else ""})
     return out
 
@@ -110,12 +146,26 @@ def _keyhole_ram_gb() -> int:
     return max(4, min(16, int(total / 2)))
 
 
-def keyhole_launch(binary: str, model: str, draft: str, ctx: int) -> tuple[list[str], dict]:
+def _fast_reading_broke(lines: list[str], rc: int | None) -> bool:
+    """Whether faster reading may have ended the engine: some graphics drivers cannot run it. Keyhole's own app
+    starts again without it then. Once a long prompt was read with it, it works here and something else was wrong."""
+    text = "\n".join(lines)
+    if "no score of the next token is a number" in text:
+        return True
+    if any(int(n) >= 1024 for n in re.findall(r"prompt tokens, \d+ kept, (\d+) run in ", text)):
+        return False
+    return rc in (-signal.SIGSEGV, -signal.SIGABRT, -signal.SIGILL) or bool(re.search(r"device.{0,6}lost|stopped answering|shader|pipeline", text, re.I))
+
+
+def keyhole_launch(binary: str, model: str, draft: str, ctx: int, arch: str, fast: bool = True) -> tuple[list[str], dict]:
     """(argv, extra environment): what Keyhole's own app sets for a model file of the user's."""
+    read = {"KEYHOLE_READ16": "1"} if fast and keyhole_version(binary) >= KEYHOLE_0134 else {}
+    if arch == "muse-glimmer":                  # no experts: it lies on the card whole, and refuses the flags about them
+        return [binary, "serve", model, "--ctx", str(ctx), *(["--head", draft] if draft else []), "--port", str(KEYHOLE_PORT)], {"KEYHOLE_PARK": "2", **read}
     args = [binary, "serve", model, KEYHOLE_WARM, "--ctx", str(ctx), "--ram-gb", str(_keyhole_ram_gb()),
             *(["--mtp", draft] if draft else ["--no-mtp"]), "--port", str(KEYHOLE_PORT)]
     env = {"KEYHOLE_SPARE_GB": "0.6", "KEYHOLE_BAR": "0", "KEYHOLE_TABLE": "1", "KEYHOLE_HALVES": "0",
-           "KEYHOLE_WARM": "card", "KEYHOLE_PARK": "2"}
+           "KEYHOLE_WARM": "card", "KEYHOLE_PARK": "2", **read}
     if draft:
         env.update(KEYHOLE_REJECT="1", KEYHOLE_HEAD_LIST="65536")
     if ctx > 131072:                            # the conversation would otherwise push the model off the card
@@ -178,8 +228,12 @@ class KeyholeManager:
             pid = st.get("pid")
             if pid != self._stop_pid:
                 rc = self.proc.returncode if self.proc is not None else _REAPED.get(pid)
-                self.last_exit = {"rc": rc, "ts": time.time(), "model": st.get("model") or "",
-                                  "tail": _exit_tail(_tail_file_lines(KEYHOLE_LOG_PATH, 200))}
+                lines = _tail_file_lines(KEYHOLE_LOG_PATH, 200)
+                self.last_exit = {"rc": rc, "ts": time.time(), "model": st.get("model") or "", "tail": _exit_tail(lines)}
+                if st.get("fast") and _fast_reading_broke(lines, rc):
+                    self.last_exit["note"] = "Faster reading may be the cause, so it is switched off now. Press Start to try again."
+                    CFG["keyhole_fast"] = False
+                    _save_config_secure()
                 self.log(f"keyhole pid {pid} exited")
             self.proc, self.info, st = None, {}, {}
             KEYHOLE_STATE_PATH.unlink(missing_ok=True)
@@ -192,11 +246,11 @@ class KeyholeManager:
             state = "loading"                   # the port is not open yet
         return {"running": True, "installed": True, "state": state, "pid": st["pid"], "port": KEYHOLE_PORT,
                 "model": SPLIT_RE.sub("", Path(st["model"]).stem), "model_path": st["model"], "ctx": st["ctx"],
-                "draft": Path(st["draft"]).name if st.get("draft") else "", "uptime": int(time.time() - st["started_at"]),
+                "draft": Path(st["draft"]).name if st.get("draft") else "", "fast": bool(st.get("fast")), "uptime": int(time.time() - st["started_at"]),
                 "cmd": st.get("cmd", ""), "adopted": st.get("adopted", False)}
 
     @_engine_locked
-    def start(self, model: str, ctx: int | None = None) -> dict:
+    def start(self, model: str, ctx: int | None = None, fast: bool | None = None) -> dict:
         opt = globals().get("OPT_AGENT")
         if opt is not None and getattr(opt, "thermal_lockout", False):
             raise HTTPException(409, "thermal lockout active: wait for the thermal guard to return to normal")
@@ -205,7 +259,7 @@ class KeyholeManager:
             raise HTTPException(503, "Keyhole is not installed. Install it in Settings, under Engine setup.")
         m = next((x for x in keyhole_models() if x["path"] == model), None)
         if not m:
-            raise HTTPException(400, "Keyhole cannot run this model. It runs Qwen4 35B files from your model folders.")
+            raise HTTPException(400, "Keyhole cannot run this model. It runs Qwen4 35B and Muse Glimmer 1.5 files from your model folders.")
         ctx = int(ctx or CFG.get("keyhole_ctx") or KEYHOLE_CTX)
         if ctx not in KEYHOLE_CTXS:
             raise HTTPException(400, f"conversation length must be one of {', '.join(map(str, KEYHOLE_CTXS))}")
@@ -222,7 +276,8 @@ class KeyholeManager:
             time.sleep(0.1)
         else:
             raise HTTPException(503, f"port {KEYHOLE_PORT} is used by another program")
-        args, env = keyhole_launch(binary, model, m["draft"], ctx)
+        fast = bool(CFG.get("keyhole_fast", True)) if fast is None else fast
+        args, env = keyhole_launch(binary, model, m["draft"], ctx, m["arch"], fast)
         log_fh = _open_engine_log(KEYHOLE_LOG_PATH)
         try:
             self.proc = subprocess.Popen(args, cwd=Path(binary).parent.parent, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
@@ -238,12 +293,12 @@ class KeyholeManager:
             except OSError:
                 pass
         self.last_exit = None
-        self.info = {"pid": self.proc.pid, "model": model, "draft": m["draft"], "ctx": ctx, "cmd": shlex.join(args),
+        self.info = {"pid": self.proc.pid, "model": model, "draft": m["draft"], "ctx": ctx, "fast": "KEYHOLE_READ16" in env, "cmd": shlex.join(args),
                      "started_at": time.time(), "adopted": False, **_proc_identity(self.proc.pid, "keyhole-engine")}
         _atomic_write(KEYHOLE_STATE_PATH, json.dumps(self.info))
         self._follow(0)
-        if CFG.get("keyhole_ctx") != ctx:
-            CFG["keyhole_ctx"] = ctx
+        if (CFG.get("keyhole_ctx"), CFG.get("keyhole_fast", True)) != (ctx, fast):
+            CFG.update(keyhole_ctx=ctx, keyhole_fast=fast)
             _save_config_secure()
         return self.status()
 

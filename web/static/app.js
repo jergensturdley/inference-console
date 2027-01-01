@@ -238,7 +238,7 @@ function setTab(t){
   if(t==='keyhole')loadKeyhole(true);
   if(t==='maya'){loadMaya();refreshMayaLog();}
   if(t==='agent'){loadAgentAll();}
-  if(t==='settings'){loadSettings();loadSetup();tkLoad();}
+  if(t==='settings'){loadSettings();loadSetup();loadUpdates();tkLoad();}
   if(t==='vitals')refreshVitals();
   if(t==='images')igOnTab();
 }
@@ -343,9 +343,9 @@ async function avLaunchPack(path,name,profile,note){
   AV_TGT_SIG='';
   toast('Avalon is loading '+name+' ('+((ALIST||[]).find(p=>p.key===prof)||{label:prof}).label+')'+(note?'. '+note:''),'ok',6000,{actions:[{label:'Open Avalon',run:()=>setTab('avalon')}]});
 }
-async function khLaunch(path,name,ctx,note){
+async function khLaunch(path,name,ctx,note,fast){
   if(KH&&KH.running&&!await confirmDlg('Replace the Keyhole model','Stop Keyhole (<b>'+esc(KH.model)+'</b>) and load <b>'+esc(name)+'</b>?<br><br>Requests in flight are interrupted.','Stop & load',true))throw cancelled();
-  KH=await withConflictRetry(()=>post('/api/keyhole/start',{model:path,ctx}));
+  KH=await withConflictRetry(()=>post('/api/keyhole/start',{model:path,ctx,fast}));
   toast('Keyhole is loading '+name+(note?'. '+note:''),'ok',6000,{actions:[{label:'Open Keyhole',run:()=>setTab('keyhole')}]});
 }
 async function mayaLaunch(config,name){
@@ -2021,15 +2021,7 @@ $('#stratadoctor').addEventListener('click',async()=>{
   catch(e){toast('Doctor failed: '+e.message,'err')}
   b.disabled=false;b.textContent='Run doctor';
 });
-$('#strataupdate').addEventListener('click',async()=>{
-  const b=$('#strataupdate');b.disabled=true;b.textContent='Checking…';
-  try{
-    const d=await api('/api/strata/update');
-    $('#strataformcard').classList.remove('hide');
-    stOut(d.json?JSON.stringify(d.json,null,1):(d.raw||d.error||'(no output)'));
-  }catch(e){toast('Update check failed: '+e.message,'err')}
-  b.disabled=false;b.textContent='Check update';
-});
+$('#strataupdate').addEventListener('click',()=>{setTab('settings');loadUpdates(true)});
 $('#stratakeychip').addEventListener('click',async()=>{
   const c=$('#stratakeychip');
   if(c.dataset.open==='1')return;
@@ -2203,15 +2195,18 @@ function drawKeyhole(){
   const c=$('#kh-chip'),on=KH.running,le=KH.last_exit,list=KHM.models,ms=$('#kh-model'),cs=$('#kh-ctx');
   c.textContent=!KH.installed?'not installed':!on?'stopped':KH.state==='ready'?'ready':KH.state==='down'?'not answering':'loading';
   c.className='tag '+(on?(KH.state==='ready'?'ok':'warn'):'mut');
-  $('#kh-detail').innerHTML=on?['Model: <b>'+esc(KH.model)+'</b>','Conversation length: <b>'+n0(KH.ctx)+'</b>','Word-guessing helper: <b>'+(KH.draft?'on':'off')+'</b>','Port: <b>'+KH.port+'</b>','Running for: <b>'+fmtUp(KH.uptime)+'</b>'].map(x=>'<span class="tag">'+x+'</span>').join('')
-    :!KH.installed?'<span class="hint">Keyhole is not installed. It is the fastest engine for Qwen4 35B on a 16 GB or larger AMD card. <button class="btn xs" id="kh-setup">Open Engine setup</button></span>'
-    :le?'<span class="tag err">It stopped by itself: '+esc(exitHeadline(le).slice(0,220))+'</span>':'<span class="hint">Keyhole is stopped. It places the model on your card by itself: just press Start.</span>';
-  const mo=list.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+' · '+esc(m.size_h)+'</option>').join('')||'<option value="">No Qwen4 35B model found</option>';
+  $('#kh-detail').innerHTML=on?['Model: <b>'+esc(KH.model)+'</b>','Conversation length: <b>'+n0(KH.ctx)+'</b>','Word-guessing helper: <b>'+(KH.draft?'on':'off')+'</b>','Faster reading: <b>'+(KH.fast?'on':'off')+'</b>','Port: <b>'+KH.port+'</b>','Running for: <b>'+fmtUp(KH.uptime)+'</b>'].map(x=>'<span class="tag">'+x+'</span>').join('')
+    :!KH.installed?'<span class="hint">Keyhole is not installed. It is the fastest engine for Qwen4 35B and Muse Glimmer 1.5 on a 16 GB or larger AMD card. <button class="btn xs" id="kh-setup">Open Engine setup</button></span>'
+    :le?'<span class="tag err">It stopped by itself: '+esc(exitHeadline(le).slice(0,220))+'</span>'+(le.note?'<span class="hint">'+esc(le.note)+'</span>':''):'<span class="hint">Keyhole is stopped. It places the model on your card by itself: just press Start.</span>';
+  const mo=list.map(m=>'<option value="'+esc(m.path)+'">'+esc(m.name)+' · '+esc(m.size_h)+'</option>').join('')||'<option value="">No Qwen4 35B or Muse Glimmer 1.5 model found</option>';
   if(ms._h!==mo){const v=ms.value||on&&KH.model_path;ms._h=mo;ms.innerHTML=mo;if(list.some(m=>m.path===v))ms.value=v}
   const co=KHM.ctx_choices.map(n=>'<option value="'+n+'">'+n0(n)+' tokens</option>').join('');
   if(cs._h!==co){cs._h=co;cs.innerHTML=co;cs.value=KHM.ctx}
   const m=list.find(x=>x.path===ms.value);
-  $('#kh-note').textContent=!m?'':[m.note,m.draft?'':'No fitting draft model was found, so it writes at about half speed. Settings, Engine setup can add one.'].filter(Boolean).join('. ');
+  const nh=!m?'':esc(m.note)+(m.draft?'':(m.note?'. ':'')+'The word-guessing helper for this model is missing, so it writes much more slowly. <button class="btn xs" id="kh-draft">Get it ('+(m.arch==='qwen4exp'?'2':'1.9')+' GB)</button>');
+  const nb=$('#kh-note');if(nb._h!==nh){nb._h=nh;nb.innerHTML=nh}
+  const fs=$('#kh-fast'),fk=KHM.can_fast+':'+KHM.fast+':'+!!(le&&le.note);
+  if(fs._h!==fk){fs._h=fk;fs.checked=KHM.can_fast&&KHM.fast&&!(le&&le.note);fs.disabled=!KHM.can_fast}
   $('#kh-start').textContent=on?'Restart with these':'Start';
   $('#kh-start').disabled=!m||!KH.installed;$('#kh-stop').disabled=!on;
 }
@@ -2220,6 +2215,10 @@ async function refreshKeyholeLog(){
 }
 $('#kh-model').addEventListener('change',drawKeyhole);
 $('#kh-detail').addEventListener('click',e=>{if(e.target.id==='kh-setup')setTab('settings')});
+$('#kh-note').addEventListener('click',e=>{if(e.target.id!=='kh-draft')return;
+  const q=KHM.models.find(x=>x.path===$('#kh-model').value).arch==='qwen4exp';
+  setupInstall(q?'keyhole':'keyhole-glimmer','auto','Download the word-guessing helper for '+(q?'Qwen4 35B (2 GB)':'Muse Glimmer 1.5 (1.9 GB)')+' into ~/keyhole? It is checked against the exact file this panel was tested with. It changes only how fast the model writes, not what.');
+});
 $('#kh-logfilter').addEventListener('input',()=>paintFilteredLog($('#kh-log'),KHLOGTEXT,'#kh-logfilter','#kh-logauto','#kh-logn'));
 $('#kh-logauto').addEventListener('change',()=>{if($('#kh-logauto').checked)$('#kh-log').scrollTop=1e9});
 $('#kh-logcopy').addEventListener('click',()=>copy(KHLOGTEXT,'Keyhole log'));
@@ -2228,7 +2227,7 @@ $('#kh-proxy').addEventListener('click',e=>{e.preventDefault();setTab('requests'
 $('#kh-start').addEventListener('click',async()=>{
   const m=KHM.models.find(x=>x.path===$('#kh-model').value);if(!m)return;
   $('#kh-start').disabled=true;
-  try{await khLaunch(m.path,m.name,Number($('#kh-ctx').value),m.note)}
+  try{await khLaunch(m.path,m.name,Number($('#kh-ctx').value),m.note,KHM.can_fast?$('#kh-fast').checked:null)}
   catch(e){if(!e.cancelled)toast('Keyhole start failed: '+e.message,'err',12000)}
   loadKeyhole();
 });
@@ -2663,9 +2662,29 @@ let SETUP=null,SETUPTIMER=null,SETUP_SEEN=null;
 async function loadSetup(){
   try{SETUP=await api('/api/setup/status');drawSetup()}catch(e){}
 }
+/* What is newer than the installed engines. llama.cpp's comes with /api/setup/status. */
+let UPD={};
+const ENG_LABEL={strata:'Strata',avalon:'Avalon',keyhole:'Keyhole',maya:'Maya'};
+async function loadUpdates(force){
+  const b=$('#setup-updates');b.disabled=true;b.textContent='Checking…';
+  try{UPD=(await api('/api/setup/updates'+(force?'?refresh=1':''))).engines||{};drawSetup()}
+  catch(e){if(force)toast('Update check failed: '+e.message,'err')}
+  b.disabled=false;b.textContent='Check for updates';
+}
+function drawUpdates(running){
+  for(const e in ENG_LABEL){
+    const u=UPD[e];if(!u)continue;
+    const c=$('#setup-'+e+'-chip'),b=$('#setup-'+e+'-btn'),tags=[u.installed&&'version '+u.installed,u.update&&'newest '+u.latest,u.note];
+    $('#setup-'+e+'-detail').insertAdjacentHTML('beforeend',tags.filter(Boolean).map(x=>'<span class="tag">'+esc(x)+'</span>').join('')
+      +(u.blocked||u.error?'<span class="hint">'+esc(u.blocked||'No update check: '+u.error)+'</span>':''));
+    if(!u.update)continue;
+    c.textContent='update available';c.className='tag warn';
+    b.textContent='Update';b.disabled=running||!!u.blocked;
+  }
+}
 function drawSetup(){
   if(!SETUP)return;
-  const L=SETUP.llama||{},S=SETUP.strata||{},A=SETUP.avalon||{},K=SETUP.keyhole||{},J=SETUP.job||{};
+  const L=SETUP.llama||{},S=SETUP.strata||{},A=SETUP.avalon||{},K=SETUP.keyhole||{},M=SETUP.maya||{},J=SETUP.job||{};
   const chip=(id,ok,txt)=>{const c=$(id);c.textContent=txt;c.className='tag '+(ok?'ok':'err')};
   chip('#setup-llama-chip',L.installed,L.installed?(L.update_available?'update available':'installed'):'not installed');
   $('#setup-llama-detail').innerHTML=[L.version?('version '+L.version):null,L.binary?('bin '+L.binary):null,
@@ -2674,14 +2693,19 @@ function drawSetup(){
   $('#setup-llama-btn').textContent=L.installed?(L.update_available?'Update to '+(L.latest||'latest'):'Reinstall latest'):'Install latest';
   chip('#setup-strata-chip',S.installed,S.installed?'installed':'not installed');
   $('#setup-strata-detail').innerHTML=S.binary?'<span class="tag">bin '+esc(S.binary)+'</span>':'<span class="hint">official one-line installer</span>';
+  $('#setup-strata-btn').textContent=S.installed?'Reinstall':'Install (official installer)';
   chip('#setup-avalon-chip',A.installed,A.installed?'built':(A.source_exists?'source present':'no source'));
   $('#setup-avalon-detail').innerHTML=[A.source?('src '+A.source):null,A.installed?('bin '+A.binary):null]
     .filter(Boolean).map(x=>'<span class="tag">'+esc(x)+'</span>').join('')||'<span class="hint">clone Avalon into ~/avalon first</span>';
   $('#setup-avalon-btn').disabled=!A.source_exists;
+  $('#setup-avalon-btn').textContent=A.installed?'Rebuild':'Build from source';
   chip('#setup-keyhole-chip',K.installed,K.installed?(K.draft?'installed':'no draft model'):K.supported?'not installed':'Linux only');
-  $('#setup-keyhole-detail').innerHTML=K.binary?'<span class="tag">bin '+esc(K.binary)+'</span>':'<span class="hint">the fastest engine for Qwen4 35B</span>';
+  $('#setup-keyhole-detail').innerHTML=K.binary?'<span class="tag">bin '+esc(K.binary)+'</span>':'<span class="hint">the fastest engine for Qwen4 35B and Muse Glimmer 1.5</span>';
   $('#setup-keyhole-btn').textContent=K.installed?(K.draft?'Installed':'Add the draft model'):'Install';
   const khOff=!K.supported||K.installed&&K.draft;
+  chip('#setup-maya-chip',M.installed,M.installed?'installed':'not installed');
+  $('#setup-maya-detail').innerHTML=M.installed?'<span class="tag">in '+esc(M.dir)+'</span>':'<span class="hint">Download Project Maya into '+esc(M.dir||'')+' first</span>';
+  $('#setup-maya-btn').textContent=M.installed?'Up to date':'Update';
   const jc=$('#setupjobchip');
   jc.textContent=J.state==='running'?(J.name||'job')+'…':J.state;
   jc.className='tag '+(J.state==='running'?'warn':J.state==='failed'?'err':J.state==='done'?'ok':'mut');
@@ -2692,6 +2716,8 @@ function drawSetup(){
   $$('#t-settings button[id^="setup-"][id$="-btn"]').forEach(b=>b.disabled=running);
   if(!A.source_exists)$('#setup-avalon-btn').disabled=true;
   if(khOff)$('#setup-keyhole-btn').disabled=true;
+  $('#setup-maya-btn').disabled=true;
+  drawUpdates(running);
   if(running&&!SETUPTIMER)SETUPTIMER=setInterval(()=>{if(!document.hidden)poll('setup',loadSetup);if(tab!=='settings'){clearInterval(SETUPTIMER);SETUPTIMER=null}},1500);
   if(!running&&SETUPTIMER){clearInterval(SETUPTIMER);SETUPTIMER=null}
   // SETUP is replaced on every load, so remember which job outcome was already announced;
@@ -2701,7 +2727,7 @@ function drawSetup(){
   else if(jk!==SETUP_SEEN){
     SETUP_SEEN=jk;
     if(J.state==='done'&&J.name==='Maya setup')engSetupDone();
-    else if(J.state==='done'){if(!qsOwns(J.started))toast('Engine setup finished','ok');loadSettings();loadModels();pollStatus(true)}
+    else if(J.state==='done'){if(!qsOwns(J.started))toast('Engine setup finished','ok');loadSettings();loadUpdates();loadModels();pollStatus(true);if(tab==='keyhole')loadKeyhole(true)}
     if(J.state==='failed'&&(J.log||[]).slice(-1)[0]==='failed: cancelled')toast('Setup cancelled','ok');
     else if(J.state==='failed')toast('Engine setup failed. See the log in Settings.','err',8000,{actions:[{label:'Open log',run:()=>setTab('settings')}]});
   }
@@ -2724,18 +2750,34 @@ async function setupInstall(engine,variant,msg){
   try{await post('/api/setup/install',{engine,variant,confirm:true});toast('Setup started: '+engine,'ok');loadSetup()}
   catch(e){toast('Setup failed: '+e.message,'err',8000)}
 }
+const UPDATE_SAYS={
+  strata:'Strata downloads the new version, loads a model with it as a test, and switches only if that works. No model may be running.',
+  avalon:'This gets the newest Avalon and builds it, which can take many minutes. If it does not build, the version you have is put back.',
+  keyhole:'The download is about 65 MB. It is used only if Keyhole\'s maker signed it and it accepts your models. The version you have is kept.',
+  maya:'This moves Maya to its newest release. The next start compiles what changed first, so it takes several minutes longer.'};
+async function engineUpdate(e){
+  const u=UPD[e];
+  if(!await confirmDlg('Update '+ENG_LABEL[e],'From <b>'+esc(u.installed||'the version you have')+'</b> to <b>'+esc(u.latest)+'</b>.<br><br>'+UPDATE_SAYS[e],'Update',false))return;
+  try{await post('/api/setup/update',{engine:e,confirm:true});toast('Updating '+ENG_LABEL[e],'ok');loadSetup()}
+  catch(x){toast('Update not started: '+x.message,'err',8000)}
+}
+$('#setup-updates').addEventListener('click',()=>{loadSetup();loadUpdates(true)});
+$('#setup-maya-btn').addEventListener('click',()=>engineUpdate('maya'));
 $('#setup-llama-btn').addEventListener('click',()=>{
   const v=$('#setup-llama-variant').value;
   setupInstall('llama',v,'Download the latest official llama.cpp release build for this machine ('+(SETUP&&SETUP.llama.platform||'')+'), unpack it under the panel data dir, and point server_binary at it?');
 });
 $('#setup-strata-btn').addEventListener('click',()=>{
+  if(UPD.strata&&UPD.strata.update)return engineUpdate('strata');
   setupInstall('strata','auto','Run the official Strata installer script on this machine? It downloads the engine for your GPU.');
 });
 $('#setup-avalon-btn').addEventListener('click',()=>{
+  if(UPD.avalon&&UPD.avalon.update)return engineUpdate('avalon');
   setupInstall('avalon','auto','Configure and build llama-server from ~/avalon (cmake, full target)? This can take a while.');
 });
 
 $('#setup-keyhole-btn').addEventListener('click',()=>{
+  if(UPD.keyhole&&UPD.keyhole.update)return engineUpdate('keyhole');
   setupInstall('keyhole','auto','Download Keyhole (65 MB) and its Qwen4 35B draft model (2 GB) into ~/keyhole? Both are checked against the exact files this panel was tested with. Your own models are not changed.');
 });
 
@@ -2873,7 +2915,7 @@ function buildPaletteItems(){
     items.push({label:'Stop Maya ('+(MAYA.alias||MAYA.model_name||'maya')+')',sub:':'+(MAYA.port||''),run:()=>$('#mayastop').click()});
   }
   items.push({label:'Strata launch options…',sub:'Strata',run:()=>{setTab('strata');if($('#strataformcard').classList.contains('hide'))$('#st-toggleform').click()}});
-  items.push({label:'Engine setup (llama.cpp / Strata / Avalon / Keyhole)',sub:'Settings',run:()=>{setTab('settings');loadSetup()}});
+  items.push({label:'Engine setup and updates (llama.cpp / Strata / Avalon / Keyhole / Maya)',sub:'Settings',run:()=>setTab('settings')});
   items.push({label:'Restart the panel process',sub:'Panel',run:()=>{setTab('settings');loadPanelProc();$('#panelrestart').click()}});
   items.push({
     label:MODEL_HOST_STATE.lan?'Switch model servers to 127.0.0.1 (this machine only)':'Host model servers on 0.0.0.0 (LAN)',
@@ -3866,7 +3908,7 @@ function qsDraw(){
       +(p&&(p.engines.length>1||en!=='llama')?'<div class="field"><label for="qs-engine">Engine</label><select id="qs-engine">'
         +p.engines.map((x,i)=>'<option value="'+esc(x)+'"'+(x===en?' selected':'')+'>'+esc(QS.engine_names[x])+(i?'':' (recommended)')+'</option>').join('')+'</select></div>':'')+'</div>'
       +(p?'<div class="qspick"><b>'+esc(p.name)+'</b><p>'+esc(p.why)+'</p><p class="hint">'+esc(p.fit_text)+'. Speed here: '+esc(p.speed.toLowerCase())+'. Remembers about '+n0(Math.round(p.ctx*0.75/1000)*1000)+' words of conversation.</p></div>'
-        +(en==='keyhole'?'<p class="hint">Keyhole sets itself up, so there is nothing to fine-tune. It answers in text only.</p>':'<label class="switch"><input type="checkbox" id="qs-tune"><span class="track"></span><span class="hint">Also fine-tune the speed afterwards (a few more minutes)</span></label>')
+        +(en==='keyhole'?'<p class="hint">Keyhole sets itself up, so there is nothing to fine-tune. It answers in text only.'+(p.helper_gb?' First it downloads a helper ('+p.helper_gb+' GB) that makes this model write much faster.':'')+'</p>':'<label class="switch"><input type="checkbox" id="qs-tune"><span class="track"></span><span class="hint">Also fine-tune the speed afterwards (a few more minutes)</span></label>')
         +'<div class="actrow"><button class="btn primary" data-qs="go">'+(p.local?'Start it with the best settings':'Set it up for me')+'</button><span class="hint">'
         +(p.local?(inst?'Installs llama.cpp first. ':''):'Downloads '+p.size_gb.toFixed(1)+' GB'+(inst?' and installs llama.cpp':'')+'. ')+'The settings are worked out for you.</span></div>'
         :'<p class="verdict warn" style="margin-top:1rem">'+esc(QS.note)+'</p><div class="actrow"><button class="btn" data-qs="search">Search for a model</button></div>');
@@ -3972,7 +4014,7 @@ const HELP={
   'lk-fit_ctx':'Used when llama.cpp places the model itself: it never goes below this conversation length.',
   'lk-swa_full':'Three switches for special cases. The first uses more memory, the second saves graphics memory but is slower, the last hides llama.cpp\'s own web page.',
   // keyhole
-  'kh-model':'The Qwen4 35B files in your model folders that Keyhole says it can run.',
+  'kh-model':'The Qwen4 35B and Muse Glimmer 1.5 files in your model folders that Keyhole says it can run.',
   'kh-ctx':'How much text it can keep in mind at once. The longer ones cost almost no speed on a 20 GB card.',
   // strata
   'st-preset':'A saved set of options. Picking one fills in the rest.',
