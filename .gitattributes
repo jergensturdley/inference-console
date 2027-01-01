@@ -1,0 +1,2 @@
+# git archive (release zips, GitHub's source downloads) writes the version in.
+/inference_console/__init__.py export-subst
